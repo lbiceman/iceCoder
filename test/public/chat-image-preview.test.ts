@@ -113,9 +113,11 @@ describe('聊天气泡图片预览', () => {
     });
     expect(box.imageHeight).toBeLessThan(box.viewportHeight - 160);
     expect(box.imageWidth).toBeLessThanOrEqual(1200 * 0.8 + 1);
+    // 按钮悬在图片右上角外侧（right: -26px）：右缘比图片右缘外伸 26px，底部与图片顶缘齐平
     expect(box.buttonBottom).toBeLessThanOrEqual(box.imageTop);
     expect(box.imageTop - box.buttonBottom).toBeLessThanOrEqual(20);
-    expect(Math.abs(box.imageRight - box.buttonRight)).toBeLessThanOrEqual(2);
+    expect(box.buttonRight - box.imageRight).toBeGreaterThanOrEqual(24);
+    expect(box.buttonRight - box.imageRight).toBeLessThanOrEqual(28);
     await page.close();
   });
 });

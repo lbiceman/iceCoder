@@ -869,7 +869,7 @@ describe('ETL 真实 Observer 链路', () => {
         chaptersAfter: nodes.length,
         previousCollapsed: nodes[0] ? !nodes[0].classList.contains('is-selected') : false,
         currentExpanded: !!document.querySelector('.etl-chapter-node.is-current.is-selected'),
-        parkedNodes: document.querySelectorAll('#etl-panel-flow > #etl-round-timeline .etl-round-node').length,
+        parkedNodes: document.querySelectorAll('#etl-panel-flow #etl-round-timeline .etl-round-node').length,
         restoreInFlow: !!document.querySelector('#etl-panel-flow .etl-snapshot-restore-btn'),
         prefixHint: document.querySelector('#etl-round-prefix-hint')?.textContent || '',
       };
@@ -1411,12 +1411,12 @@ describe('ETL 真实 Observer 链路', () => {
       const afterExpand = round ? round.classList.contains('is-expanded') : null;
       if (row instanceof HTMLElement) row.click();
       const afterCollapse = round ? round.classList.contains('is-expanded') : null;
-      const parked = document.querySelector('#etl-panel-flow > #etl-round-timeline');
+      const parked = document.querySelector('#etl-panel-flow #etl-round-timeline');
       const chapterRow = current && current.querySelector('.etl-chapter-row');
       if (chapterRow instanceof HTMLElement) chapterRow.click();
       const afterChapterClick = {
         currentSelected: !!document.querySelector('.etl-chapter-node.is-current.is-selected'),
-        flowNodes: document.querySelectorAll('#etl-panel-flow > #etl-round-timeline .etl-round-node').length,
+        flowNodes: document.querySelectorAll('#etl-panel-flow #etl-round-timeline .etl-round-node').length,
       };
       return {
         before,

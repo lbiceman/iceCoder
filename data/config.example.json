@@ -6,8 +6,7 @@
     "showTransparencyPanel": true,
     "taskDoneNotification": false,
     "panelAutoCollapse": false,
-    "sidebarWidth": 256,
-    "showDesktopPet": true
+    "sidebarWidth": 256
   },
   "shellBlacklist": [
     "rm\\s+-rf",
