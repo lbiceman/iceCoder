@@ -268,6 +268,13 @@
   inset: 0;
   z-index: 900;
 }
+/* 自绘标题栏高 30px。抽屉从它下面开始，并裁掉向上溢出的阴影，避免糊到标题栏上。 */
+html.ice-window-chrome .agent-drawer {
+  top: 30px;
+  bottom: auto;
+  height: calc(100% - 30px);
+  overflow: hidden;
+}
 .agent-drawer[hidden] { display: none; }
 .agent-drawer__backdrop {
   position: absolute;
@@ -284,7 +291,7 @@
   flex-direction: column;
   background: var(--bg-primary);
   border-left: 1px solid var(--border-color);
-  box-shadow: -8px 0 24px rgba(0, 0, 0, 0.35);
+  box-shadow: -10px 0 16px -8px rgba(0, 0, 0, 0.35);
   font-size: 13px;
   color: var(--text-secondary);
 }
@@ -304,14 +311,31 @@
   min-width: 0;
   flex: 1;
 }
-.agent-drawer__close {
-  background: transparent;
+.agent-drawer__minimize {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  margin: 0 0 0 -6px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--text-muted);
-  font-size: 16px;
   cursor: pointer;
 }
-.agent-drawer__close:hover { color: var(--text-primary); }
+.agent-drawer__minimize svg {
+  display: block;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+}
+.agent-drawer__minimize:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
 .agent-drawer__meta {
   display: flex;
   align-items: center;
