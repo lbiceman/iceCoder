@@ -31,6 +31,11 @@ export interface AgentMetaRecord extends AgentView {
   commandRecords?: AgentCommandRecord[];
   leaseRejectRecords?: AgentLeaseReject[];
   commandConflicts?: AgentCommandConflict[];
+  workspaceRoot?: string;
+  ownerPid?: number;
+  pendingOutput?: string;
+  undelivered?: import('./team-board.js').TeamNote[];
+  resumedFrom?: string;
   updatedAt: number;
 }
 
@@ -119,10 +124,13 @@ export async function listAgentMetas(
   const dir = agentsDirFor(sessionsDir, parentSessionId);
   const names = await fs.readdir(dir).catch((): string[] => []);
   const out: AgentMetaRecord[] = [];
-  for (const name of names) {
-    if (!name.endsWith('.meta.json')) continue;
-    const meta = await readJson<AgentMetaRecord>(path.join(dir, name));
-    if (meta?.agentId) out.push(meta);
+  const records = names.filter(name => name.endsWith('.meta.json'));
+  for (let offset = 0; offset < records.length; offset += 16) {
+    await Promise.all(records.slice(offset, offset + 16).map(async name => {
+      const meta = await readJson<AgentMetaRecord>(path.join(dir, name));
+      if (meta?.parentSessionId === parentSessionId && typeof meta.agentId === 'string' && isValidAgentId(meta.agentId)
+          && name === `${meta.agentId}.meta.json`) out.push(meta);
+    }));
   }
   return out.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
 }
@@ -176,7 +184,20 @@ export function toAgentView(meta: AgentMetaRecord): AgentView {
     ...(meta.error ? { error: meta.error } : {}),
     ...(meta.interrupted ? { interrupted: true } : {}),
     ...(meta.background ? { background: true } : {}),
+    ...(meta.worktreeState ? { worktreeState: meta.worktreeState } : {}),
+    ...(meta.worktreeRoot ? { worktreeRoot: meta.worktreeRoot } : {}),
   };
+}
+
+export function agentOwnerExited(meta: AgentMetaRecord): boolean {
+  const pid = meta.ownerPid;
+  if (!pid || pid <= 0 || !Number.isSafeInteger(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
 }
 
 /** 磁盘上仍为 queued/running、但当前进程并未在跑的记录：进程在子 Agent 运行中退出。 */
@@ -186,7 +207,7 @@ export function normalizeInterruptedAgentMeta(
 ): AgentMetaRecord {
   if (
     (meta.status === 'running' || meta.status === 'queued')
-    && !meta.background
+    && (!meta.background || agentOwnerExited(meta))
     && !isLive(meta.agentId)
   ) {
     return { ...meta, status: 'cancelled', interrupted: true };

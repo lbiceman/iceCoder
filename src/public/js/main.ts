@@ -24,6 +24,7 @@ import './chat-session-sidebar.ts';
 import './chat-markdown.ts';
 import './chat-ui.ts';
 import './chat-image-preview.ts';
+import './review-panel.ts';
 import './chat-welcome.ts';
 import './chat-dropdown.ts';
 import './chat-commands.ts';

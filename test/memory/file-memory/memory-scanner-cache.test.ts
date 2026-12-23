@@ -63,6 +63,30 @@ beforeEach(() => {
 });
 
 describe('MemoryScannerCache', () => {
+  it('按需扩大扫描上限，并隔离调用方对标签的修改', async () => {
+    const cache = new MemoryScannerCache();
+    const rows = await scanMemoryFiles('fixtures');
+    vi.mocked(scanMemoryFiles).mockResolvedValueOnce(rows.slice(0, 1));
+    const [first] = await cache.scan('repo', 1);
+    first.tags.push('stale');
+    expect((await cache.scan('repo', 1))[0].tags).not.toContain('stale');
+    expect(await cache.scan('repo', 200)).toHaveLength(2);
+  });
+
+  it('并发请求合并，失效前启动的扫描不能覆盖新数据', async () => {
+    const cache = new MemoryScannerCache();
+    let release!: (rows: MemoryHeader[]) => void;
+    vi.mocked(scanMemoryFiles).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+    const pending = [cache.scan('repo'), cache.scan('repo', 1)];
+    expect(scanMemoryFiles).toHaveBeenCalledTimes(1);
+    cache.invalidate('repo');
+    expect(await cache.scan('repo')).toHaveLength(2);
+    release([]);
+    await Promise.all(pending);
+    expect(await cache.scan('repo')).toHaveLength(2);
+    expect(scanMemoryFiles).toHaveBeenCalledTimes(2);
+  });
+
   it('首次扫描调用 scanMemoryFiles', async () => {
     const cache = new MemoryScannerCache(30_000);
     const result = await cache.scan('/tmp/mem');

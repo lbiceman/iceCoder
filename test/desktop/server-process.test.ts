@@ -42,7 +42,7 @@ describe('startServerProcess（server 子进程管理，bundle 存在时）', ()
         await new Promise((r) => setTimeout(r, 1500));
         expect(await isPortFree(port)).toBe(true);
       } finally {
-        rmSync(cwd, { recursive: true, force: true });
+        rmSync(cwd, { recursive: true, force: true, maxRetries:5, retryDelay:100 });
       }
     },
     40_000,

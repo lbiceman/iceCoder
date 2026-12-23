@@ -30,6 +30,7 @@ function toolTraceDiffsFile(sessionDir: string, sessionId: string): string {
 }
 
 export interface CaptureIntentCheckpointParams {
+  protectExternalEdits?: boolean;
   sessionDir: string;
   sessionId: string;
   messageId: string;
@@ -117,6 +118,7 @@ export async function captureIntentCheckpoint(
   };
 
   await saveIntentCheckpoint({
+    protectExternalEdits: params.protectExternalEdits,
     sessionDir: params.sessionDir,
     sessionId: params.sessionId,
     archive,

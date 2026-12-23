@@ -1,4 +1,5 @@
-import { spawn } from 'node:child_process';
+import { discoverSkills } from '../src/skills/skill-catalog.js';
+import { execFileSync, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -115,6 +116,14 @@ export async function runAgentEvalCase(
   try {
     await fs.mkdir(workspace, { recursive: true });
     await writeCaseFiles(workspace, testCase.files, initialFiles);
+    if (testCase.gitFixture) {
+      const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+      for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[key];
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: workspace, env, windowsHide: true, stdio: 'pipe' });
+      git('init', '-q');
+      git('add', '--', '.');
+      git('-c', 'user.name=Eval', '-c', 'user.email=eval@example.invalid', 'commit', '--no-gpg-sign', '-qm', 'fixture');
+    }
     if (testCase.memoryFiles) {
       await writeCaseFiles(memoryDir, testCase.memoryFiles);
     }
@@ -134,6 +143,10 @@ export async function runAgentEvalCase(
       fileParser,
       executorConfig: { maxRetries: 0, retryBaseDelay: 0, retryMaxDelay: 0, toolTimeout: 30_000 },
     });
+    if (testCase.projectSkills) {
+      const catalog = await discoverSkills(workspace, '');
+      for (const tool of catalog.tools(testCase.prompt)) registry.register(tool);
+    }
     const toolDefs = testCase.toolsDisabled ? [] : registry.getDefinitions();
 
     const harnessConfig: HarnessConfig = {
@@ -564,6 +577,16 @@ async function scoreCase(args: {
   const agentMetas = testCase.subAgents
     ? await listAgentMetas(sessionDir, testCase.id)
     : [];
+  if (testCase.expected.mergedWorktrees !== undefined) {
+    const merged = agentMetas.filter(meta => meta.worktreeState === 'merged' && meta.status === 'completed'
+      && meta.commandRecords?.some(c => c.command.includes('npm test') && c.success));
+    if (merged.length !== testCase.expected.mergedWorktrees) failures.push('Expected verified and merged worktrees');
+    if (merged.length > 1 && Math.max(...merged.map(m => m.startedAt ?? Infinity)) >= Math.min(...merged.map(m => m.finishedAt ?? 0))) {
+      failures.push('Child tasks did not overlap');
+    }
+  }
+  if (testCase.projectSkills && !['search_skills', 'read_skill'].every(name =>
+    toolCallEvents.some(event => event.toolName === name))) failures.push('Expected skill search followed by read');
   if (scriptedParent && testCase.expected.taskResultContains) {
     const blob = result.messages
       .filter(message => message.role === 'tool')

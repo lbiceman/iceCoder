@@ -9,6 +9,7 @@
  * 只需要路径清单的调用方用 loadIntentCheckpointHead，不展开正文。
  */
 
+import { readWriteReceipt, writeReceiptKey } from './write-receipt.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
@@ -128,14 +129,14 @@ export function collectSessionTouchedPaths(
     || toolName === 'patch_file'
     || toolName === 'batch_edit_file'
   ) {
-    add(args.path ?? args.file_path);
+    add(args.path ?? args.file_path ?? args.filePath);
     return out;
   }
 
   if (toolName === 'fs_operation') {
     const op = String(args.operation || '').toLowerCase();
     if (op === 'list') return [];
-    add(args.path ?? args.filePath);
+    if (op !== 'copy') add(args.path ?? args.filePath);
     if (op === 'move' || op === 'copy') add(args.target);
     return out;
   }
@@ -461,6 +462,7 @@ export async function compressIntentCheckpointBlobs(sessionDir: string, sessionI
 }
 
 export interface SaveIntentCheckpointInput {
+  protectExternalEdits?: boolean;
   sessionDir: string;
   sessionId: string;
   archive: IntentCheckpointArchive;
@@ -491,6 +493,7 @@ export async function saveIntentCheckpoint(input: SaveIntentCheckpointInput): Pr
       } else {
         index.entries.push(entry);
       }
+      if (input.protectExternalEdits) index.writeReceipts ??= {};
       index.cursorMessageId = archive.messageId;
       index.cursorRestored = false;
       // 不把归档 trackedPaths（含用户提示路径）并进 live manifest，避免会话修改列表掺未写入文件。
@@ -534,6 +537,7 @@ export async function touchSessionTouchedPaths(
   sessionDir: string,
   sessionId: string,
   relPaths: string[],
+  workspaceRoot?: string,
 ): Promise<void> {
   const incoming = [...new Set(
     relPaths.map((p) => normalizeTouchedPath(String(p || '').trim())).filter(Boolean),
@@ -544,6 +548,15 @@ export async function touchSessionTouchedPaths(
     const manifest = new Set(index.sessionTouchedPaths ?? []);
     let changed = false;
     for (const normalized of incoming) {
+      if (workspaceRoot) {
+        const receipt = await readWriteReceipt(workspaceRoot, normalized);
+        const receipts = index.writeReceipts ??= {};
+        const key = writeReceiptKey(workspaceRoot, normalized);
+        if (receipts[key] !== receipt) {
+          receipts[key] = receipt;
+          changed = true;
+        }
+      }
       if (manifest.has(normalized)) continue;
       manifest.add(normalized);
       changed = true;
@@ -630,6 +643,7 @@ export async function truncateCheckpointsFrom(
   sessionDir: string,
   sessionId: string,
   messageId: string,
+  restoredReceipts?: Record<string, string>,
 ): Promise<void> {
   let toRemove: CheckpointIndexEntry[] = [];
   await withCheckpointIndexLock(sessionDir, sessionId, async () => {
@@ -644,6 +658,9 @@ export async function truncateCheckpointsFrom(
       : null;
     index.cursorRestored = false;
     await syncTouchedPathsToCursorArchive(sessionDir, sessionId, index);
+    if (index.writeReceipts && restoredReceipts) {
+      index.writeReceipts = { ...index.writeReceipts, ...restoredReceipts };
+    }
     await saveCheckpointIndex(sessionDir, sessionId, index);
     for (const entry of toRemove) {
       await unlinkArchiveFromIndex(sessionDir, sessionId, entry);

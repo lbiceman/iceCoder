@@ -2,6 +2,7 @@
  * 将 MCP 运行时状态注入 Harness 动态上下文，避免技能引用 mcp_* 工具时模型误判「未配置」。
  */
 
+import { MCP_DIRECT_LIMIT } from './tool-discovery.js';
 import type { MCPManager } from './mcp-manager.js';
 import {
   formatMcpBackendRuntimeNote,
@@ -29,11 +30,12 @@ export function buildMcpRuntimeContext(
   if (infos.length === 0) return {};
 
   const mcpToolNames = registeredToolNames.filter((name) => name.startsWith('mcp_'));
+  const deferred = mcpToolNames.length > MCP_DIRECT_LIMIT;
   const serverLines = infos.map((s) => {
     const serverName = sanitizeRuntimeName(s.name);
     const err = s.error ? ` — ${sanitizeRuntimeError(s.error)}` : '';
     if (s.status === 'ready' && s.tools.length > 0) {
-      const names = s.tools
+      const names = deferred ? "search_mcp_tools" : s.tools
         .map((t) => `mcp_${serverName}_${sanitizeRuntimeName(t.name)}`)
         .join(', ');
       const backendNote = formatMcpBackendRuntimeNote({
@@ -50,6 +52,7 @@ export function buildMcpRuntimeContext(
 
   const out: Record<string, string> = {
     mcpServers: [
+      deferred ? 'Use search_mcp_tools to activate relevant integrations.' :
       'Configured MCP servers and registered tool names for this turn (call listed mcp_* tools directly when status is ready).',
       'ready = MCP process is up, not that every backend session is attached.',
       ...serverLines,
@@ -57,7 +60,9 @@ export function buildMcpRuntimeContext(
   };
 
   if (mcpToolNames.length > 0) {
-    out.mcpToolsAvailableThisTurn = mcpToolNames.join(', ');
+    out.mcpToolsAvailableThisTurn = deferred
+      ? `${mcpToolNames.length} MCP tools available via search_mcp_tools.`
+      : mcpToolNames.join(', ');
   } else {
     out.mcpToolsAvailableThisTurn =
       '(none registered this turn — check ~/.iceCoder/mcp.json; on desktop, npx-based servers need bundled deps or system Node.js; run GET /api/mcp for status)';

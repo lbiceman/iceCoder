@@ -3,6 +3,7 @@
  * `{dataDir}/config.json`）中默认 provider 的 maxContextTokens 对齐（可被 ICE_CONTEXT_WINDOW 覆盖）。
  */
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import * as fs from 'fs';
 import { applyRuntimeDataEnvDefaults } from '../cli/paths.js';
 import { resolveMainConfigPath } from '../config/main-config.js';
@@ -89,7 +90,32 @@ function computeContextWindows(): { effective: number; compaction: number } {
   return { effective, compaction };
 }
 
-function readCachedContextWindows(): { effective: number; compaction: number } {
+interface ContextWindows {
+  effective: number;
+  compaction: number;
+}
+
+const runWindows = new AsyncLocalStorage<ContextWindows>();
+
+/** Pin the selected model's budget for the entire run, including its asynchronous tool calls. */
+export function runWithContextWindow<T>(
+  tokens: number | undefined, compactionCap: number | undefined, run: () => T,
+): T {
+  const override = parseInt(process.env.ICE_CONTEXT_WINDOW || '', 10);
+  if (Number.isFinite(override) && override > 0) {
+    return runWindows.run({ effective: override, compaction: override }, run);
+  }
+  if (!tokens || !Number.isFinite(tokens) || tokens < 1) {
+    return runWindows.run(readCachedContextWindows(), run);
+  }
+  const effective = Math.floor(tokens);
+  const compaction = compactionCap && compactionCap > 0 ? Math.min(effective, compactionCap) : effective;
+  return runWindows.run({ effective, compaction }, run);
+}
+
+function readCachedContextWindows(): ContextWindows {
+  const scoped = runWindows.getStore();
+  if (scoped) return scoped;
   const env = process.env.ICE_CONTEXT_WINDOW || '';
   const configPath = resolveEffectiveConfigPath();
   const now = Date.now();
@@ -132,9 +158,10 @@ export function tierFromMaxContextTokens(tokens: number): ContextWindowTier {
 /**
  * 与压缩器相同的「生效上下文窗口」解析：
  * 1. ICE_CONTEXT_WINDOW
- * 2. 主 config 默认 provider 的 maxContextTokens
- * 3. 所有 provider 中最大的 maxContextTokens
- * 4. DEFAULT_EFFECTIVE_CONTEXT_WINDOW
+ * 2. 当前 run 选定的模型窗口
+ * 3. 主 config 默认 provider 的 maxContextTokens
+ * 4. 所有 provider 中最大的 maxContextTokens
+ * 5. DEFAULT_EFFECTIVE_CONTEXT_WINDOW
  */
 export function readEffectiveContextWindowTokens(): number {
   return readCachedContextWindows().effective;

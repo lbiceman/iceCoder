@@ -35,6 +35,7 @@ export interface ScheduledTask {
   id: string;
   name: string;
   prompt: string;
+  autoApprove?: boolean;
   skillFilenames: string[];
   /** 执行时复制进当时专属会话的 imagesCache，随消息发送。 */
   images: ScheduledTaskFile[];
@@ -65,6 +66,7 @@ export type ScheduledTaskCreateInput = {
   id?: string;
   name: string;
   prompt: string;
+  autoApprove?: boolean;
   skillFilenames: string[];
   images?: ScheduledTaskFile[];
   files?: ScheduledTaskFile[];
@@ -97,6 +99,7 @@ export type ScheduledTaskUpdatePatch = Partial<
     | 'monthDays'
     | 'once'
     | 'enabled'
+    | 'autoApprove'
   >
 >;
 
@@ -299,6 +302,7 @@ function normalizeLoadedTask(task: ScheduledTask): ScheduledTask {
 function validateCreateInput(input: ScheduledTaskCreateInput): ScheduledTaskSchedule & {
   name: string;
   prompt: string;
+  autoApprove?: boolean;
   skillFilenames: string[];
   images: ScheduledTaskFile[];
   files: ScheduledTaskFile[];
@@ -322,6 +326,7 @@ function validateCreateInput(input: ScheduledTaskCreateInput): ScheduledTaskSche
     once: input.once === true,
     sessionId,
     enabled: input.enabled,
+    autoApprove: input.autoApprove === true,
   };
 }
 
@@ -488,6 +493,7 @@ export class ScheduledTaskStore {
 
       const updated: ScheduledTask = {
         ...current,
+        autoApprove: patch.autoApprove ?? current.autoApprove ?? false,
         name,
         prompt,
         skillFilenames,

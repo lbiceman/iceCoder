@@ -93,7 +93,19 @@ describe('composeChapterFiles', () => {
     ]);
   });
 
-  it('最后一条测试命令决定结果，安装命令不算', () => {
+  it('tracks failures independently until the same test command succeeds', () => {
+    for (const cmd of ['node test.js', 'node --test', 'cd src && python -m unittest', 'npx vitest run']) {
+      expect(isTestCommand(cmd)).toBe(true);
+    }
+    expect(isTestCommand('echo pytest')).toBe(false);
+    expect(isTestCommand('npm install jest')).toBe(false);
+    const failed = { toolName: 'run_command', detail: 'pytest -q', status: 'failed', toolCallId: 'a', diffSource: '' };
+    const other = { ...failed, detail: 'node test.js', status: 'done' };
+    expect(pickTestVerdict([failed, other])).toBe('failed');
+    expect(pickTestVerdict([failed, other, { ...failed, status: 'done' }])).toBe('passed');
+  });
+
+  it('报告失败的测试，安装命令不算', () => {
     expect(isTestCommand('npm install')).toBe(false);
     expect(isTestCommand('npm test')).toBe(true);
     expect(pickTestVerdict([

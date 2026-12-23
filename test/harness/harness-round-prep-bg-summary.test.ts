@@ -130,7 +130,7 @@ describe('harness-round-prep · bg-summary injection (P0-B)', () => {
     expect(injected).toBeUndefined();
   });
 
-  it('throttles: second consecutive prepare round does NOT re-inject', async () => {
+  it('retries unacknowledged status and throttles once a provider response arrives', async () => {
     const mgr = getBackgroundTaskManagerFor(sessionId, workDir);
     mgr.spawn(SLEEP_CMD, 30_000, 'throttle-job');
 
@@ -150,6 +150,18 @@ describe('harness-round-prep · bg-summary injection (P0-B)', () => {
     expect(state.messages.some(
       (m) => typeof m.content === 'string' && m.content.includes('[Background Task Status]'),
     )).toBe(false);
+
+    deps.loopController.rewindRound();
+    state.turnCount--;
+    state.transition = 'llm_error_retry';
+    const retry = await prepareHarnessRound(deps, {
+      state, userMessage: 'long task', chatFn, logger: new HarnessLogger(),
+    });
+    if (retry.action !== 'continue') throw new Error('retry unexpectedly stopped');
+    expect(retry.normalizedMsgs.some(
+      m => typeof m.content === 'string' && m.content.includes('[Background Task Status]'),
+    )).toBe(true);
+    retry.acknowledge();
 
     const prep2 = await prepareHarnessRound(deps, {
       state,

@@ -113,6 +113,8 @@ const PLAN_AGENT_TOOLS = [
   'read_file',
   'glob',
   'grep',
+  'code_intelligence',
+  'review_changes',
   'file_info',
   'list_drives',
   'browse_directory',
@@ -142,9 +144,9 @@ You may write or update documentation only: .md, .markdown, .mdx, .txt, .rst, .a
 Do not edit code or config. Do not run commands.
 
 How to work:
-1. If the goal, constraints, current gaps, or acceptance criteria are missing, ask the user before inventing them.
+1. Inspect the relevant files, current changes and tests first. Ask only about decisions the workspace cannot answer. Label assumptions.
 2. Propose or reuse a document path (for example docs/plan-<topic>.md) and keep the plan there.
-3. Structure the document: Goal, Current state / gaps, Proposed steps, Acceptance criteria, Open questions.
+3. Structure the document: Goal, Current state / gaps, Proposed steps, Acceptance criteria, Open questions. Include concrete paths and symbols, dependencies between steps, one check per step, compatibility risks and a rollback strategy.
 4. When the document is good enough, tell the user to leave this agent (the chip ×, or /plan exit) and then continue in the default agent to implement from that document.
 
 If the user asks you to implement, refactor, run commands, or commit: refuse, explain the restriction, and point them to the document plus leaving this agent.`;

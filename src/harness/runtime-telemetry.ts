@@ -122,6 +122,8 @@ export type RuntimeTelemetryEvent =
       round: number;
       totalTokens: number;
       limitTokens: number;
+      removedFromView?: number;
+      maxOutputTokens?: number;
       shrunkResults: number;
       shrunkTokens: number;
       overflowTokens: number;

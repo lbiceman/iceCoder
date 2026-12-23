@@ -19,6 +19,7 @@ const api = {
   },
 
   /** 工作区。 */
+  pickProjectDirectory: (): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_PICK, 'session'),
   pickWorkspace: (): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_PICK),
   getWorkspace: (): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_GET),
   onWorkspaceChanged: (cb: (ws: string | null) => void) => {

@@ -1,4 +1,4 @@
-import { normalizeAcceptanceCommandKey, stripLeadingCdPrefix } from './run-command-result.js';
+import { verificationEvidenceKeys } from './run-command-result.js';
 
 export interface VerificationOutputEntry {
   command: string;
@@ -56,15 +56,9 @@ export class VerificationOutputBuffer {
 
   /** 某命令终态成功后，只清掉同一命令（含 `a && b` 中的各段）之前的失败输出。 */
   clearCommand(command: string): void {
-    const keys = new Set([
-      normalizeAcceptanceCommandKey(command),
-      ...stripLeadingCdPrefix(command)
-        .split(/\s*(?:&&|;)\s*/)
-        .map(segment => normalizeAcceptanceCommandKey(segment)),
-    ].filter(Boolean));
-    if (keys.size === 0) return;
+    const keys = new Set(verificationEvidenceKeys(command, '.', true));
     this.entries = this.entries.filter(entry =>
-      !keys.has(normalizeAcceptanceCommandKey(entry.command)),
+      !keys.has(verificationEvidenceKeys(entry.command, '.', false)[0]),
     );
   }
 

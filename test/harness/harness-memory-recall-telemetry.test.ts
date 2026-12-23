@@ -56,6 +56,33 @@ afterEach(async () => {
 });
 
 describe('HarnessMemoryIntegration recall telemetry', () => {
+  it('revalidates a retained source before compaction, even when changed or deleted outside the process', async () => {
+    const memoryDir = path.join(tempDir, '__test-project');
+    const harness = new HarnessMemoryIntegration({memoryDir});
+    const query = 'cinder telemetry validation keyword';
+    const messages = [{role:'user' as const, content:query}];
+    async function recall() {
+      harness.onLoopStart(query, null);
+      await harness.injectMemoryContext(messages, {mode:'coarse_pre_llm'});
+      return JSON.stringify(messages);
+    }
+    try {
+      expect(await recall()).not.toContain('Recalled Memories');
+      await fs.mkdir(memoryDir);
+      const file = path.join(memoryDir, 'cinder.md');
+      await writeMemoryFile(memoryDir, 'cinder.md', query, query + ' OLD-CONTENT');
+      expect(await recall()).toContain('OLD-CONTENT');
+      await writeMemoryFile(memoryDir, 'cinder.md', query, query + ' NEW-CONTENT');
+      const revision = new Date(Date.now() + 2000);
+      await fs.utimes(file, revision, revision);
+      const changed = await recall();
+      expect(changed).toContain('NEW-CONTENT');
+      expect(changed).not.toContain('OLD-CONTENT');
+      await fs.unlink(file);
+      expect(await recall()).not.toContain('Recalled Memories');
+    } finally { harness.dispose(); }
+  });
+
   it('标准召回在去重之后记录 dedupCount', async () => {
     await writeMemoryFile(
       tempDir,

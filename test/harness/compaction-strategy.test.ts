@@ -20,7 +20,8 @@ describe('compaction-strategy', () => {
     const long = 'a'.repeat(MAX_SESSION_NOTES_COMPACT_CHARS + 500);
     const { text, truncated } = truncateSessionNotesForCompact(long);
     expect(truncated).toBe(true);
-    expect(text.length).toBeLessThan(long.length);
+    expect(text.length).toBeLessThanOrEqual(MAX_SESSION_NOTES_COMPACT_CHARS);
+    expect(truncateSessionNotesForCompact('x'.repeat(90) + 'last', 4).text).toBe('last');
     expect(text).toContain('session notes truncated for compaction');
     expect(text).toContain('data/sessions/{sessionId}.session-notes.md');
   });

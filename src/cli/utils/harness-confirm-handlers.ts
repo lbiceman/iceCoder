@@ -6,29 +6,42 @@ export interface CliConfirmSpinner {
   stop: () => void;
 }
 
-function promptYesNo(question: string): Promise<boolean> {
+let promptQueue = Promise.resolve();
+function queuedConfirm(ask: () => Promise<boolean>, signal?: AbortSignal) {
+  const next = promptQueue.then(() => signal?.aborted ? false : ask());
+  promptQueue = next.then(() => {}, () => {});
+  return next;
+}
+
+function promptYesNo(question: string, signal?: AbortSignal): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const confirmRl = createInterface({ input: process.stdin, output: process.stdout });
+    const cancel = () => confirmRl.close();
+    signal?.addEventListener('abort', cancel, { once: true });
+    confirmRl.once('close', () => {
+      signal?.removeEventListener('abort', cancel);
+      resolve(false);
+    });
     confirmRl.question(question, (answer) => {
-      confirmRl.close();
       resolve(answer.toLowerCase() === 'y' || answer.toLowerCase() === 'yes');
+      confirmRl.close();
     });
   });
 }
 
 /** 终端版普通工具确认（destructive / permission confirm）。 */
 export function createCliOnConfirm(spinner?: CliConfirmSpinner) {
-  return async (toolName: string, toolArgs: Record<string, unknown>): Promise<boolean> => {
+  return async (toolName: string, toolArgs: Record<string, unknown>, signal?: AbortSignal): Promise<boolean> => queuedConfirm(async () => {
     spinner?.stop();
     const detail = toolName.includes('(') ? '' : ` (${JSON.stringify(toolArgs).substring(0, 80)})`;
     console.log(`\n${c.yellow}⚠ 需要确认: ${toolName}${detail}${c.reset}`);
-    return promptYesNo(`${c.yellow}允许执行? (y/n) ${c.reset}`);
-  };
+    return promptYesNo(`${c.yellow}允许执行? (y/n) ${c.reset}`, signal);
+  }, signal);
 }
 
 /** 终端版 Shell 确认（黑名单或工作区外写入）。跳过权限确认开启时不会走到这里。 */
 export function createCliOnShellMandatoryConfirm(spinner?: CliConfirmSpinner) {
-  return async (request: ShellMandatoryConfirmRequest): Promise<boolean> => {
+  return async (request: ShellMandatoryConfirmRequest, signal?: AbortSignal): Promise<boolean> => queuedConfirm(async () => {
     spinner?.stop();
     const lines = [
       `Session: ${request.sessionId}`,
@@ -39,6 +52,6 @@ export function createCliOnShellMandatoryConfirm(spinner?: CliConfirmSpinner) {
     ];
     console.log(`\n${c.yellow}⚠ Shell 敏感命令确认${c.reset}`);
     console.log(lines.join('\n'));
-    return promptYesNo(`${c.yellow}确认执行? (y/n) ${c.reset}`);
-  };
+    return promptYesNo(`${c.yellow}确认执行? (y/n) ${c.reset}`, signal);
+  }, signal);
 }

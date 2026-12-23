@@ -401,6 +401,17 @@ describe('ScheduledTaskScheduler', () => {
     expect(exec).not.toHaveBeenCalled();
   });
 
+  it('reserves a manual run before simultaneous readers can both pass an async busy check', async () => {
+    const store = fakeStore([task({ id: 'x' })]);
+    const execute = vi.fn(async () => {});
+    const scheduler = new ScheduledTaskScheduler({ store, execute, isBusy: async () => false });
+    const runs = await Promise.allSettled(Array.from({ length: 12 }, () => scheduler.runNow('x')));
+    expect(runs.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+    expect(execute).toHaveBeenCalledTimes(1);
+    await scheduler.runNow('x');
+    expect(execute).toHaveBeenCalledTimes(2);
+  });
+
   it('投递进行中再次立即执行报忙', async () => {
     const store = fakeStore([task({ id: 'x', nextRunAt: 9_000 })]);
     let release: (() => void) | null = null;

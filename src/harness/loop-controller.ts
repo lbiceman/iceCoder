@@ -19,6 +19,8 @@ export const MAX_LOOP_ITERATIONS_WITHOUT_LLM = 20;
  * 对应 Harness 文档中的"什么时候停（循环控制）"。
  */
 export class LoopController {
+  private deadlineTimer?: ReturnType<typeof setTimeout>;
+  private runSignal?: AbortSignal;
   private config: LoopControlConfig;
   private state: LoopState;
   /** 本地改写过历史后，lastInputTokens 不再代表当前上下文，直到下一次真实响应。 */
@@ -42,6 +44,20 @@ export class LoopController {
    * 新一次 harness.run()：轮次与累计 token/工具计数归零（maxRounds / tokenBudget / timeout 按本次 run 计量）。
    */
   resetForNewRun(): void {
+    this.finishRun();
+    const timeout = this.config.timeout;
+    if (timeout && timeout > 0 && Number.isFinite(timeout)) {
+      const deadline = new AbortController();
+      this.runSignal = this.config.signal
+        ? AbortSignal.any([this.config.signal, deadline.signal]) : deadline.signal;
+      const expires = Date.now() + timeout;
+      const schedule = () => {
+        const remaining = expires - Date.now();
+        if (remaining <= 0) deadline.abort(new DOMException('Harness deadline expired', 'TimeoutError'));
+        else this.deadlineTimer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+      };
+      schedule();
+    }
     this.state = {
       currentRound: 0,
       totalInputTokens: 0,
@@ -55,15 +71,23 @@ export class LoopController {
     this.iterationsWithoutLlm = 0;
   }
 
+  finishRun(): void {
+    clearTimeout(this.deadlineTimer);
+    this.deadlineTimer = undefined;
+    this.runSignal = undefined;
+  }
+
+  abortReason(): 'timeout' | 'user_abort' {
+    return this.runSignal?.aborted && !this.config.signal?.aborted ? 'timeout' : 'user_abort';
+  }
+
   /**
    * 检查是否应该继续循环。
    * 返回 null 表示继续，返回 StopReason 表示应该停止。
    */
   shouldContinue(): StopReason | null {
     // 用户中断
-    if (this.config.signal?.aborted) {
-      return 'user_abort';
-    }
+    if (this.isAborted()) return this.abortReason();
 
     // 最大轮次
     if (this.state.currentRound >= this.config.maxRounds) {
@@ -178,10 +202,10 @@ export class LoopController {
    * 用于在工具执行期间实时检查中断状态。
    */
   isAborted(): boolean {
-    return this.config.signal?.aborted ?? false;
+    return this.getAbortSignal()?.aborted ?? false;
   }
 
   getAbortSignal(): AbortSignal | undefined {
-    return this.config.signal;
+    return this.runSignal ?? this.config.signal;
   }
 }

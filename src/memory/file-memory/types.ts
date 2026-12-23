@@ -52,6 +52,9 @@ export interface MemoryFrontmatter {
   tags?: string[];
   /** 事件发生的日期（ISO 格式，如 "2023-07-18"），从对话内容中提取 */
   eventDate?: string;
+  /** Explicit retirement time and files replaced by a user correction. */
+  expiresAt?: string;
+  supersedes?: string[];
   /**
    * 提取子智能体写入的类别：habit | hobby | recurring_mistake | stable_preference | explicit_rule | project_convention
    *（历史文件可能缺省）
@@ -67,8 +70,10 @@ export interface MemoryHeader {
   filename: string;
   /** 绝对文件路径 */
   filePath: string;
-  /** 文件修改时间（毫秒时间戳） */
+  /** 内容更新时间，排除仅召回计数变更。 */
   mtimeMs: number;
+  /** 磁盘时间，用于检测外部写入。 */
+  fileMtimeMs?: number;
   /** frontmatter 中的名称（可读标题） */
   name: string | null;
   /** frontmatter 中的描述 */
@@ -95,6 +100,8 @@ export interface MemoryHeader {
   contentPreview: string;
   /** 事件发生的日期（毫秒时间戳，0 表示无事件日期） */
   eventDateMs: number;
+  expiresAtMs?: number;
+  supersedes?: string[];
 }
 
 /**

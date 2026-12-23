@@ -73,6 +73,10 @@ describe('harness-bg-summary — composeBgStatusUserMessage', () => {
     expect(result).not.toBeNull();
     expect(result!.content.length).toBeLessThanOrEqual(250);  // 包含 truncation hint
     expect(result!.content).toMatch(/more tasks/);
+    expect(result!.taskIds.length).toBeLessThan(5);
+    result!.acknowledge();
+    const pending = mgr.getInjectableSummary({onlyDirtyOrDue: true, intervalMs: 60_000});
+    expect(pending).toHaveLength(5 - result!.taskCount);
   });
 });
 

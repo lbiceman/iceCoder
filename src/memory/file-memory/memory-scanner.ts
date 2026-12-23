@@ -9,6 +9,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { MemoryHeader, FileMemoryType, FileMemoryConfig, MemoryLevel, EvidenceStrength } from './types.js';
 import { EVIDENCE_STRENGTHS, FILE_MEMORY_TYPES, MEMORY_LEVELS } from './types.js';
+import { logicalMemoryMtime } from './memory-revision.js';
 import { extractBodyFromMarkdown } from './memory-parser.js';
 import { DEFAULT_CONFIDENCE_FALLBACK, isExcludedFromActiveMemoryScan } from './memory-config.js';
 
@@ -113,6 +114,9 @@ export async function scanMemoryFiles(
         const tags = tagsRaw ? tagsRaw.split(',').map(t => t.trim()).filter(Boolean) : [];
         const eventDate = frontmatter.eventDate;
         const eventDateMs = eventDate ? new Date(eventDate).getTime() || 0 : 0;
+        const expires = Date.parse(frontmatter.expiresAt ?? '');
+        const supersedes = (frontmatter.supersedes ?? '').replace(/^\[|\]$/g,'').split(',')
+          .map(s=>s.trim().replace(/^['"]|['"]$/g,'')).filter(s=>/^[^\\/]{1,180}\.md$/i.test(s)).slice(0,16);
         const level = parseMemoryLevel(frontmatter.level ?? frontmatter.memoryLevel, type);
         const evidenceStrength = parseEvidenceStrength(frontmatter.evidenceStrength, confidence);
         const rawName = frontmatter.name?.trim();
@@ -121,7 +125,8 @@ export async function scanMemoryFiles(
         return {
           filename: relativePath as string,
           filePath,
-          mtimeMs: stat.mtimeMs,
+          mtimeMs: logicalMemoryMtime(content, stat.mtimeMs),
+          fileMtimeMs: stat.mtimeMs,
           name,
           description: frontmatter.description || null,
           type,
@@ -135,6 +140,8 @@ export async function scanMemoryFiles(
           source: frontmatter.source || undefined,
           contentPreview: extractContentPreview(content),
           eventDateMs: Number.isFinite(eventDateMs) ? eventDateMs : 0,
+          ...(Number.isFinite(expires) ? {expiresAtMs:expires} : {}),
+          ...(supersedes.length ? {supersedes} : {}),
         };
       }),
     );

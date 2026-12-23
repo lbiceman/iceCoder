@@ -50,6 +50,18 @@ export type ToolTag =
  * 为每个内置工具定义行为特征。
  */
 export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
+  search_mcp_tools: {
+    name: 'search_mcp_tools', isConcurrencySafe: false, isReadOnly: true,
+    isDestructive: false, maxResultSizeChars: 4000, tags: [],
+  },
+  search_skills: {
+    name: 'search_skills', isConcurrencySafe: true, isReadOnly: true,
+    isDestructive: false, maxResultSizeChars: 8000, tags: [],
+  },
+  read_skill: {
+    name: 'read_skill', isConcurrencySafe: true, isReadOnly: true,
+    isDestructive: false, maxResultSizeChars: 14000, tags: [],
+  },
   // ── 子 Agent：同一回复里的多个 task 并行跑；写冲突由写租约隔离 ──
   task: {
     name: 'task',
@@ -67,6 +79,10 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
     isDestructive: false,
     maxResultSizeChars: 20_000,
     tags: [],
+  },
+  agent_team: {
+    name:'agent_team', isConcurrencySafe:false, isReadOnly:false,
+    isDestructive:false, maxResultSizeChars:16000, tags:[],
   },
 
   // ── 文件操作 ──
@@ -125,6 +141,22 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
     isReadOnly: true,
     isDestructive: false,
     maxResultSizeChars: 24_000,
+    tags: ['search', 'file_read'],
+  },
+  review_changes: {
+    name: 'review_changes',
+    isConcurrencySafe: true,
+    isReadOnly: true,
+    isDestructive: false,
+    maxResultSizeChars: 16_000,
+    tags: ['search', 'file_read'],
+  },
+  code_intelligence: {
+    name: 'code_intelligence',
+    isConcurrencySafe: true,
+    isReadOnly: true,
+    isDestructive: false,
+    maxResultSizeChars: 16_000,
     tags: ['search', 'file_read'],
   },
   grep: {

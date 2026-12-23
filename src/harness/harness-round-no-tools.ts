@@ -1,6 +1,7 @@
 import type { LLMResponse } from '../llm/types.js';
 import { buildTotalTokenUsageWithContext } from './context-usage-display.js';
 import { shouldApplyCasualHarness } from './casual-mode.js';
+import { resolveVerificationPlan } from './verification-plan.js';
 import type { CheckpointDeps } from './harness-checkpoint.js';
 import { recordTelemetrySummary, saveTaskCheckpoint } from './harness-checkpoint.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
@@ -358,8 +359,14 @@ export async function handleNoToolCalls(
   state.stopHookContinuationCount = 0;
   state.verificationState ??= createVerificationRuntimeState();
   syncVerificationWorkspaceMutation(state.verificationState, state.taskState);
-  const resolution = state.verificationPlanResolution ?? { kind: 'unavailable' as const };
+  let resolution = state.verificationPlanResolution ?? { kind: 'unavailable' as const };
   const hasEngineeringChanges = hasEngineeringTestTargets(taskSnap.filesChanged);
+  // The run may have created a manifest or changed just one language in a mixed repo.
+  if (workspaceRoot && hasEngineeringChanges && taskSnap.workspaceMutationVersion > 0
+    && (resolution.kind === 'unavailable' || (resolution.kind === 'resolved' && resolution.plan.source === 'runtime_default'))) {
+    const detected = await resolveVerificationPlan({ goal: '', workspaceRoot, changedFiles: taskSnap.filesChanged });
+    state.verificationPlanResolution = resolution = detected;
+  }
 
   if (resolution.kind === 'invalid') {
     return finishNoToolRound(deps, args, {
@@ -375,7 +382,7 @@ export async function handleNoToolCalls(
   // question / inspect / 纯阅读直接结束；严格用户验收 marker 则按 test-only 任务执行。
   if (
     (taskSnap.intent === 'question' || taskSnap.intent === 'inspect')
-    && !hasExplicitUserPlan
+    && !hasExplicitUserPlan && !hasEngineeringChanges
   ) {
     return finishNoToolRound(deps, args, {
       status: 'completed',
@@ -465,8 +472,8 @@ export async function handleNoToolCalls(
   if (stopVerification.status === 'aborted') {
     return finishNoToolRound(deps, args, {
       status: 'interrupted',
-      reason: 'verification_unavailable',
-      stopReason: 'user_abort',
+      reason: deps.loopController.abortReason() === 'timeout' ? 'timeout' : 'verification_unavailable',
+      stopReason: deps.loopController.abortReason(),
       content: sanitizeAssistantContentForUser(response.content),
       assistantAlreadyRecorded: true,
     });

@@ -253,7 +253,7 @@ describe('verification-state', () => {
       plan,
       result: {
         kind: 'foreground',
-        command: 'cd /d D:\\repo && npm test 2>&1 && npm run lint 2>&1',
+        command: 'cd /d "." && npm test 2>&1 && npm run lint 2>&1',
         foregroundSuccess: true,
         exitCode: 0,
       },
@@ -279,6 +279,24 @@ describe('verification-state', () => {
       }),
     ]);
     expect(isVerificationFresh(state, plan.fingerprint)).toBe(true);
+  });
+
+  it('requires independent results per working directory and rejects masked failures', () => {
+    const plan = buildVerificationPlan({
+      source: 'runtime_default', workspaceRoot: process.cwd(),
+      commands: ['cd "app" && npm test', 'cd "lib" && npm test'],
+    })!;
+    const state = createVerificationRuntimeState();
+    const run = (command: string) => recordVerificationCommandResult(state, {
+      plan, result: { kind: 'foreground', command, foregroundSuccess: true, exitCode: 0 },
+    });
+    for (const command of ['npm test', 'cd app && npm test | tail -1', 'cd lib && npm test ; echo ok',
+      'cd app && npm test || echo ok', 'cd app && echo ok && cd lib && npm test']) {
+      expect(run(command).matchedCommands).toEqual([]);
+    }
+    expect(run('cd ./app && npm test').allRequiredPassed).toBe(false);
+    expect(run('cd app && npm test').allRequiredPassed).toBe(false);
+    expect(run('cd lib && npm test').allRequiredPassed).toBe(true);
   });
 
   it('records only the exact failed plan command and ignores unrelated probes', () => {

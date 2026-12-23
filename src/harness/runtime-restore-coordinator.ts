@@ -6,6 +6,7 @@
  * 任一步失败：回滚至 Restore 前状态，不留下半恢复。
  */
 
+import { planFileRestore, snapshotReceipt, writeReceiptKey, type RestorePreview } from './write-receipt.js';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -19,6 +20,7 @@ import {
 } from './harness-runtime-registry.js';
 import {
   collectTrackedPathsAfterMessage,
+  loadCheckpointIndex,
   loadIntentCheckpoint,
   loadSessionTouchedPaths,
   readSessionCheckpointJson,
@@ -175,6 +177,8 @@ export interface RuntimeRestoreParams {
   sessionId: string;
   messageId: string;
   defaultWorkDir: string;
+  /** Protect even pre-receipt sessions when restoring through the GUI. */
+  requireWriteReceipts?: boolean;
   getStructuredMessages?: () => UnifiedMessage[] | undefined;
   setStructuredMessages?: (messages: UnifiedMessage[] | undefined) => void;
 }
@@ -191,6 +195,18 @@ export class RuntimeRestoreCoordinator {
   isRestoring(sessionId?: string): boolean {
     if (sessionId) return this.restoringSessions.has(sessionId);
     return this.restoringSessions.size > 0;
+  }
+
+  private async filePlan(params: RuntimeRestoreParams, material: IntentRestoreMaterial, observed?: Map<string, string>) {
+    const index = await loadCheckpointIndex(params.sessionDir, params.sessionId);
+    const receipts = index.writeReceipts ?? (params.requireWriteReceipts ? {} : undefined);
+    return planFileRestore(material.workspaceRoot, material.workspaceFiles, material.pathsToDelete, receipts, observed);
+  }
+
+  async preview(params: RuntimeRestoreParams): Promise<RestorePreview> {
+    const archive = await loadIntentCheckpoint(params.sessionDir, params.sessionId, params.messageId);
+    if (!archive) throw new RestoreNotAllowedError('找不到该检查点。');
+    return this.filePlan(params, await this.buildRestoreMaterial(params, archive));
   }
 
   async restore(params: RuntimeRestoreParams): Promise<RuntimeRestoreResult> {
@@ -220,7 +236,22 @@ export class RuntimeRestoreCoordinator {
 
       bumpSessionContextWriteEpoch(sessionId);
       const material = await this.buildRestoreMaterial(params, archive);
-      backup = await this.capturePreRestoreBackup(params, archive, material);
+      // Recheck at execution time. The user can edit files while the preview is open.
+      const observed = new Map<string, string>();
+      const plan = await this.filePlan(params, material, observed);
+      material.workspaceFiles = Object.fromEntries(plan.restore.map(key => [key, material.workspaceFiles[key]!]));
+      material.pathsToDelete = plan.remove;
+      const before = await this.capturePreRestoreBackup(params, archive, material);
+      const affected = [...plan.restore, ...plan.remove];
+      for (const key of affected) {
+        if (!Object.hasOwn(before.workspaceFilesBefore, key)
+          || observed.get(key) !== snapshotReceipt(before.workspaceFilesBefore[key])) {
+          throw new RestoreNotAllowedError('文件在回滚期间发生变化，请重新预览。');
+        }
+      }
+      const receipts = Object.fromEntries(affected.map(key =>
+        [writeReceiptKey(material.workspaceRoot, key), snapshotReceipt(material.workspaceFiles[key] ?? null)]));
+      backup = before;
       await this.applyRestore(params, archive, material, engine);
 
       const discardedUserMessageIds = userMessageIdsFrom(
@@ -235,7 +266,7 @@ export class RuntimeRestoreCoordinator {
       await writeSessionNotesContent(sessionDir, sessionId, archive.sessionNotesContent);
       await writeToolTraceDiffsRaw(sessionDir, sessionId, archive.toolTraceDiffsRaw);
 
-      await truncateCheckpointsFrom(sessionDir, sessionId, messageId);
+      await truncateCheckpointsFrom(sessionDir, sessionId, messageId, receipts);
       await deleteAgentRecordsForMessages(sessionDir, sessionId, discardedUserMessageIds)
         .catch((err) => console.warn('[runtime-restore] 清理子 Agent 记录失败:', err));
 
@@ -247,7 +278,8 @@ export class RuntimeRestoreCoordinator {
         restoredAt: new Date().toISOString(),
         userMessageTime: archive.userMessageTime,
         systemEventContent:
-          `已回滚至检查点：\n${timeLabel}\n\n运行时已成功恢复。`,
+          `已回滚至检查点：\n${timeLabel}\n\n运行时已成功恢复。` +
+          (plan.preserve.length ? `\n保留了 ${plan.preserve.length} 个外部改动或无法核验的文件：\n${plan.preserve.slice(0, 15).join('\n')}` : ''),
       };
     } catch (err) {
       if (backup) {
@@ -287,29 +319,8 @@ export class RuntimeRestoreCoordinator {
 
     const workspaceRoot = material.workspaceRoot
       || await this.resolveCurrentWorkspaceRoot(sessionDir, sessionId, defaultWorkDir);
-    const laterPaths = await collectTrackedPathsAfterMessage(sessionDir, sessionId, archive.messageId);
-    const liveTouched = await loadSessionTouchedPaths(sessionDir, sessionId);
-    const currentUi = await readUiSessionMessages(sessionDir, sessionId);
-    const writtenAfter = collectWrittenRelPathsAfterMessage(
-      currentUi,
-      archive.messageId,
-      workspaceRoot,
-      archive,
-    );
-    const pathsToSnapshot = mergeTrackedPathSets(
-      Object.keys(archive.workspaceFiles),
-      Object.keys(material.workspaceFiles),
-      material.pathsToDelete,
-      laterPaths,
-      liveTouched,
-      writtenAfter,
-      collectPathsToDeleteOnRestore(
-        archive.workspaceFiles,
-        mergeTrackedPathSets(laterPaths, liveTouched, writtenAfter),
-        workspaceRoot,
-      ),
-    );
-
+    // Compensation must never overwrite paths excluded by the conflict check.
+    const pathsToSnapshot = [...Object.keys(material.workspaceFiles), ...material.pathsToDelete];
     const workspaceFilesBefore = await captureWorkspaceFilesForPaths(workspaceRoot, pathsToSnapshot);
 
     const existingCheckpoint = await readSessionCheckpointJson(sessionDir, sessionId);

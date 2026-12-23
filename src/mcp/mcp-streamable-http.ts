@@ -175,20 +175,24 @@ export class StreamableHttpSession {
   private async post(
     message: object,
     timeoutMs: number,
+    signal?: AbortSignal,
   ): Promise<Response> {
     if (this.closed) {
       throw new Error(`MCP server ${this.serverName} HTTP 会话已关闭`);
     }
+    signal?.throwIfAborted();
+    const deadline = AbortSignal.timeout(timeoutMs);
     try {
       return await fetch(this.url, {
         method: 'POST',
         headers: this.buildHeaders(),
         body: JSON.stringify(message),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
         redirect: 'follow',
       });
     } catch (err) {
-      if (isAbortError(err)) {
+      if (signal?.aborted) throw signal.reason;
+      if (deadline.aborted || isAbortError(err)) {
         throw new Error(`MCP server ${this.serverName} HTTP 请求超时 (${timeoutMs}ms)`);
       }
       const detail = err instanceof Error ? err.message : String(err);
@@ -199,8 +203,9 @@ export class StreamableHttpSession {
   async request(
     message: JsonRpcRequest,
     timeoutMs = DEFAULT_HTTP_TIMEOUT_MS,
+    signal?: AbortSignal,
   ): Promise<JsonRpcResponse> {
-    const response = await this.post(message, timeoutMs);
+    const response = await this.post(message, timeoutMs, signal);
     this.captureSessionId(response);
 
     const contentType = mediaType(response.headers.get('content-type'));

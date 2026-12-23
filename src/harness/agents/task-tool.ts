@@ -8,7 +8,9 @@
  * `check_agent` 是配套的查询/有界等待工具，只对后台子 Agent 有意义。
  */
 
+import { validWritePath } from './agent-worktree.js';
 import type { ToolDefinition } from '../../llm/types.js';
+import { teamTool } from './team-board.js';
 import { BUILTIN_AGENT_TYPES, findAgentType, type AgentTypeDefinition } from './agent-types.js';
 
 export const TASK_TOOL_NAME = 'task';
@@ -22,15 +24,19 @@ export interface TaskToolInput {
   prompt: string;
   subagentType: AgentTypeDefinition;
   runInBackground: boolean;
+  worktreePaths?: string[];
+  contextPaths?: string[];
 }
 
 export interface CheckAgentInput {
   agentId?: string;
+  agentIds?: string[];
   waitMs: number;
 }
 
 export function createTaskToolDefinition(
   types: readonly AgentTypeDefinition[] = BUILTIN_AGENT_TYPES,
+  allowBackground = true,
 ): ToolDefinition {
   const typeLines = types.map(t => `- ${t.name}: ${t.whenToUse}`).join('\n');
   return {
@@ -39,8 +45,9 @@ export function createTaskToolDefinition(
       'Launch a sub-agent that works autonomously on a self-contained task and returns its final report.',
       'The sub-agent starts with an empty context: it cannot see this conversation, so the prompt must contain everything it needs.',
       'Several task calls in the same reply run in parallel. By default the call blocks the main agent until the sub-agent finishes.',
-      'Set run_in_background:true to return immediately with an agentId and keep working; fetch the result with check_agent, or it will be injected into your next round automatically.',
-      'Changes made by a general sub-agent are written directly to the workspace; review them and run the final verification yourself.',
+      allowBackground ? 'Set run_in_background:true to return immediately with an agentId and keep working; fetch the result with check_agent, or it will be injected into your next round automatically.'
+        : 'This interface supports foreground tasks only. Submit independent tasks together.',
+      'By default, general agents write in the shared workspace. Prefer isolation=worktree for independent changes based on Git HEAD. Review and verify the integrated result.',
       '',
       'Available subagent_type values:',
       typeLines,
@@ -61,10 +68,26 @@ export function createTaskToolDefinition(
           enum: types.map(t => t.name),
           description: 'Which kind of sub-agent to launch.',
         },
-        run_in_background: {
+        resume_agent_id: {
+          type: 'string',
+          description: 'Continue a stopped agent in this workspace as a fresh task with its handoff. Provide a new prompt and recheck external effects before retrying.',
+        },
+        isolation: {
+          type: 'string', enum: ['shared', 'worktree'],
+          description: 'Use worktree for parallel general agents in a Git repository. Starts from HEAD without local edits. On success merges only unchanged targets. Conflicts remain in a separate worktree for review.',
+        },
+        context_paths: {
+          type:'array', items:{type:'string'}, maxItems:64,
+          description:'Optional read-only tracked files whose uncommitted changes are needed by this worktree. Must be disjoint from write_paths. Checked again on merge.',
+        },
+        write_paths: {
+          type: 'array', items: { type: 'string' }, maxItems: 64,
+          description: 'Required for worktree. Exact relative file names with forward slashes, no globs. Assign disjoint files to parallel agents.',
+        },
+        ...(allowBackground ? { run_in_background: {
           type: 'boolean',
           description: 'Run the sub-agent in the background: return immediately and receive its result later (via check_agent or automatic injection). Default false.',
-        },
+        } } : {}),
       },
       required: ['description', 'prompt', 'subagent_type'],
     },
@@ -87,6 +110,10 @@ export function createCheckAgentToolDefinition(): ToolDefinition {
           type: 'string',
           description: 'The agentId returned when the background sub-agent was started. Omit to list all agents.',
         },
+        agentIds: {
+          type: 'array', items: { type: 'string' }, maxItems: 8,
+          description: 'Join up to 8 agents concurrently with one shared waitMs deadline. Use instead of agentId.',
+        },
         waitMs: {
           type: 'number',
           description: 'Maximum milliseconds to wait for a terminal state (default 0, max 60000).',
@@ -100,14 +127,16 @@ export function createCheckAgentToolDefinition(): ToolDefinition {
 export function ensureTaskTool(
   tools: ToolDefinition[],
   types: readonly AgentTypeDefinition[] = BUILTIN_AGENT_TYPES,
+  allowBackground = true,
 ): ToolDefinition[] {
   if (tools.length === 0) return tools;
   const next = tools.some(t => t.name === TASK_TOOL_NAME)
     ? tools
-    : [...tools, createTaskToolDefinition(types)];
-  return next.some(t => t.name === CHECK_AGENT_TOOL_NAME)
+    : [...tools, createTaskToolDefinition(types, allowBackground)];
+  const ready = next.some(t => t.name === CHECK_AGENT_TOOL_NAME)
     ? next
     : [...next, createCheckAgentToolDefinition()];
+  return ready.some(t => t.name === teamTool.name) ? ready : [...ready,teamTool];
 }
 
 export function stripTaskTool(tools: ToolDefinition[]): ToolDefinition[] {
@@ -134,6 +163,23 @@ export function parseTaskToolInput(args: Record<string, unknown> | undefined): P
       error: `Unknown subagent_type "${rawType}". Available: ${BUILTIN_AGENT_TYPES.map(t => t.name).join(', ')}`,
     };
   }
+  if (args?.isolation !== undefined && args.isolation !== 'shared' && args.isolation !== 'worktree') {
+    return { ok: false, error: 'Unknown task isolation' };
+  }
+  const paths = args?.write_paths;
+  const contextPaths = args?.context_paths;
+  if(contextPaths !== undefined && (args?.isolation!=='worktree'|| !Array.isArray(contextPaths)
+      || contextPaths.length>64 || !contextPaths.every(validWritePath)
+      || contextPaths.some(p=>Array.isArray(paths)&&paths.includes(p)))){
+    return {ok:false,error:'Use up to 64 exact, read-only context_paths separate from worktree write_paths'};
+  }
+  if (args?.isolation === 'worktree' && (subagentType.readOnly || !Array.isArray(paths)
+      || !paths.length || paths.length > 64 || !paths.every(validWritePath))) {
+    return { ok: false, error: 'Worktree tasks require a general agent and 1–64 exact relative write_paths' };
+  }
+  if (paths !== undefined && args?.isolation !== 'worktree') {
+    return { ok: false, error: 'write_paths requires isolation=worktree' };
+  }
   const runInBackground = args?.run_in_background === true || args?.runInBackground === true;
   return {
     ok: true,
@@ -142,6 +188,8 @@ export function parseTaskToolInput(args: Record<string, unknown> | undefined): P
       prompt,
       subagentType,
       runInBackground,
+      ...(Array.isArray(paths) ? { worktreePaths: [...new Set(paths)] } : {}),
+      ...(Array.isArray(contextPaths)?{contextPaths:[...new Set(contextPaths)]}:{}),
     },
   };
 }
@@ -154,9 +202,18 @@ export function parseCheckAgentInput(
   args: Record<string, unknown> | undefined,
 ): ParsedCheckAgentInput {
   const rawId = typeof args?.agentId === 'string' ? args.agentId.trim() : '';
+  if (args?.agentIds !== undefined) {
+    const ids = args.agentIds;
+    if (rawId || !Array.isArray(ids) || ids.length < 1 || ids.length > 8
+      || ids.some(id => typeof id !== 'string' || !id.trim())) {
+      return { ok: false, error: 'Use agentId or an array of 1–8 non-empty agentIds.' };
+    }
+  }
   const rawWait = typeof args?.waitMs === 'number' ? args.waitMs : Number(args?.waitMs);
   const waitMs = Number.isFinite(rawWait)
     ? Math.max(0, Math.min(CHECK_AGENT_MAX_WAIT_MS, Math.floor(rawWait)))
     : 0;
-  return { ok: true, input: { ...(rawId ? { agentId: rawId } : {}), waitMs } };
+  const ids = args?.agentIds as string[] | undefined;
+  const agentIds = ids && [...new Set(ids.map(id => id.trim()))];
+  return { ok: true, input: { ...(rawId ? { agentId: rawId } : {}), ...(agentIds ? { agentIds } : {}), waitMs } };
 }

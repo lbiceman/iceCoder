@@ -80,9 +80,10 @@ export type MemoryDecayStatus = 'fresh' | 'stale' | 'expired';
  * - 高置信度（>=0.8）记忆的衰减阈值翻倍（用户明确声明的偏好不容易过时）
  * - 从未被召回的记忆衰减更快
  */
-export function getMemoryDecayStatus(memory: MemoryHeader): MemoryDecayStatus {
+export function getMemoryDecayStatus(memory: MemoryHeader, now = Date.now()): MemoryDecayStatus {
+  if (memory.expiresAtMs != null && now >= memory.expiresAtMs) return 'expired';
   const lastActiveMs = Math.max(memory.lastRecalledMs || 0, memory.mtimeMs);
-  const daysSinceActive = Math.max(0, Math.floor((Date.now() - lastActiveMs) / 86_400_000));
+  const daysSinceActive = Math.max(0, Math.floor((now - lastActiveMs) / 86_400_000));
 
   // 高置信度记忆衰减更慢
   const confidenceMultiplier = (memory.confidence || DEFAULT_CONFIDENCE_FALLBACK) >= HIGH_CONFIDENCE_THRESHOLD ? HIGH_CONFIDENCE_DECAY_MULTIPLIER : 1;

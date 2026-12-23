@@ -401,14 +401,17 @@ export const ChatPetBridge = (() => {
           }
           const sr = step.stopReason;
           const cs = step.completionStatus;
-          if (cs === 'failed') {
+          if (step.completionReason === 'verification_failed') {
+            sessionPet.setState('error');
+            bubble(t('etl.verificationFailed'));
+          } else if (cs === 'failed') {
             sessionPet.setState('error');
             bubble(step.content || t('pet.notDone'));
           } else if (cs === 'paused') {
             sessionPet.setState('idle');
             bubble(step.content || t('pet.paused'));
           } else if (cs === 'completed_unverified') {
-            sessionPet.setState('clap');
+            sessionPet.setState('idle');
             bubble(t('pet.doneUnverified'));
           } else if (sr === 'error') {
             sessionPet.setState('error');

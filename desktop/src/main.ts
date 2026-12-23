@@ -197,7 +197,7 @@ function bindMainWindowCloseHandler(win: BrowserWindow): void {
   });
 }
 
-async function pickWorkspaceInteractive(): Promise<string | null> {
+async function pickWorkspaceInteractive(persist = true): Promise<string | null> {
   if (!mainWindow) return null;
   const result = await dialog.showOpenDialog(mainWindow, {
     title: '选择工作区文件夹',
@@ -205,7 +205,7 @@ async function pickWorkspaceInteractive(): Promise<string | null> {
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const ws = result.filePaths[0];
-  writeWorkspace(ws);
+  if (persist) writeWorkspace(ws);
   return ws;
 }
 
@@ -253,7 +253,8 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle(IPC.WORKSPACE_PICK, async () => {
+  ipcMain.handle(IPC.WORKSPACE_PICK, async (_event, scope?: string) => {
+    if (scope === 'session') return pickWorkspaceInteractive(false);
     const ws = await pickWorkspaceInteractive();
     broadcastWorkspace(ws);
     return ws;

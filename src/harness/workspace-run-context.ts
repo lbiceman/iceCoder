@@ -1,3 +1,4 @@
+import { discoverSkills } from '../skills/skill-catalog.js';
 import type { FileParser } from '../parser/file-parser.js';
 import type { LLMAdapterInterface, ToolDefinition } from '../llm/types.js';
 import type { MCPManager } from '../mcp/mcp-manager.js';
@@ -30,6 +31,7 @@ export interface ResolvedWorkspaceToolContext {
   toolExecutor: ToolExecutor;
   toolRegistry: ToolRegistry;
   toolDefs: ToolDefinition[];
+  skillContext?: string;
 }
 
 /** Web/CLI 共用：解析锁定目录并按需重建 ToolSystem（cwd 与 guard 一致）。 */
@@ -50,6 +52,10 @@ export async function resolveWorkspaceToolContext(
     llmAdapter: params.llmAdapter,
   });
 
+  const catalog = await discoverSkills(effectiveWorkspaceRoot);
+  for (const tool of catalog.tools(params.userMessage)) toolSystem.registry.register(tool);
+  const skillContext = await catalog.explicitContext(params.userMessage);
+
   for (const tool of await collectSessionProvidedTools({ sessionId: params.sessionId })) {
     toolSystem.registry.register(tool);
   }
@@ -61,6 +67,7 @@ export async function resolveWorkspaceToolContext(
 
   return {
     workspace,
+    skillContext,
     effectiveWorkspaceRoot,
     toolExecutor: toolSystem.executor,
     toolRegistry: toolSystem.registry,

@@ -3,6 +3,7 @@
  * 处理提供者配置的保存和加载（data/config.json）。
  */
 
+import { providerCompactionCapForProvider } from '../../harness/context-window-tier.js';
 import { Router, type Request, type Response } from 'express';
 import fs from 'fs/promises';
 import path from 'path';
@@ -90,7 +91,7 @@ function maskApiKey(apiKey: string): string {
  */
 export async function resolveDefaultChatModelMeta(
   explicitConfigPath?: string,
-): Promise<{ modelName: string; maxContextTokens: number; maxOutputTokens: number } | null> {
+): Promise<{ modelName: string; maxContextTokens: number; maxOutputTokens: number; compactionCap?: number } | null> {
   const configFile = resolveConfigPath(explicitConfigPath);
   try {
     const raw = await fs.readFile(configFile, 'utf-8');
@@ -99,8 +100,10 @@ export async function resolveDefaultChatModelMeta(
     const p = providers.find(pp => pp.isDefault) ?? providers[0];
     if (!p) return null;
     const activeModel = resolveActiveModelName(p);
+    const cap = providerCompactionCapForProvider({ ...p, modelName: activeModel });
     return {
       modelName: activeModel,
+      ...(cap ? { compactionCap: cap } : {}),
       maxContextTokens: p.maxContextTokens ?? getModelMaxContext(activeModel),
       maxOutputTokens: p.parameters?.maxTokens ?? getModelMaxOutputTokens(activeModel),
     };

@@ -2,12 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { scheduledTaskLlmSucceeded } from '../../src/session/scheduled-task-events.js';
 
 describe('scheduledTaskLlmSucceeded', () => {
-  it('有模型正文就算成功，不管停止原因', () => {
-    expect(scheduledTaskLlmSucceeded('model_done', '已完成。')).toBe(true);
-    expect(scheduledTaskLlmSucceeded('completion_failed', '已完成。写出了总结文件。')).toBe(true);
-    expect(scheduledTaskLlmSucceeded('completion_paused', '先停在这里。')).toBe(true);
-    expect(scheduledTaskLlmSucceeded('circuit_breaker', '做到这里。')).toBe(true);
-    expect(scheduledTaskLlmSucceeded('max_rounds', '已写出文件。')).toBe(true);
+  it('只接受正常完成的回复，停止和未验收状态不报成功', () => {
+    expect(scheduledTaskLlmSucceeded('model_done', '完成', 'completed')).toBe(true);
+    for (const reason of ['timeout', 'max_rounds', 'circuit_breaker', 'completion_failed', 'completion_paused', 'user_abort', 'token_budget'] as const) {
+      expect(scheduledTaskLlmSucceeded(reason, '已完成')).toBe(false);
+    }
+    for (const status of ['completed_unverified', 'failed', 'paused']) {
+      expect(scheduledTaskLlmSucceeded('model_done', '已完成', status)).toBe(false);
+    }
   });
 
   it('没有正文不算成功，正常收口也不例外', () => {

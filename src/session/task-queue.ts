@@ -18,6 +18,7 @@ export interface QueuedTask {
   continuation?: boolean;
   /** 由定时任务投递时的任务 id，用于回写执行结果。 */
   scheduledTaskId?: string;
+  autoApprove?: boolean;
 }
 
 export type TaskEnqueueInput = Omit<QueuedTask, 'id' | 'enqueuedAt'> & { text: string };
@@ -40,6 +41,7 @@ function toQueuedTask(task: TaskEnqueueInput, id: string, enqueuedAt: number): Q
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(task.continuation ? { continuation: true } : {}),
     ...(task.scheduledTaskId ? { scheduledTaskId: task.scheduledTaskId } : {}),
+    ...(task.scheduledTaskId && task.autoApprove === true ? { autoApprove: true } : {}),
   };
 }
 

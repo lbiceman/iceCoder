@@ -68,7 +68,7 @@ const READ_TOOLS: Record<string, true> = {
 };
 
 /** 与 etl-chronicle.ts 的 TEST_COMMAND_RE 同步。 */
-const TEST_COMMAND_RE = /(?:^|[^\w.-])(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\b|\b(?:vitest|jest|pytest|phpunit|rspec)\b|\bgo\s+test\b|\bcargo\s+test\b|\bmvn\s+(?:test|verify)\b|\bgradle(?:w)?\s+test\b|\bdotnet\s+test\b|\bctest\b/i;
+const TEST_COMMAND_RE = /(?:^|[;&|\n])\s*(?:\w+=\S+\s+)*(?:(?:npx|bunx|pnpm\s+exec|uv\s+run)\s+)?(?:[^\s;&|]*[\\/])?(?:(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\b|(?:vitest|jest|pytest|phpunit|rspec|ctest)\b|(?:go|cargo|gradlew?(?:\.bat)?|dotnet|swift)\s+test\b|(?:bundle\s+exec\s+rspec|php\s+\S*phpunit)\b|mvnw?(?:\.cmd)?\s+(?:test|verify)\b|(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\s+-m\s+(?:pytest|unittest)\b|node\s+(?:--test\b|(?:\S*[\\/])?(?:test|[\w.-]+\.(?:test|spec))\.[cm]?js\b))/i;
 
 const DIFF_LCS_MAX = 350;
 const DIFF_OUTPUT_MAX = 200;
@@ -193,16 +193,17 @@ export function tracesForChapter(
 }
 
 export function pickTestVerdict(traces: readonly SceneTrace[]): ChapterTestVerdict {
-  let verdict: ChapterTestVerdict = 'none';
+  const results = new Map<string, ChapterTestVerdict>();
   for (const trace of traces) {
     if (trace.toolName !== 'run_command') continue;
     if (!isTestCommand(trace.detail)) continue;
     const status = traceStatus(trace.status);
-    if (status === 'failed') verdict = 'failed';
-    else if (status === 'running') verdict = 'running';
-    else verdict = 'passed';
+    results.set(trace.detail.trim(), status === 'done' ? 'passed' : status);
   }
-  return verdict;
+  const current = new Set(results.values());
+  if (current.has('failed')) return 'failed';
+  if (current.has('running')) return 'running';
+  return current.size ? 'passed' : 'none';
 }
 
 function writeOp(toolName: string): ChapterSceneOp {

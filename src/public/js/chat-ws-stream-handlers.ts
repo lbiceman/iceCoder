@@ -141,6 +141,7 @@ export const ChatWsStreamHandlers = (() => {
           iteration: step && step.iteration,
           stopReason: step && step.stopReason,
           completionStatus: step && step.completionStatus,
+          completionReason: step && step.completionReason,
           ts: Date.now(),
         });
       } catch (_e) { /* observer must not affect chat */ }

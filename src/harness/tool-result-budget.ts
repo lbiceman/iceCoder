@@ -34,6 +34,16 @@ export interface ToolResultBudget {
 
 /** 发送前为易变块（运行时状态、工作区锚点等）预留的 token；写入时它们还没生成 */
 export const EPHEMERAL_RESERVE_TOKENS = 2_000;
+/** Respect configured output ceilings when viable. Do not spend most of a small window on output. */
+export function outputAllowance(window: number, configured = DEFAULT_AGENT_MAX_OUTPUT_TOKENS): number {
+  const ceiling = Number.isFinite(configured) && configured > 0 ? configured : DEFAULT_AGENT_MAX_OUTPUT_TOKENS;
+  return Math.max(1, Math.floor(ceiling <= window / 2 ? ceiling : window / 3));
+}
+
+export function ephemeralAllowance(window: number): number {
+  return Math.min(EPHEMERAL_RESERVE_TOKENS, Math.floor(window * 0.06));
+}
+
 /** 单条结果最多占本轮剩余 token 的这个比例，给同批后续结果留空间 */
 const REMAINING_SHARE = 0.5;
 /** 余量收紧后的参考下限；真实剩余更少时服从剩余 */
@@ -44,7 +54,7 @@ const OMIT_BELOW_TOKENS = 300;
 export const SPILL_ALWAYS_MIN_CHARS = 1_000;
 
 const COMMAND_TOOLS = new Set(['run_command', 'git', 'shell_exec']);
-const SEARCH_TOOLS = new Set(['grep', 'glob']);
+const SEARCH_TOOLS = new Set(['grep', 'glob', 'code_intelligence', 'review_changes']);
 const WEB_TOOLS = new Set(['fetch_url', 'web_search']);
 
 export function classifyToolResult(toolName: string, success: boolean): ToolResultClass {
@@ -88,7 +98,8 @@ export function resolveToolResultBudget(input: {
   tier?: ContextWindowTier;
 }): ToolResultBudget {
   const cls = classifyToolResult(input.toolName, input.success);
-  const room = resolveContextHardLimit(input.contextWindowTokens, input.maxOutputTokens)
+  const room = resolveContextHardLimit(input.contextWindowTokens,
+    outputAllowance(input.contextWindowTokens, input.maxOutputTokens), ephemeralAllowance(input.contextWindowTokens))
     - input.effectiveUsedTokens;
   const guard = remainingCap(room);
 

@@ -85,7 +85,7 @@ export class SkillRegistry {
    * 原始展示文本保持不变，仅 augmentedText 用于 Harness。
    */
   async resolveMessage(text: string): Promise<SkillResolveResult | null> {
-    const filenames = parseAllSkillRefsFromMessage(text);
+    const filenames = parseAllSkillRefsFromMessage(text).filter(name => !name.startsWith('project:'));
     if (!filenames.length) return null;
 
     const sections: string[] = [];

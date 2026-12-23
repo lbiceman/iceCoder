@@ -1,9 +1,10 @@
 import type { UnifiedMessage } from '../llm/types.js';
-import { buildMessagesForLlm } from './harness-api-messages.js';
+import { fitRequestWindow } from './request-window.js';
 import { shouldApplyCasualHarness } from './casual-mode.js';
 import type { CompactionDeps } from './harness-compaction.js';
 import { maybeCompact } from './harness-compaction.js';
-import { takeBgStatusForInjection } from './harness-bg-summary.js';
+import { resolveVerificationPlan } from './verification-plan.js';
+import { composeBgStatusUserMessage } from './harness-bg-summary.js';
 import { formatBackgroundInjection } from './agents/agent-background-hub.js';
 import { mergeAgentFileChanges } from './agents/agent-merge.js';
 import type { AgentSpawner } from './agents/agent-spawner.js';
@@ -40,11 +41,12 @@ import type {
   StreamFunction,
 } from './types.js';
 import { timeAsync, timeSync } from './harness-timing.js';
-import { enforcePreSendBudget, resolveBudgetCalibration } from './context-budget-guard.js';
+import { resolveBudgetCalibration } from './context-budget-guard.js';
 import { measureLiveToolResultSavings } from './tool-result-budget.js';
 import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import { DEFAULT_AGENT_MAX_OUTPUT_TOKENS } from '../config/model-capabilities.js';
 export interface RoundPrepDeps extends CompactionDeps, StopHandlerDeps {
+  mailbox?: import('./agents/team-board.js').Mailbox;
   loopController: LoopController;
   memoryIntegration: HarnessMemoryIntegration;
   runtimeTelemetry?: RuntimeTelemetry;
@@ -68,7 +70,7 @@ export interface PrepareHarnessRoundArgs {
 }
 
 export type PrepareHarnessRoundResult =
-  | { action: 'continue'; normalizedMsgs: UnifiedMessage[]; round: number }
+  | { action: 'continue'; normalizedMsgs: UnifiedMessage[]; round: number; maxTokens: number; acknowledge: () => Promise<void> }
   | { action: 'stop'; result: HarnessResult };
 
 /** 用户在问以前记下的约定、偏好或配置。普通「上次测试失败」不算。 */
@@ -140,6 +142,14 @@ export async function prepareHarnessRound(
     }
   }
 
+  if (alsoNotes.length && state.sessionGoalAnchor && deps.workspaceRoot) {
+    state.verificationPlanResolution = await resolveVerificationPlan({
+      goal: state.sessionGoalAnchor,
+      workspaceRoot: deps.workspaceRoot,
+      changedFiles: state.taskState.snapshot().filesChanged,
+    });
+  }
+
   await timeAsync('prep_compact', () => maybeCompact(deps, {
     messages: msgs,
     chatFn,
@@ -183,31 +193,34 @@ export async function prepareHarnessRound(
   if (deps.ephemeralSystemContext) {
     ephemeralBlocks.push(deps.ephemeralSystemContext);
   }
+  const sessionId = deps.sessionId ?? 'default';
+  const root = deps.workspaceRoot;
+  const bgStatus = root ? composeBgStatusUserMessage(sessionId, root) : null;
+  const spawner = deps.agentSpawner;
+  const incomplete = root ? spawner?.teamFor?.(root).unfinished() : undefined;
+  if (incomplete?.length) ephemeralBlocks.push('[Unfinished team jobs] '+incomplete.join(', ')
+    +'. Use agent_team list. Check current files and verification before trusting previous progress.');
+  const reports = spawner?.nextBackgroundBatch() ?? [];
+  const batch = deps.mailbox?.batch();
+  if (batch) ephemeralBlocks.push(batch.content);
+  for (const item of reports) {
+    // takeOutcome is destructive by design. A retry must not count the same edit twice.
+    const outcome = spawner?.takeOutcome('bg:' + item.agentId);
+    if (outcome) mergeAgentFileChanges(item.toolCallId, outcome, state);
+  }
+  if (state.transition === 'compaction_retry' || state.transition === 'llm_error_retry') {
+    state.runtimeStateHash = '';
+    state.workspaceAnchorHash = undefined;
+  }
   const runtimeContext = prepareRuntimeContextEphemeral(state);
   if (runtimeContext) ephemeralBlocks.push(runtimeContext);
 
   const workspaceAnchor = prepareWorkspaceAnchorEphemeral(state);
   if (workspaceAnchor) ephemeralBlocks.push(workspaceAnchor);
 
-  // 后台任务摘要：running 5min 节流；任意终态 dirty 立即注入。启动 ≠ 通过，由模型看 exit。
-  if (deps.workspaceRoot) {
-    const sessionId = deps.sessionId ?? 'default';
-    const bgStatus = takeBgStatusForInjection(sessionId, deps.workspaceRoot);
-    if (bgStatus) {
-      ephemeralBlocks.push(bgStatus);
-    }
-  }
-
-  // 后台子 Agent：把已完成、尚未注入的报告发给模型，并把改动并入父状态，避免主 Agent 对后台结果失忆。
+  if (bgStatus) ephemeralBlocks.push(bgStatus.content);
+  if (reports.length) ephemeralBlocks.push(formatBackgroundInjection(reports));
   if (deps.agentSpawner) {
-    const drained = deps.agentSpawner.drainBackgroundResults();
-    if (drained.length > 0) {
-      for (const item of drained) {
-        const outcome = deps.agentSpawner.takeOutcome(item.toolCallId);
-        if (outcome) mergeAgentFileChanges(item.toolCallId, outcome, state);
-      }
-      ephemeralBlocks.push(formatBackgroundInjection(drained));
-    }
     const live = deps.agentSpawner
       .listBackgroundViews()
       .filter(v => v.status === 'running' || v.status === 'queued');
@@ -258,40 +271,26 @@ export async function prepareHarnessRound(
     state.taskSwitchInjected = true;
   }
 
-  let normalizedMsgs = timeSync('prep_build_msgs', () =>
-    buildMessagesForLlm(msgs, { blocks: ephemeralBlocks }),
-  );
-  const budgetCheck = enforcePreSendBudget({
-    canonical: msgs,
-    view: normalizedMsgs,
-    tools: currentTools,
-    contextWindowTokens: readEffectiveContextWindowTokens(),
-    maxOutputTokens: deps.agentMaxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
-    calibration: resolveBudgetCalibration(
-      deps.loopController.getState().lastInputTokens,
-      state.lastSentEstimatedTokens,
-    ),
-  });
-  state.lastSentEstimatedTokens = budgetCheck.estimatedTokens;
-  if (budgetCheck.shrunkResults > 0) {
-    normalizedMsgs = buildMessagesForLlm(msgs, { blocks: ephemeralBlocks });
-  }
-  if (budgetCheck.shrunkResults > 0 || budgetCheck.overflowTokens > 0) {
+  const { normalized: normalizedMsgs, budget: budgetCheck, maxTokens, removed } =
+    timeSync('prep_build_msgs', () => fitRequestWindow({
+      messages: msgs, blocks: ephemeralBlocks, tools: currentTools,
+      window: readEffectiveContextWindowTokens(),
+      output: deps.agentMaxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
+      calibration: resolveBudgetCalibration(deps.loopController.getLiveApiPromptTokens(), state.lastSentEstimatedTokens),
+    }));
+  if (removed || budgetCheck.shrunkResults > 0 || budgetCheck.overflowTokens > 0) {
     deps.runtimeTelemetry?.recordContextBudget({
       round,
       totalTokens: budgetCheck.totalTokens,
       limitTokens: budgetCheck.limitTokens,
       shrunkResults: budgetCheck.shrunkResults,
+      removedFromView: removed,
+      maxOutputTokens: maxTokens,
       shrunkTokens: budgetCheck.shrunkTokens,
       overflowTokens: budgetCheck.overflowTokens,
       calibration: budgetCheck.calibration,
     });
-    if (budgetCheck.overflowTokens > 0) {
-      console.warn(
-        `[harness] 请求仍超出上下文硬上限 ${budgetCheck.overflowTokens} tokens `
-        + `(total≈${budgetCheck.totalTokens}, limit=${budgetCheck.limitTokens})；交给 provider 报错后的紧急压缩`,
-      );
-    }
+    if (removed) console.debug(`[harness] Omitted ${removed} historical messages from this request only.`);
   }
   deps.runtimeTelemetry?.recordToolResultSavings({ round, ...measureLiveToolResultSavings(msgs) });
 
@@ -299,7 +298,7 @@ export async function prepareHarnessRound(
     return {
       action: 'stop',
       result: await handleHarnessStop(deps, {
-        reason: 'user_abort',
+        reason: deps.loopController.abortReason(),
         messages: msgs,
         chatFn,
         tools: currentTools,
@@ -311,5 +310,21 @@ export async function prepareHarnessRound(
     };
   }
 
-  return { action: 'continue', normalizedMsgs, round };
+  if (budgetCheck.overflowTokens > 0) {
+    console.warn(`[harness] 请求仍超出上下文硬上限 ${budgetCheck.overflowTokens} tokens，已暂停发送。`);
+    return {
+      action: 'stop',
+      result: await handleHarnessStop(deps, {
+        reason: 'user_checkpoint', messages: msgs, chatFn, tools: currentTools, logger, onStep, streamFn, runtimeState: state,
+        finalContent: `当前请求预计需要 ${budgetCheck.totalTokens} 个输入 token，超过可用的 ${budgetCheck.limitTokens}。已暂停发送。请缩短输入、减少附件或使用更大的上下文窗口。`,
+      }),
+    };
+  }
+  const acknowledge = async () => {
+    state.lastSentEstimatedTokens = budgetCheck.estimatedTokens;
+    batch?.acknowledge();
+    await spawner?.acknowledgeBackgroundResults(reports);
+    bgStatus?.acknowledge();
+  };
+  return { action: 'continue', normalizedMsgs, round, acknowledge, maxTokens };
 }

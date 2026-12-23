@@ -26,6 +26,39 @@ describe('MCPClient Streamable HTTP', () => {
     vi.unstubAllGlobals();
   });
 
+  it('propagates cancellation through HTTP without closing the shared session', async () => {
+    const token = new AbortController();
+    const cancelled: number[] = [];
+    let requestId = -1;
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const rpc = JSON.parse(String(init.body ?? '{}'));
+      if (rpc.method === 'initialize') {
+        return Response.json({jsonrpc:'2.0',id:rpc.id,result:{
+          protocolVersion:'2025-06-18',capabilities:{tools:{}},serverInfo:{name:'fake',version:'1'},
+        }});
+      }
+      if (rpc.method === 'tools/call' && rpc.params.name === 'slow') {
+        requestId = rpc.id;
+        const signal = init.signal!;
+        return new Promise<Response>((_, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason), {once:true});
+          queueMicrotask(() => token.abort());
+        });
+      }
+      if (rpc.method === 'notifications/cancelled') cancelled.push(rpc.params.requestId);
+      if (rpc.method === 'tools/call') return Response.json({jsonrpc:'2.0',id:rpc.id,result:{content:[{type:'text',text:'ok'}]}});
+      return new Response(null, {status:202});
+    });
+    const client = new MCPClient('http-cancel', {type:'streamablehttp',url:'https://mcp.example.com'});
+    await client.start();
+    try {
+      await expect(client.callTool('slow', {}, token.signal)).rejects.toMatchObject({name:'AbortError'});
+      expect(cancelled).toEqual([requestId]);
+      expect((await client.callTool('next', {})).content[0]?.text).toBe('ok');
+      expect(client.isReady).toBe(true);
+    } finally { await client.stop(); }
+  });
+
   it('initialize + tools/list 走 POST，并回传 Mcp-Session-Id 与 Authorization', async () => {
     fetchMock.mockImplementation(async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { id?: number; method?: string };

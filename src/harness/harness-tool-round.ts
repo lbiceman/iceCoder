@@ -37,6 +37,7 @@ import type { TokenBudgetTracker } from './token-budget.js';
 import { emitLightweightSnapshotBoundary } from './checkpoint-snapshot.js';
 import { classifyToolRoundProgress } from './tool-round-progress.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
+import { getToolMetadata } from '../tools/tool-metadata.js';
 import { redactToolCalls } from '../tools/tool-argument-redaction.js';
 import { recordToolOperationOutcomes } from './operation-outcome.js';
 import {
@@ -44,7 +45,7 @@ import {
   mergeAgentFileChanges,
   type AgentTaskOutcome,
 } from './agents/agent-merge.js';
-import { TASK_TOOL_NAME } from './agents/task-tool.js';
+import { CHECK_AGENT_TOOL_NAME, TASK_TOOL_NAME } from './agents/task-tool.js';
 import {
   recordVerificationCommandResult,
   syncVerificationWorkspaceMutation,
@@ -74,7 +75,7 @@ export interface ToolRoundDeps
   agentMaxOutputTokens?: number;
   abortSignal?: AbortSignal;
   /** 本轮 task 调用的子 Agent 结果来源（改动文件与验证证据并入父状态） */
-  agentSpawner?: Pick<import('./agents/agent-spawner.js').AgentSpawner, 'takeOutcome'>;
+  agentSpawner?: Pick<import('./agents/agent-spawner.js').AgentSpawner, 'takeOutcome' | 'takeCheckedOutcomes'>;
 }
 
 export interface RunHarnessToolRoundArgs {
@@ -129,6 +130,7 @@ export async function runHarnessToolRound(
     }),
   });
 
+  const beforeBatch = msgs.length;
   msgs.push({
     role: 'assistant',
     content: prepareAssistantContentForHistory(response.content || ''),
@@ -156,6 +158,14 @@ export async function runHarnessToolRound(
 
   state.taskState.reconcileOrphanFileDeliverableWriteVersions(deps.workspaceRoot);
 
+  // A crash during a mutating batch must leave an explicit uncertainty marker.
+  // Exclude the unpaired assistant call, raw arguments and generated command text.
+  const pendingEffects = executableToolCalls.filter(t => !getToolMetadata(t.name).isReadOnly)
+    .map(t => t.name.slice(0, 100));
+  if (pendingEffects.length) {
+    await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage),
+      msgs.slice(0, beforeBatch), state, undefined, undefined, pendingEffects);
+  }
   deps.checkpointEngine?.setToolExecutionLock(true);
   deps.checkpointManager?.setPersistBlocked(true);
   let toolStats;
@@ -200,6 +210,11 @@ export async function runHarnessToolRound(
   const runCommandClassifications = new Map<string, RunCommandResultClassification>();
   const agentOutcomes: AgentTaskOutcome[] = [];
   for (const tc of executableToolCalls) {
+    if (tc.name === CHECK_AGENT_TOOL_NAME) {
+      for (const outcome of deps.agentSpawner?.takeCheckedOutcomes(tc.id) ?? []) {
+        mergeAgentFileChanges(tc.id, outcome, state);
+      }
+    }
     if (tc.name !== TASK_TOOL_NAME) continue;
     const outcome = deps.agentSpawner?.takeOutcome(tc.id);
     if (!outcome) continue;
@@ -273,7 +288,7 @@ export async function runHarnessToolRound(
     return {
       action: 'return',
       result: await handleHarnessStop(deps, {
-        reason: 'user_abort',
+        reason: deps.loopController.abortReason(),
         messages: msgs,
         chatFn,
         tools: currentTools,
@@ -367,8 +382,8 @@ export async function runHarnessToolRound(
   }
   // 只读空转（如读已有 src 模板）：不清零 consecutiveToolFailures，避免熔断永远达不到阈值。
 
-  // 运行中落盘不挡下一轮 LLM；队列仍串行，终态 save 会排在后面。
-  void saveTaskCheckpoint(
+  // Complete the durable receipt before another model call may start a new batch.
+  await saveTaskCheckpoint(
     deps,
     'running',
     resolveCheckpointUserGoal(state, userMessage),

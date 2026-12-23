@@ -1042,25 +1042,32 @@ export const ChatPage = (() => {
     if (!window.iceDesktop || typeof window.iceDesktop.onTaskDoneNotifyClick !== 'function') return;
     if (window.iceDesktop._iceTaskDoneNotifyClickBound) return;
     window.iceDesktop._iceTaskDoneNotifyClickBound = true;
-    window.iceDesktop.onTaskDoneNotifyClick((sessionId) => {
-      if (!sessionId || !window.ChatSessionStore) return;
-      if (window.ChatSessionStore.getActiveSessionId() === sessionId) return;
-      const wsSend = window.ChatWebSocket && typeof window.ChatWebSocket.send === 'function'
-        ? window.ChatWebSocket.send
-        : null;
-      window.ChatSessionStore.switchSession(sessionId, wsSend, (ok, runningTurn, workspacePayload, _degraded, bgTasks, runtime) => {
-        if (!ok) return;
-        if (workspacePayload && typeof window.ChatSessionStore.setSessionWorkspace === 'function') {
-          window.ChatSessionStore.setSessionWorkspace(sessionId, workspacePayload);
-        }
-        if (window.ChatSessionSidebar && typeof window.ChatSessionSidebar.renderList === 'function') {
-          window.ChatSessionSidebar.renderList();
-        }
-        if (window.MobileSessionDrawer && typeof window.MobileSessionDrawer.renderList === 'function') {
-          window.MobileSessionDrawer.renderList();
-        }
-        onSessionSwitched(sessionId, runningTurn, { bgTasks, ...(runtime || {}) });
-      });
+    window.iceDesktop.onTaskDoneNotifyClick(openSession);
+  }
+
+  function openSession(sessionId) {
+    if (!sessionId || !window.ChatSessionStore) return;
+    if (isMobileShell() && window.AppRouter?.navigateWorkChat) {
+      window.ChatExecutionPlan?.minimize?.();
+      window.AppRouter.navigateWorkChat(sessionId);
+      return;
+    }
+    if (window.ChatSessionStore.getActiveSessionId() === sessionId) return;
+    const wsSend = window.ChatWebSocket && typeof window.ChatWebSocket.send === 'function'
+      ? window.ChatWebSocket.send
+      : null;
+    window.ChatSessionStore.switchSession(sessionId, wsSend, (ok, runningTurn, workspacePayload, _degraded, bgTasks, runtime) => {
+      if (!ok) return;
+      if (workspacePayload && typeof window.ChatSessionStore.setSessionWorkspace === 'function') {
+        window.ChatSessionStore.setSessionWorkspace(sessionId, workspacePayload);
+      }
+      if (window.ChatSessionSidebar && typeof window.ChatSessionSidebar.renderList === 'function') {
+        window.ChatSessionSidebar.renderList();
+      }
+      if (window.MobileSessionDrawer && typeof window.MobileSessionDrawer.renderList === 'function') {
+        window.MobileSessionDrawer.renderList();
+      }
+      onSessionSwitched(sessionId, runningTurn, { bgTasks, ...(runtime || {}) });
     });
   }
 
@@ -1528,15 +1535,37 @@ export const ChatPage = (() => {
     }
   }
 
-  function showRestoreConfirmDialog(messageId) {
+  async function showRestoreConfirmDialog(messageId) {
+    const sid = Session.getActiveId();
+    const en = document.documentElement.lang === 'en';
+    const lines = [];
+    try {
+      const res = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/chapters/' +
+        encodeURIComponent(messageId) + '/restore-preview', { cache: 'no-store' });
+      if (!res.ok) throw new Error();
+      const plan = await res.json();
+      for (const [key, label] of [['preserve', en ? 'Keep external or unverified changes' : '保留外部改动及无法核验的文件'],
+        ['remove', en ? 'Remove' : '删除'], ['restore', en ? 'Restore' : '恢复']]) {
+        const paths = plan[key];
+        if (!paths.length) continue;
+        lines.push(label + ' (' + paths.length + ')\n' + paths.slice(0, 6).join('\n') + (paths.length > 6 ? '\n…' : ''));
+      }
+    } catch {
+      notifyUser(en ? 'Unable to preview changes. Rollback cancelled.' : '无法预览文件变更，已取消回滚。', 'error');
+      return;
+    }
+    if (sid !== Session.getActiveId()) return;
+
     Modal.confirm({
       title: t('chat.rollbackTitle'),
-      message: t('chat.rollbackBody'),
+      message: [t('chat.rollbackBody'), ...lines].join('\n\n'),
+      dangerConfirm: true,
+      defaultFocus: 'cancel',
       type: 'warning',
       confirmText: t('chat.rollbackAction'),
       cancelText: t('common.cancel'),
     }).then((ok) => {
-      if (ok) dispatchRestoreRuntime(messageId);
+      if (ok && sid === Session.getActiveId()) dispatchRestoreRuntime(messageId);
     });
   }
 
@@ -2880,6 +2909,7 @@ export const ChatPage = (() => {
     render,
     onActivate,
     onSessionSwitched,
+    openSession,
     syncShellDockOnMount() { if (window.ChatShellDock) window.ChatShellDock.sync(); },
     clearShellDockCache(sessionId) { if (window.ChatShellDock) window.ChatShellDock.clearCache(sessionId); },
     hydrateShellDockForSession(sessionId, wsTasks) { if (window.ChatShellDock) window.ChatShellDock.hydrate(sessionId, wsTasks); },

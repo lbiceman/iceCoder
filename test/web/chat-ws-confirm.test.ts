@@ -65,9 +65,18 @@ describe('chat-ws-confirm first-win', () => {
     await expect(pending).resolves.toBe(false);
   });
 
-  it('无人值守会话的所有确认（含 shell 强制确认、子 Agent）直接通过且不留 pending', async () => {
+  it('默认拒绝无人值守确认并记录被拒的工具', async () => {
     const mod = await import('../../src/web/chat-ws-confirm.js');
-    mod.setSessionUnattended('sess-auto', true);
+    mod.setSessionUnattended('restricted', true);
+    await expect(mod.createToolConfirmHandler('restricted')('fs_operation', {})).resolves.toBe(false);
+    expect(mod.lastUnattendedDenial('restricted')).toBe('fs_operation');
+    mod.setSessionUnattended('restricted', false);
+    expect(mod.lastUnattendedDenial('restricted')).toBeUndefined();
+  });
+
+  it('明确授权的无人值守会话直接通过且不留 pending', async () => {
+    const mod = await import('../../src/web/chat-ws-confirm.js');
+    mod.setSessionUnattended('sess-auto', true, true);
     try {
       await expect(mod.createToolConfirmHandler('sess-auto')('fs_operation', { op: 'delete' })).resolves.toBe(true);
       await expect(mod.createAgentToolConfirmHandler('sess-auto')(

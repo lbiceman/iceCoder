@@ -3,11 +3,12 @@
  *
  * - general：默认模式下主 Agent 的全部工具（去掉禁止项），独立完成一块实现/修复/排查。
  * - explore：只读工具，用于大范围搜索与梳理，不改任何东西。
+ * - review / plan：仅在本地做代码审查或实施规划，不执行命令，也不编辑文档。
  */
 
 import type { ToolDefinition } from '../../llm/types.js';
 
-export type BuiltinAgentTypeName = 'general' | 'explore';
+export type BuiltinAgentTypeName = 'general' | 'explore' | 'review' | 'plan';
 
 export interface AgentTypeDefinition {
   name: string;
@@ -29,7 +30,21 @@ export const EXPLORE_AGENT_TYPE: AgentTypeDefinition = {
   readOnly: true,
 };
 
-export const BUILTIN_AGENT_TYPES: readonly AgentTypeDefinition[] = [GENERAL_AGENT_TYPE, EXPLORE_AGENT_TYPE];
+export const REVIEW_AGENT_TYPE: AgentTypeDefinition = {
+  name: 'review',
+  whenToUse: 'Read-only code review of local Git changes or a branch. Trace affected callers, regressions and missing tests. Provide file and line evidence.',
+  readOnly: true,
+};
+
+export const PLAN_AGENT_TYPE: AgentTypeDefinition = {
+  name: 'plan',
+  whenToUse: 'Read-only implementation planning across multiple components. Identify dependencies, affected files, risks and checks. Does not edit even the plan.',
+  readOnly: true,
+};
+
+export const BUILTIN_AGENT_TYPES: readonly AgentTypeDefinition[] = [
+  GENERAL_AGENT_TYPE, EXPLORE_AGENT_TYPE, REVIEW_AGENT_TYPE, PLAN_AGENT_TYPE,
+];
 
 export function findAgentType(name: string): AgentTypeDefinition | undefined {
   const key = name.trim().toLowerCase();
@@ -54,9 +69,14 @@ const EXCLUDED_FOR_ALL_PATTERNS: readonly RegExp[] = [
 ];
 
 const EXPLORE_ALLOWED_TOOLS = new Set([
+  'agent_team',
   'read_file',
   'glob',
   'grep',
+  'code_intelligence',
+  'review_changes',
+  'search_skills',
+  'read_skill',
   'file_info',
   'fs_operation',
   'parse_document',
@@ -92,6 +112,9 @@ export function isToolExcludedForAllAgents(name: string): boolean {
 export function isToolAllowedForAgentType(type: AgentTypeDefinition, name: string): boolean {
   if (isToolExcludedForAllAgents(name)) return false;
   if (!type.readOnly) return true;
+  if (type.name === 'review' || type.name === 'plan') {
+    return EXPLORE_ALLOWED_TOOLS.has(name) && !['web_search', 'fetch_url', 'list_drives', 'env_info'].includes(name);
+  }
   return EXPLORE_ALLOWED_TOOLS.has(name) || isReadOnlyMcpToolName(name);
 }
 

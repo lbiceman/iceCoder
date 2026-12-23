@@ -1,3 +1,4 @@
+import { awaitApproval } from './run-deadline.js';
 import type { UnifiedMessage, ToolCall, ToolDefinition } from '../llm/types.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
 import { getToolMetadata } from '../tools/tool-metadata.js';
@@ -80,10 +81,11 @@ export interface ToolExecutorDeps {
   permissionRules: ToolPermissionRule[];
   /** 为 true 时跳过 confirm / onConfirm；显式 deny 规则仍生效 */
   skipPermissionChecks?: boolean;
-  onConfirm?: (toolName: string, args: Record<string, any>) => Promise<boolean>;
+  onConfirm?: (toolName: string, args: Record<string, any>, signal?: AbortSignal) => Promise<boolean>;
   /** Shell 黑名单或工作区外写入确认。skipPermissionChecks 为 true 时不会调用。 */
   onShellMandatoryConfirm?: (
     request: import('./harness-permission-runtime.js').ShellMandatoryConfirmRequest,
+    signal?: AbortSignal,
   ) => Promise<boolean>;
   shellCollabActive?: boolean;
   workspaceRoot: string;
@@ -459,7 +461,9 @@ export async function executeToolCallsStreaming(
             toolName: confirmToolName,
             toolArgs: observableToolArgs(tc),
           });
-          const allowed = await deps.onShellMandatoryConfirm(req);
+          const confirm = deps.onShellMandatoryConfirm;
+          const allowed = await awaitApproval(harnessAbortSignal, () =>
+            harnessAbortSignal ? confirm(req, harnessAbortSignal) : confirm(req));
           if (!allowed) {
             shellMandatoryConfirmDenials?.add(denialKey);
             emitHarnessPolicyBlock({
@@ -541,7 +545,9 @@ export async function executeToolCallsStreaming(
       ) {
         const confirmToolName = formatConfirmToolName(tc);
         onStep?.({ type: 'tool_confirm', iteration, toolName: confirmToolName, toolArgs: observableToolArgs(tc) });
-        const allowed = await deps.onConfirm(confirmToolName, tc.arguments);
+        const confirm = deps.onConfirm;
+        const allowed = await awaitApproval(harnessAbortSignal, () =>
+          harnessAbortSignal ? confirm(confirmToolName, tc.arguments, harnessAbortSignal) : confirm(confirmToolName, tc.arguments));
         if (!allowed) {
           emitHarnessPolicyBlock({
             deps,
@@ -776,7 +782,7 @@ export async function executeToolCallsStreaming(
         // 命令里写明的删除/改写路径已由 collectSessionTouchedPaths 覆盖。
       }
       if (touchedPaths.length) {
-        await touchSessionTouchedPaths(checkpointSessionDir, checkpointSessionId, touchedPaths).catch((err) => {
+        await touchSessionTouchedPaths(checkpointSessionDir, checkpointSessionId, touchedPaths, deps.workspaceRoot).catch((err) => {
           console.debug(
             '[harness] touch session paths failed:',
             err instanceof Error ? err.message : err,

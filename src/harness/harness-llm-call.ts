@@ -85,6 +85,7 @@ export interface CallHarnessLlmArgs {
   state: HarnessRunState;
   normalizedMsgs: UnifiedMessage[];
   currentTools: ToolDefinition[];
+  maxTokens?: number;
   round: number;
   chatFn: ChatFunction;
   streamFn?: StreamFunction;
@@ -160,8 +161,10 @@ export async function callHarnessLlm(
     signal?: AbortSignal;
     sessionId?: string;
     skipRetry: boolean;
+    maxTokens?: number;
   } = {
     tools: currentTools,
+    ...(args.maxTokens ? { maxTokens: args.maxTokens } : {}),
     signal: deps.loopController.getAbortSignal(),
     // Harness 是生产执行链的唯一重试负责人，避免 LLMAdapter × Harness 乘法重试。
     skipRetry: true,
@@ -199,6 +202,8 @@ export async function callHarnessLlm(
           }
         }, round);
       } catch (streamError) {
+        if (deps.loopController.isAborted() || isAbortError(streamError)) return { action: 'abort' };
+        if (streamedAny) onStep?.({ type: 'stream_retry_discard', iteration: round });
         const errMsg = streamError instanceof Error ? streamError.message : String(streamError);
         if (errMsg.includes('reasoning_content') || errMsg.includes('Failed to deserialize')) {
           console.log('[harness] 流式调用失败，回退到非流式: ' + errMsg.substring(0, 100));
@@ -206,9 +211,6 @@ export async function callHarnessLlm(
           response = await chatFn(normalizedMsgs, llmOpts);
           endTiming('llm_wait', llmWaitStartedAt, round);
         } else {
-          if (streamedAny) {
-            onStep?.({ type: 'stream_retry_discard', iteration: round });
-          }
           throw streamError;
         }
       }
@@ -220,6 +222,7 @@ export async function callHarnessLlm(
       response = await chatFn(normalizedMsgs, llmOpts);
       endTiming('llm_wait', llmWaitStartedAt, round);
     }
+    if (deps.loopController.isAborted()) return { action: 'abort' };
     state.llmRetryCount = 0;
     settleEmergencyCompactAfterLlmResponse(state);
   } catch (error) {
@@ -273,12 +276,13 @@ export async function callHarnessLlm(
     if (isRetryableError(error) && state.llmRetryCount < maxRetries && !deps.loopController.isAborted()) {
       state.llmRetryCount++;
       const delay = Math.min(
-        LLM_RETRY_BASE_DELAY * Math.pow(2, state.llmRetryCount - 1),
+        Math.max(retryAfterMs(error), LLM_RETRY_BASE_DELAY * Math.pow(2, state.llmRetryCount - 1)),
         LLM_RETRY_MAX_DELAY,
       );
       const errorMsg = error instanceof Error ? error.message : String(error);
       logger.error(`LLM 调用失败 (${state.llmRetryCount}/${maxRetries}): ${errorMsg}，${delay}ms 后重试`);
       await waitForRetry(delay, deps.loopController.getAbortSignal());
+      if (deps.loopController.isAborted()) return { action: 'abort' };
       state.transition = 'llm_error_retry';
       deps.loopController.rewindRound();
       state.turnCount--;
@@ -346,6 +350,20 @@ export async function callHarnessLlm(
   }
 
   return { action: 'response', response, llmRoundLog, tokenUsage };
+}
+
+/** Accept SDK Headers and plain response header maps. The caller applies the delay cap. */
+export function retryAfterMs(error: unknown, now = Date.now()): number {
+  const headers = (error as { headers?: Headers | Record<string, string> } | null)?.headers;
+  if (!headers) return 0;
+  const read = (key: string) => typeof headers.get === 'function' ? headers.get(key)
+    : (headers as Record<string, string>)[key];
+  const ms = Number(read('retry-after-ms'));
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  const raw = read('retry-after') || read('Retry-After');
+  if (!raw) return 0;
+  const delay = Number.isFinite(Number(raw)) ? Number(raw) * 1000 : Date.parse(raw) - now;
+  return Number.isFinite(delay) ? Math.max(0, delay) : 0;
 }
 
 /** 可中断的重试等待；结束时同时清理 timer 和 AbortSignal listener。 */

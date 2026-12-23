@@ -477,11 +477,11 @@ describe('chat-ws-loop', () => {
       registerScheduledTaskResultHandler(null);
     });
 
-    it('模型返回正文时回写成功，并跳过收尾门禁', async () => {
+    it('正常完成时回写成功，保留收尾门禁', async () => {
       const sid = uniqueSid();
       const ws = fakeWs();
       vi.mocked(handleChatMessage).mockImplementation(async (input) => {
-        expect(input.skipCompletionGate).toBe(true);
+        expect(input.skipCompletionGate).not.toBe(true);
         input.onFinalContent?.('已完成。');
         return 'model_done';
       });
@@ -515,7 +515,7 @@ describe('chat-ws-loop', () => {
       setSessionUnattended(sid, false);
     });
 
-    it('收尾门禁失败但模型已回复时回写成功', async () => {
+    it('收尾门禁失败时不能凭模型回复回写成功', async () => {
       const sid = uniqueSid();
       const ws = fakeWs();
       vi.mocked(handleChatMessage).mockImplementation(async (input) => {
@@ -523,7 +523,20 @@ describe('chat-ws-loop', () => {
         return 'completion_failed';
       });
       await runSessionMessageLoop(dummyDeps, sid, ws, { ...base, content: 'tick', ws });
-      expect(results).toEqual([{ taskId: 'task-r', success: true, error: null }]);
+      expect(results).toEqual([{ taskId: 'task-r', success: false, error: '收尾确认失败（详情见任务会话）' }]);
+      setSessionUnattended(sid, false);
+    });
+
+    it('model_done 仍需校验 verification status', async () => {
+      const sid = uniqueSid();
+      const ws = fakeWs();
+      vi.mocked(handleChatMessage).mockImplementation(async input => {
+        input.onFinalContent?.('已完成');
+        input.onStopped?.({ completionStatus: 'completed_unverified', completionReason: 'verification_failed' });
+        return 'model_done';
+      });
+      await runSessionMessageLoop(dummyDeps, sid, ws, { ...base, content: 'tick', ws });
+      expect(results).toEqual([{ taskId: 'task-r', success: false, error: '未通过验收：verification_failed' }]);
       setSessionUnattended(sid, false);
     });
 

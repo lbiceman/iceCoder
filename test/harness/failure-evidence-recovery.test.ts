@@ -94,6 +94,10 @@ describe('failure-evidence-recovery', () => {
     clearResolvedVerificationFailures(buffer, new Map([
       ['t1', { kind: 'foreground', command: 'cd app && npm  test 2>&1', foregroundSuccess: true }],
     ]));
+    expect(buffer.snapshot().map(entry => entry.command)).toEqual(['npm test', 'npm run lint']);
+    buffer.clearCommand('npm test | tail -1');
+    expect(buffer.snapshot()).toHaveLength(2);
+    buffer.clearCommand('npm test 2>&1');
     expect(buffer.snapshot().map(entry => entry.command)).toEqual(['npm run lint']);
 
     clearResolvedVerificationFailures(buffer, new Map([

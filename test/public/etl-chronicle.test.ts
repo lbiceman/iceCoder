@@ -177,7 +177,7 @@ describe('EtlChronicle.assemble', () => {
     expect(chapters[0].testVerdict).toBe('none');
   });
 
-  it('最后一条测试命令决定本章测试结果', () => {
+  it('汇总本章测试结果，其他测试成功不会覆盖未修复的失败', () => {
     const Chronicle = loadChronicle();
     const { chapters } = Chronicle.assemble({
       structured: [
@@ -205,6 +205,14 @@ describe('EtlChronicle.assemble', () => {
       ],
     });
     expect(rebuilt.chapters[0].testVerdict).toBe('failed');
+    const mixed = Chronicle.assemble({
+      uiMessages: [
+        { role: 'user', id: 'u', content: '运行测试' },
+        { role: 'tool_trace', parentId: 'u', toolName: 'run_command', detail: 'node test.js', status: 'failed', toolCallId: 'a' },
+        { role: 'tool_trace', parentId: 'u', toolName: 'run_command', detail: 'npm test', status: 'done', toolCallId: 'b' },
+      ],
+    });
+    expect(mixed.chapters[0].testVerdict).toBe('failed');
   });
 
   it('alsoNote 与技能注入用户句不单独成章', () => {

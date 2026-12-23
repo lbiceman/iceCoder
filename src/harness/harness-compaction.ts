@@ -1,3 +1,5 @@
+import { isMemoryPrompt, memoryPromptBudget, trimMemoryPrompts } from './memory-prompt-budget.js';
+import { isRuntimeRecoveryMessage, userRequestText } from './harness-message-utils.js';
 import type { ToolDefinition, UnifiedMessage } from '../llm/types.js';
 import { resolveCompactionUsage } from '../llm/token-estimator.js';
 import type { CompactRunOptions, ContextCompactor } from './context-compactor.js';
@@ -203,15 +205,13 @@ export async function maybeCompact(
   // 压缩前保存最近注入的记忆消息
   const recentMemoryMessages: UnifiedMessage[] = [];
   for (let i = messages.length - 1; i >= 0 && recentMemoryMessages.length < 3; i--) {
-    const rawContent = messages[i].content;
-    const content: string = typeof rawContent === 'string' ? rawContent : '';
-    if (content.startsWith('<system-reminder>') && content.includes('Recalled Memories')) {
+    if (isMemoryPrompt(messages[i])) {
       recentMemoryMessages.unshift(messages[i]);
     }
   }
 
   // 压缩前提取最近文件内容（压缩后会丢失）
-  const recentFileContents = deps.contextCompactor.extractRecentFileContents(messages);
+  const history = messages.slice();
   const runtimeRecoveryContext = state
     ? deps.contextCompactor.buildRuntimeRecoveryContext(
       state.taskState.snapshot(),
@@ -252,28 +252,36 @@ export async function maybeCompact(
     if (keepRecent > 0 && messages.length > insertAt) {
       insertAt = Math.max(insertAt, messages.length - keepRecent);
     }
+    while (insertAt > 0 && messages[insertAt]?.role === 'tool') insertAt--;
     messages.splice(insertAt, 0, ...lostMemoryMessages);
   }
+  trimMemoryPrompts(messages, memoryPromptBudget(readEffectiveContextWindowTokens()));
 
   // 2. 重新注入 Runtime State + Repo Context（压缩恢复优先上下文）
   if (runtimeRecoveryContext) {
+    // Prior recovery messages are pinned for continuity until a newer state snapshot replaces them.
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const m = messages[i];
+      if (isRuntimeRecoveryMessage(m)) messages.splice(i, 1);
+    }
     messages.push(runtimeRecoveryContext);
   }
 
-  // 3. 重新注入最近文件内容
-  if (recentFileContents.length > 0) {
-    messages.push(...recentFileContents);
-  }
-
-  // 4. 注入恢复指引（使用新的多重恢复提示）
+  // 3. The guide quotes human requests only. Reserve room for it and tool definitions first.
   const recentUserMsgs: string[] = [];
-  for (let i = messages.length - 1; i >= 0 && recentUserMsgs.length < 3; i--) {
-    const msg = messages[i];
-    if (msg.role === 'user' && typeof msg.content === 'string' && msg.content.length > 50) {
-      recentUserMsgs.unshift(msg.content);
-    }
+  for (let i = history.length - 1; i >= 0 && recentUserMsgs.length < 3; i--) {
+    const text = userRequestText(history[i]);
+    if (text.trim()) recentUserMsgs.push(text);
   }
-  messages.push(deps.contextCompactor.buildRecoveryPrompt(recentUserMsgs, !!sessionNotes));
+  const guide = deps.contextCompactor.buildRecoveryPrompt(recentUserMsgs, !!sessionNotes);
+  const target = Math.min(Math.floor(contextWindowTokens * 0.68),
+    resolveMicroCompactionLine(contextWindowTokens, deps.agentMaxOutputTokens));
+  const projected = resolveCompactionUsage({ messages: [...messages, guide], tools });
+  const reinject = Math.min(deps.contextCompactor.getConfig().maxReinjectTokens, target - projected.effectiveUsed);
+
+  // 4. Only add useful reads missing from the retained suffix.
+  const retained = new Set(messages.flatMap(m => m.role === 'tool' && m.toolCallId ? [m.toolCallId] : []));
+  messages.push(...deps.contextCompactor.extractRecentFileContents(history, undefined, reinject, retained), guide);
 
   // 5. 设置压缩标记（用于后续失忆检测）
   if (state) {

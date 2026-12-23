@@ -20,6 +20,7 @@ interface PendingConfirm {
   sessionId: string;
   toolName: string;
   resolve: (approved: boolean) => void;
+  releaseAbort?: () => void;
   timer: ReturnType<typeof setTimeout> | null;
   remainingMs: number;
   deadline: number;
@@ -29,13 +30,16 @@ interface PendingConfirm {
 }
 
 const pendingConfirms = new Map<string, PendingConfirm>();
-/** 无人值守（定时任务触发）的会话：所有确认（含删除、Shell 强制确认）直接通过。 */
-const unattendedSessions = new Set<string>();
+/** Approval is scoped to the scheduled turn, including child agents. */
+const unattendedSessions = new Map<string, { approve: boolean; lastDenied?: string }>();
+export function lastUnattendedDenial(id: string) {
+  return unattendedSessions.get(id)?.lastDenied;
+}
 let nextConfirmIdCounter = 1;
 let hooksWired = false;
 
-export function setSessionUnattended(sessionId: string, unattended: boolean): void {
-  if (unattended) unattendedSessions.add(sessionId);
+export function setSessionUnattended(sessionId: string, unattended: boolean, approve = false): void {
+  if (unattended) unattendedSessions.set(sessionId, { approve });
   else unattendedSessions.delete(sessionId);
 }
 
@@ -114,9 +118,12 @@ function startPendingConfirm(
 ): string {
   tryWireConfirmHooks();
   const confirmId = nextConfirmId();
-  if (unattendedSessions.has(sessionId)) {
-    broadcastToSession(sessionId, { type: 'info', message: `⏱ 定时任务无人值守，已自动通过：${toolName}` });
-    resolve(true);
+  const unattended = unattendedSessions.get(sessionId);
+  if (unattended) {
+    if (!unattended.approve) unattended.lastDenied = toolName;
+    const outcome = unattended.approve ? '自动通过' : '拒绝需要确认的操作';
+    broadcastToSession(sessionId, { type: 'info', message: `⏱ 定时任务无人值守，已${outcome}：${toolName}` });
+    resolve(unattended.approve);
     return confirmId;
   }
   const entry: PendingConfirm = {
@@ -146,6 +153,7 @@ export function resolveConfirm(
   const entry = pendingConfirms.get(confirmId);
   if (!entry) return;
   pendingConfirms.delete(confirmId);
+  entry.releaseAbort?.();
   if (entry.timer) clearTimeout(entry.timer);
   broadcastToSession(entry.sessionId, {
     type: 'confirm_resolved',
@@ -240,7 +248,11 @@ function cancelConfirmOnAbort(confirmId: string, signal?: AbortSignal): void {
     resolveConfirm(confirmId, false, 'cancelled');
     return;
   }
-  signal.addEventListener('abort', () => resolveConfirm(confirmId, false, 'cancelled'), { once: true });
+  const entry = pendingConfirms.get(confirmId);
+  if (!entry) return;
+  const cancel = () => resolveConfirm(confirmId, false, 'cancelled');
+  signal.addEventListener('abort', cancel, { once: true });
+  entry.releaseAbort = () => signal.removeEventListener('abort', cancel);
 }
 
 export function createAgentToolConfirmHandler(
@@ -291,6 +303,7 @@ export function purgeSessionConfirms(sessionId: string): void {
     if (entry.sessionId !== sessionId) continue;
     if (entry.timer) clearTimeout(entry.timer);
     pendingConfirms.delete(cid);
+    entry.releaseAbort?.();
     try { entry.resolve(false); } catch { /* ignore */ }
   }
 }
@@ -300,6 +313,7 @@ export function clearAllConfirms(): void {
   for (const [cid, entry] of pendingConfirms) {
     if (entry.timer) clearTimeout(entry.timer);
     pendingConfirms.delete(cid);
+    entry.releaseAbort?.();
     try { entry.resolve(false); } catch { /* ignore */ }
   }
 }

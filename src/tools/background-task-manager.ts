@@ -766,7 +766,8 @@ export class BackgroundTaskManager extends EventEmitter {
       const newLinesPart = s.newLinesSinceLastSummary > 0
         ? `, ${s.newLinesSinceLastSummary} new lines since last check`
         : ', no new output';
-      lines.push(`- ${s.taskId} (${truncatedCmd}, elapsed ${s.elapsed}): ${s.status}${newLinesPart}`);
+      const exit = s.exitCode == null ? '' : ', exit=' + s.exitCode;
+      lines.push(`- ${s.taskId} (${truncatedCmd}, elapsed ${s.elapsed}): ${s.status}${exit}${newLinesPart}`);
       const joined = lines.join('\n');
       if (joined.length > maxChars) {
         // 回退最后一行并加截断提示

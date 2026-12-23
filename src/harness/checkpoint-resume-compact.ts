@@ -2,7 +2,7 @@ import type { UnifiedMessage } from '../llm/types.js';
 import type { TaskCheckpoint } from './checkpoint.js';
 import type { ContextCompactor } from './context-compactor.js';
 import { isSyntheticUserBlockContent } from './compaction-strategy.js';
-import { isSystemInjectedUserContent } from './harness-message-utils.js';
+import { userRequestText } from './harness-message-utils.js';
 import type { HarnessRunState } from './harness-run-state.js';
 import { isPoisonedGoal } from './session-goal-anchor.js';
 import { hasExecutableSideSignal } from './task-state.js';
@@ -10,7 +10,7 @@ import { CompletionFactsView } from './completion-facts-view.js';
 
 const RESUME_CHECKPOINT_OPEN = '<resume-checkpoint>';
 const RESUME_CHECKPOINT_BLOCK_RE = /<resume-checkpoint>[\s\S]*?<\/resume-checkpoint>/gi;
-const SYNTHETIC_BLOCK_RES = /<(?:system-reminder|context-summary|compact_boundary|recent-dialogue-focus|runtime-recovery-context|recent-file-contents|system-context|resume-checkpoint)>[\s\S]*?<\/[^>]+>/gi;
+const SYNTHETIC_BLOCK_RES = /<(system-reminder|context-summary|continuation-guide|compact_boundary|recent-dialogue-focus|runtime-recovery-context|recent-file-contents|system-context|resume-checkpoint)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi;
 
 /** 与 {@link resolveEffectiveUserGoal} 对齐的 anchor 最小长度 */
 export const MIN_SUBSTANTIAL_ANCHOR_CHARS = 80;
@@ -189,10 +189,8 @@ export function buildEmergencyResumeSummaryMessage(
 export function findCheckpointAnchorIndex(messages: UnifiedMessage[]): number {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (msg.role !== 'user' || typeof msg.content !== 'string') continue;
-    const content = msg.content;
-    if (isSyntheticUserBlockContent(content)) continue;
-    if (isSystemInjectedUserContent(content)) continue;
+    const content = userRequestText(msg);
+    if (!content) continue;
     if (isResumeCheckpointContent(content)) continue;
     const trimmed = content.trim();
     if (trimmed.length >= MIN_SUBSTANTIAL_ANCHOR_CHARS || hasExecutableSideSignal(trimmed)) {

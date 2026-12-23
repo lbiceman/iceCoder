@@ -29,7 +29,7 @@ export type {
   TaskStateSnapshot,
 } from '../types/runtime-snapshot.js';
 
-const FILE_READ_TOOLS = new Set(['read_file', 'open_file', 'glob', 'grep', 'git', 'file_info']);
+const FILE_READ_TOOLS = new Set(['read_file', 'open_file', 'glob', 'grep', 'code_intelligence', 'review_changes', 'git', 'file_info']);
 const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'append_file', 'batch_edit_file', 'patch_file']);
 const FS_MUTATING_OPERATIONS = new Set(['create_dir', 'delete', 'move', 'copy']);
 

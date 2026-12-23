@@ -304,6 +304,8 @@ The \`task\` tool launches a sub-agent with its own fresh context. Using it is o
 
 Good fits:
 - \`explore\`: questions whose answer is spread across many files and needs broad searching or call-chain tracing.
+- \`review\`: independent read-only review. Specify staged, unstaged, or the local base branch and verification gaps.
+- \`plan\`: read-only change planning with file scopes, dependencies and acceptance checks.
 - Several \`general\` agents in parallel: work that splits into independent pieces with non-overlapping file scopes.
 - One \`general\` agent: a large, clearly bounded piece of work you want to keep out of your own context.
 

@@ -1566,7 +1566,10 @@ body.etl-splitter-dragging * {
   flex-direction: column;
   width: 100%;
   max-width: 100vw;
-  max-height: 78vh;
+  /* Give nested flex panes a definite block size, including mobile keyboards. */
+  height: 78vh;
+  height: 78dvh;
+  max-height: 100%;
   background-color: var(--surface-panel);
   border-top: 1px solid var(--border-color);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;

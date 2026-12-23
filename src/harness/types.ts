@@ -75,6 +75,10 @@ export interface LoopControlConfig {
   maxRounds: number;
   /** Token 预算上限（输入+输出总计） */
   tokenBudget?: number;
+  /** 本轮模型的上下文窗口，包含输入与输出。 */
+  maxContextTokens?: number;
+  /** 续跑和紧急压缩的模型特定上限。 */
+  compactionCap?: number;
   /** 单轮最大输出 token */
   maxOutputTokens?: number;
   /** 超时时间（毫秒） */
@@ -137,6 +141,8 @@ export interface LoopState {
  * Harness 配置。
  */
 export interface HarnessConfig {
+  /** Explicit run-scoped skill references, kept separate from the user goal. */
+  skillContext?: string;
   /** 上下文组装配置 */
   context: ContextAssemblyConfig;
   /** 循环控制配置 */
@@ -160,10 +166,11 @@ export interface HarnessConfig {
   /** 硬压缩后再注入的 read_file 唯一路径数上限（传入则由 Harness 交给 ContextCompactor，默认 12） */
   compactionMaxReinjectFiles?: number;
   /** confirm 权限的回调：返回 true 允许，false 拒绝 */
-  onConfirm?: (toolName: string, args: Record<string, any>) => Promise<boolean>;
+  onConfirm?: (toolName: string, args: Record<string, any>, signal?: AbortSignal) => Promise<boolean>;
   /** Shell 黑名单或工作区外写入需要确认时的回调。skipPermissionChecks 为 true 时不会调用。 */
   onShellMandatoryConfirm?: (
     request: import('./harness-permission-runtime.js').ShellMandatoryConfirmRequest,
+    signal?: AbortSignal,
   ) => Promise<boolean>;
   /** 当前 session 处于 Shell 协作模式时为 true */
   shellCollabActive?: boolean;
@@ -207,6 +214,7 @@ export interface HarnessConfig {
 
 /** 子 Agent 工具作用域：由 AgentSpawner 为每个子 Harness 构造。 */
 export interface AgentToolScope {
+  mailbox?: import('./agents/team-board.js').Mailbox;
   agentId: string;
   /** 返回非空时按 Harness 策略拦截该调用（不执行）。 */
   checkBeforeTool(

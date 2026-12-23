@@ -73,6 +73,8 @@ export interface AgentView {
   interrupted?: boolean;
   /** 后台模式启动（run_in_background），不阻塞主 Agent */
   background?: boolean;
+  worktreeState?: 'isolated' | 'merged' | 'retained';
+  worktreeRoot?: string;
 }
 
 export const AGENT_REPORT_MAX_CHARS = 12_000;

@@ -1,8 +1,4 @@
-import {
-  normalizeAcceptanceCommandKey,
-  stripLeadingCdPrefix,
-  type RunCommandResultClassification,
-} from './run-command-result.js';
+import { verificationEvidenceKeys, type RunCommandResultClassification } from './run-command-result.js';
 import type {
   VerificationPlan,
   VerificationPlanSource,
@@ -421,31 +417,12 @@ function matchPlanCommandIndexes(
   rawCommand: string,
   status: 'passed' | 'failed',
 ): number[] {
-  const runKey = normalizeAcceptanceCommandKey(rawCommand);
-  if (!runKey) return [];
-  const planKeys = plan.commands.map(command =>
-    normalizeAcceptanceCommandKey(command.command),
-  );
-  const exactIndex = planKeys.findIndex(key => key === runKey);
-  if (exactIndex >= 0) return [exactIndex];
-
-  const segments = stripLeadingCdPrefix(rawCommand)
-    .split(/\s*(?:&&|;)\s*/)
-    .map(segment => normalizeAcceptanceCommandKey(segment))
-    .filter(Boolean);
-  const matched: number[] = [];
-  const seen = new Set<number>();
-  for (const segment of segments) {
-    const index = planKeys.findIndex((key, candidateIndex) =>
-      !seen.has(candidateIndex) && key === segment,
-    );
-    if (index < 0) continue;
-    seen.add(index);
-    matched.push(index);
-  }
-  // `&&` 在第一个非零段短路；没有逐段 shell 回执时只记录首个可归因失败，
-  // 绝不把后续未执行段一起标红。
-  return status === 'failed' ? matched.slice(0, 1) : matched;
+  const root = plan.workspaceRoot || process.cwd();
+  const [exact, ...segments] = verificationEvidenceKeys(rawCommand, root, status === 'passed');
+  const keys = plan.commands.map(c => verificationEvidenceKeys(c.command, root, false)[0]);
+  const index = keys.indexOf(exact);
+  if (index >= 0) return [index];
+  return [...new Set(segments.map(segment => keys.indexOf(segment)).filter(i => i >= 0))];
 }
 
 function commandIndexKey(index: number): string {

@@ -35,6 +35,10 @@
     "test": "vitest --run",
     "test:coverage": "vitest run --coverage",
     "eval:agent": "tsx scripts/agent-eval.ts",
+    "eval:runtime": "tsx scripts/runtime-reliability-eval.ts",
+    "eval:workbench": "tsx scripts/workbench-eval.ts",
+    "eval:discovery": "tsx scripts/discovery-eval.ts",
+    "eval:continuity": "vitest run --testTimeout=45000 --hookTimeout=30000 --maxWorkers=3 test/harness/continuity.test.ts test/harness/verified-inputs.test.ts test/harness/agents/agent-spawner.test.ts test/harness/agents/team-board.test.ts test/harness/project-checkpoint-store.test.ts test/mcp/tool-discovery.test.ts test/mcp/bilingual-discovery.test.ts test/skills/skill-catalog.test.ts test/session/scheduled-task-scheduler.test.ts test/memory/file-memory/memory-lifecycle.test.ts test/web/git-review.test.ts test/tools/code-intelligence.test.ts test/public/chat-agent-cards.test.ts",
     "eval:session": "tsx scripts/session-flow-eval.ts",
     "telemetry:runtime": "tsx scripts/runtime-telemetry-summary.ts",
     "build:desktop:server": "npm run build:server && npm run build:web && node desktop/scripts/copy-server-artifacts.cjs && node desktop/scripts/rebuild-server-native.cjs && node desktop/scripts/prune-bundle.cjs",
@@ -68,7 +72,9 @@
     "officeparser": "^6.1.0",
     "openai": "^6.34.0",
     "qrcode": "^1.5.4",
+    "typescript": "^6.0.3",
     "uuid": "^14.0.0",
+    "vscode-jsonrpc": "^8.2.1",
     "word-extractor": "^1.0.4",
     "ws": "^8.20.0",
     "xml2js": "^0.6.2"
@@ -89,7 +95,6 @@
     "sharp": "^0.33.5",
     "ts-node": "^10.9.2",
     "tsx": "^4.21.0",
-    "typescript": "^6.0.3",
     "vite": "^8.0.9",
     "vitest": "^4.1.4"
   }

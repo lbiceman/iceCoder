@@ -43,7 +43,7 @@ import {
   type SessionRunPhase,
 } from './chat-ws-runtime.js';
 import { handleChatMessage } from './chat-ws-turn.js';
-import { setSessionUnattended } from './chat-ws-confirm.js';
+import { setSessionUnattended, lastUnattendedDenial } from './chat-ws-confirm.js';
 
 /** 后台子 Agent 完成后的唤醒轮询间隔。 */
 const BACKGROUND_WAKE_INTERVAL_MS = 3_000;
@@ -71,6 +71,7 @@ export interface PendingChatMessage {
   skipUserMessageAppend?: boolean;
   reasoningEffort?: ReasoningEffort;
   scheduledTaskId?: string;
+  autoApprove?: boolean;
   continuation?: boolean;
   ws: WebSocket;
 }
@@ -88,16 +89,17 @@ export function queuedTaskToPending(task: QueuedTask, ws: WebSocket): PendingCha
     ws,
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(task.scheduledTaskId ? { scheduledTaskId: task.scheduledTaskId } : {}),
+    ...(task.scheduledTaskId && task.autoApprove === true ? { autoApprove: true } : {}),
     ...(task.continuation ? { continuation: true } : {}),
   };
 }
 
 /**
- * 定时任务触发的轮次进入无人值守（确认自动通过）；用户亲自发的消息退出无人值守。
+ * 定时任务触发的轮次进入无人值守（按任务授权处理确认）；用户亲自发的消息退出无人值守。
  * 后台子 Agent 的续跑沿用上一轮的状态，让定时任务派生的子 Agent 也不被确认卡住。
  */
 function applyUnattendedMode(runSid: string, pending: PendingChatMessage): void {
-  if (pending.scheduledTaskId) setSessionUnattended(runSid, true);
+  if (pending.scheduledTaskId) setSessionUnattended(runSid, true, pending.autoApprove === true);
   else if (!pending.continuation) setSessionUnattended(runSid, false);
 }
 
@@ -338,7 +340,6 @@ export async function runSessionMessageLoop(
           };
         },
         ...(first.scheduledTaskId ? {
-          skipCompletionGate: true,
           onFinalContent: (content: string) => { finalContent = content; },
         } : {}),
       });
@@ -368,13 +369,19 @@ export async function runSessionMessageLoop(
   } finally {
     sessionProcessing.delete(runSid);
     // user_checkpoint 的会话仍是 running（等人接管），但定时任务这一次已经结束，同样要回写。
-    // 成败只看模型返回的正文，不用收尾门禁。
+    // 被拒绝的确认优先于模型的成功声明。
     if (first.scheduledTaskId && terminalPhase) {
-      const success = scheduledTaskLlmSucceeded(terminalReason, finalContent);
+      const denied = lastUnattendedDenial(runSid);
+      const success = !denied && scheduledTaskLlmSucceeded(terminalReason, finalContent, terminalCompletion?.completionStatus);
+      const unverified = terminalReason === 'model_done' && terminalCompletion?.completionStatus
+        && terminalCompletion.completionStatus !== 'completed';
+      const failure = unverified
+        ? '未通过验收：' + (terminalCompletion?.completionReason || terminalCompletion?.completionStatus)
+        : describeScheduledTaskStop(terminalReason, terminalError);
       await notifyScheduledTaskResult({
         taskId: first.scheduledTaskId,
         success,
-        error: success ? null : describeScheduledTaskStop(terminalReason, terminalError),
+        error: denied ? `工具需要确认，已拒绝：${denied}` : success ? null : failure,
       });
     }
     const stopInput = {

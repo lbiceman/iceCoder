@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { createAgentWorktree, mergeAgentWorktree, removeAgentWorktree } from '../../../src/harness/agents/agent-worktree.js';
 import path from 'node:path';
 
 import { Harness } from '../../../src/harness/harness.js';
@@ -162,6 +164,19 @@ afterEach(async () => {
 // ─── 启用范围 ───
 
 describe('task 工具暴露', () => {
+  it('persists the parent job board in the V3 checkpoint and offers it to a new spawner',async()=>{
+    const make=()=>new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final('done')})});
+    const harness=(agentSpawner:AgentSpawner)=>new Harness(parentConfig(root,sessionsDir,{agentSpawner}),makeWorkspaceExecutor(root));
+    let turn=0;
+    await harness(make()).run('更新接口并检查兼容性',async()=>++turn===1
+      ?calls([{id:'post',name:'agent_team',args:{action:'post',job:'check-api',text:'verify interfaces'}}]):final('saved'));
+    const saved=JSON.parse(await fs.readFile(path.join(sessionsDir,'parent-session.checkpoint.json'),'utf8'));
+    expect(saved.extensions.teamBoard.jobs[0].id).toBe('check-api');
+    const resumed=make();
+    await harness(resumed).run('继续',async()=>final('received'));
+    expect(resumed.teamFor(root).unfinished()).toEqual(['check-api']);
+  });
   it('有 agentSpawner 时主 Agent 工具列表包含 task；否则去掉 task', async () => {
     const spawner = new AgentSpawner({
       parentSessionId: 'p',
@@ -677,6 +692,90 @@ describe('AgentSpawner 并发与生命周期', () => {
   });
 });
 
+describe('Git worktree agents', () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true });
+  beforeEach(async () => {
+    git('init', '-q');
+    await fs.writeFile(path.join(root, 'a.txt'), 'base\n');
+    git('add', 'a.txt');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base');
+  });
+
+  it('applies two independent patches without changing the parent index, preserves a third conflicting copy', async () => {
+    const trees = await Promise.all(['a.txt', 'b 文件.txt', 'a.txt'].map(file => createAgentWorktree(root, [file])));
+    try {
+      for (const [i, tree] of trees.entries()) await fs.writeFile(path.join(tree.root, tree.paths[0]), 'child-' + i);
+      const outcomes = await Promise.all(trees.slice(0, 2).map(tree => mergeAgentWorktree(tree, async () => {})));
+      expect(outcomes.flat().map(f => f.path)).toEqual(['a.txt', 'b 文件.txt']);
+      await expect(mergeAgentWorktree(trees[2], async () => {})).rejects.toThrow(/Concurrent/);
+      expect(await fs.readFile(path.join(root, 'a.txt'), 'utf8')).toBe('child-0');
+      expect(await fs.readFile(path.join(trees[2].root, 'a.txt'), 'utf8')).toBe('child-2');
+      expect(git('diff', '--cached')).toBe('');
+    } finally {
+      await Promise.all(trees.map(removeAgentWorktree));
+    }
+  });
+
+  it('imports selected uncommitted context, preserves the index and rejects dependency drift',async()=>{
+    await fs.writeFile(path.join(root,'a.txt'),'staged\n');
+    git('add','a.txt');
+    await fs.writeFile(path.join(root,'a.txt'),'local\n');
+    const tree=await createAgentWorktree(root,['out.txt'],['a.txt']);
+    try{
+      expect(await fs.readFile(path.join(tree.root,'a.txt'),'utf8')).toContain('local');
+      await fs.writeFile(path.join(tree.root,'out.txt'),'result\n');
+      await fs.writeFile(path.join(root,'a.txt'),'changed\n');
+      await expect(mergeAgentWorktree(tree,async()=>{})).rejects.toThrow('context changed');
+      await fs.writeFile(path.join(root,'a.txt'),'local\n');
+      expect((await mergeAgentWorktree(tree,async()=>{})).map(f=>f.path)).toEqual(['out.txt']);
+      expect(git('show',':a.txt')).toContain('staged');
+      expect(await fs.readFile(path.join(root,'a.txt'),'utf8')).toContain('local');
+    } finally { await removeAgentWorktree(tree); }
+  },30000);
+
+  it('rejects undeclared changes, new parent content and aborted merges', async () => {
+    const tree = await createAgentWorktree(root, ['a.txt']);
+    try {
+      await fs.writeFile(path.join(tree.root, 'extra.txt'), 'unexpected');
+      await expect(mergeAgentWorktree(tree, async () => {})).rejects.toThrow(/write_paths/);
+      await fs.unlink(path.join(tree.root, 'extra.txt'));
+      await fs.writeFile(path.join(tree.root, 'a.txt'), 'child');
+      await expect(mergeAgentWorktree(tree, async () => {}, AbortSignal.abort())).rejects.toThrow();
+      await fs.writeFile(path.join(root, 'a.txt'), 'manual');
+      await expect(mergeAgentWorktree(tree, async () => {})).rejects.toThrow(/Concurrent/);
+      expect(await fs.readFile(path.join(root, 'a.txt'), 'utf8')).toBe('manual');
+    } finally {
+      await removeAgentWorktree(tree);
+    }
+  });
+
+  it('routes real file tools to an isolated checkout and rechecks evidence in the parent', async () => {
+    const spawner = new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId: 'm',
+      createLlm: () => ({ chat: async () => final('x') }),
+      harnessFactory: (config, executor) => ({
+        getStopHookManager: () => new StopHookManager(),
+        run: async () => {
+          expect(config.workspaceRoot).not.toBe(root);
+          const result = await executor.executeTool({ id: 'w', name: 'write_file', arguments: { path: 'added.txt', content: 'added' } });
+          expect(result.success).toBe(true);
+          await expect(fs.stat(path.join(root, 'added.txt'))).rejects.toThrow();
+          return { completionStatus: 'completed', messages: [], content: 'ok', loopState: {
+            currentRound: 1, totalToolCalls: 1, totalInputTokens: 1, totalOutputTokens: 1, stopReason: 'model_done',
+          }} as HarnessResult;
+        },
+      }),
+    });
+    const result = await spawner.runTask({
+      id: 'iso', name: 'task', arguments: { prompt: 'add', isolation: 'worktree', write_paths: ['added.txt'] },
+    }, { config: parentConfig(root, sessionsDir, { skipPermissionChecks: true }), toolExecutor: makeWorkspaceExecutor(root), workspaceRoot: root });
+    expect(result.output).toContain('Applied 1 worktree changes');
+    expect(await fs.readFile(path.join(root, 'added.txt'), 'utf8')).toBe('added');
+    expect(spawner.takeOutcome('iso')).toMatchObject({ filesChanged: [{ path: 'added.txt' }], freshEvidence: [] });
+    expect(git('worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1);
+  });
+});
+
 // ─── 后台子 Agent（run_in_background） ───
 
 describe('后台子 Agent', () => {
@@ -693,6 +792,154 @@ describe('后台子 Agent', () => {
       harnessFactory: factory,
     });
   }
+
+  it('delivers a late update before finalizing, and a child can send its own report', async () => {
+    let unblock!:()=>void;
+    const wait = new Promise<void>(resolve=>{unblock=resolve;});
+    const seen:string[]=[];
+    const spawner = new AgentSpawner({
+      parentSessionId:'p',sessionsDir,messageId:'m',backgroundHub:new AgentBackgroundHub(),
+      harnessFactory:realHarnessFactory(),
+      createLlm:()=>({chat:async messages=>{
+        seen.push(JSON.stringify(messages));
+        if(seen.length===1){await wait;return final('stale');}
+        if(seen.length===2)return calls([{id:'note',name:'agent_team',args:{action:'send',target:'parent',text:'received'}}]);
+        return final('rechecked');
+      }}),
+    });
+    await spawner.runTask({id:'late',name:'task',arguments:{prompt:'Read current context',run_in_background:true}},bgCtx());
+    await vi.waitFor(()=>expect(seen.length).toBe(1));
+    const agentId=spawner.listViews()[0].agentId;
+    const send={id:'correction',name:'agent_team',arguments:{action:'send',target:agentId,text:'review the new API'}};
+    expect((await spawner.coordinate(tmp,'parent',send)).success).toBe(false);
+    expect((await spawner.coordinate(root,'parent',send)).success).toBe(true);
+    expect((await loadAgentMeta(sessionsDir,'p',agentId))?.undelivered).toHaveLength(1);
+    unblock();
+    const report=await spawner.runCheckAgent({id:'wait',name:'check_agent',arguments:{agentId,waitMs:5000}});
+    expect(report.output).toContain('rechecked');
+    expect(seen[1]).toContain('review the new API');
+    expect(spawner.teamFor(root).unread('parent')[0]?.text).toBe('received');
+    expect((await loadAgentMeta(sessionsDir,'p',agentId))?.undelivered).toEqual([]);
+  });
+
+  it('carries stopped task context into a fresh agent only for the same workspace and role', async()=>{
+    const prompts:string[]=[];
+    const spawner=new AgentSpawner({parentSessionId:'p',sessionsDir,messageId:'m',
+      createLlm:()=>({chat:async()=>final('ok')}),
+      harnessFactory:stubFactory({started:[],active:0,maxActive:0},async prompt=>{
+        prompts.push(prompt); return {content:'prior result'};
+      })});
+    await spawner.runTask({id:'first',name:'task',arguments:{prompt:'original goal'}},bgCtx());
+    const resume={id:'resume',name:'task',arguments:{prompt:'new scope',resume_agent_id:spawner.listViews()[0].agentId}};
+    expect((await spawner.runTask(resume,{...bgCtx(),workspaceRoot:tmp})).success).toBe(false);
+    expect((await spawner.runTask(resume,bgCtx())).success).toBe(true);
+    expect(prompts[1]).toContain('prior result');
+    expect(prompts[1]).toContain('new scope');
+  });
+
+  it('cancels an outstanding join promptly while leaving the background job alive', async () => {
+    const hub = new AgentBackgroundHub();
+    const spawner = withHub(hub, stubFactory({ started: [], active: 0, maxActive: 0 }, async (_, config) => {
+      await waitForAbort(config.loop.signal);
+      return { content: 'stopped' };
+    }));
+    await spawner.runTask({ id: 'start', name: 'task', arguments: { prompt: 'wait', run_in_background: true } }, bgCtx());
+    const agentId = spawner.listViews()[0].agentId;
+    const token = new AbortController();
+    const waiting = spawner.runCheckAgent({ id: 'wait', name: 'check_agent', arguments: { agentId, waitMs: 60000 } }, token.signal);
+    token.abort();
+    expect((await waiting).success).toBe(false);
+    expect(spawner.hasLiveBackgrounds()).toBe(true);
+    spawner.stop(agentId);
+    await vi.waitFor(() => expect(spawner.hasLiveBackgrounds()).toBe(false));
+  });
+
+  it('bounds background batches without losing reports or acknowledging later ones', async () => {
+    const hub = new AgentBackgroundHub();
+    const spawner = withHub(hub, realHarnessFactory());
+    for (let i = 0; i < 9; i++) {
+      hub.register({ sessionId: 'p', agentId: String(i), toolCallId: 'shared-id', startedAt: i, type: 'general', description: 'test' });
+      hub.finish(String(i), 'completed', 'x'.repeat(10000));
+    }
+    const batch = spawner.nextBackgroundBatch();
+    expect(batch.map(r => r.agentId)).toEqual(['0', '1']);
+    await spawner.acknowledgeBackgroundResults(batch);
+    expect(spawner.pendingBackgroundResults()).toHaveLength(7);
+    expect(spawner.nextBackgroundBatch().map(r => r.agentId)).toEqual(['2', '3']);
+  });
+
+  it('pins the old child to its message and model while rebinding the next turn', async () => {
+    const hub = new AgentBackgroundHub();
+    const options = (id: string) => ({
+      parentSessionId: 'rebinding', sessionsDir, messageId: id, backgroundHub: hub,
+      createLlm: () => ({ chat: async () => final('report-' + id) }), harnessFactory: realHarnessFactory(), maxConcurrent: 1,
+    });
+    const spawner = new AgentSpawner(options('m1'));
+    const launch = (id: string) => spawner.runTask({ id, name: 'task', arguments: {
+      prompt: 'Inspect only', subagent_type: 'review', run_in_background: true,
+    } }, bgCtx());
+    await launch('one');
+    spawner.rebind(options('m2'));
+    await launch('two');
+    await vi.waitFor(() => expect(spawner.hasLiveBackgrounds()).toBe(false), { timeout: 5000 });
+    for (const view of spawner.listViews()) {
+      expect(view.reportPreview).toContain('report-' + view.messageId);
+      expect(view.messageId).toBe(view.parentToolCallId === 'one' ? 'm1' : 'm2');
+    }
+    await spawner.restoreBackgroundResults(tmp);
+    expect(spawner.listViews()).toEqual([]);
+    expect(spawner.pendingBackgroundResults()).toEqual([]);
+    await spawner.restoreBackgroundResults(root);
+    expect(spawner.listViews()).toHaveLength(2);
+  });
+
+  it('blocks parent writes to an active child lease and releases the parent lease on exceptions', async () => {
+    const registry = new WriteLeaseRegistry();
+    const spawner = new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId: 'm1', leaseRegistry: registry, persist: false,
+      createLlm: () => ({ chat: async () => final('ok') }), harnessFactory: realHarnessFactory(),
+    });
+    registry.acquire(root, 'busy.ts', { agentId: 'child', description: 'work' });
+    const write = { id: 'p', name: 'write_file', arguments: { path: './busy.ts' } };
+    const execute = vi.fn(async () => ({ success: true, output: 'done' }));
+    expect((await spawner.runParentTool(root, write, execute)).success).toBe(false);
+    expect(execute).not.toHaveBeenCalled();
+    registry.releaseAgent('child');
+    await expect(spawner.runParentTool(root, write, async () => { throw new Error('io'); })).rejects.toThrow('io');
+    expect(registry.size()).toBe(0);
+    expect((await spawner.runParentTool(root, write, execute)).success).toBe(true);
+  });
+
+  it('recovers reports on disk, scoped to the workspace, and acknowledges a join only once', async () => {
+    const make = (messageId: string) => new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId, backgroundHub: new AgentBackgroundHub(),
+      createLlm: () => ({ chat: async () => final('x') }),
+      harnessFactory: stubFactory({ started: [], active: 0, maxActive: 0 }, async prompt => ({ content: prompt })),
+    });
+    const first = make('m1');
+    await Promise.all(['one', 'two'].map(prompt => first.runTask({
+      id: prompt, name: 'task', arguments: { prompt, run_in_background: true },
+    }, bgCtx())));
+    await vi.waitFor(() => expect(first.hasLiveBackgrounds()).toBe(false));
+    const resumed = make('m2');
+    await resumed.restoreBackgroundResults(tmp);
+    expect(resumed.pendingBackgroundResults()).toHaveLength(0);
+    await resumed.restoreBackgroundResults(root);
+    await resumed.restoreBackgroundResults(root);
+    const items = resumed.pendingBackgroundResults();
+    expect(items).toHaveLength(2);
+    const ack = make('m3');
+    await ack.restoreBackgroundResults(root);
+    const result = await ack.runCheckAgent({
+      id: 'join', name: 'check_agent', arguments: { agentIds: items.map(item => item.agentId), waitMs: 1000 },
+    });
+    for (const item of items) expect(result.output).toContain(item.output);
+    expect(ack.takeCheckedOutcomes('join').every(item => !item.freshEvidence.length)).toBe(true);
+    const last = make('m4');
+    await last.restoreBackgroundResults(root);
+    expect(last.pendingBackgroundResults()).toEqual([]);
+    expect(last.listBackgroundViews().every(v => v.messageId === 'm1')).toBe(true);
+  });
 
   it('立即返回 agentId 不阻塞；完成后结果进注册表，取走即清空', async () => {
     const hub = new AgentBackgroundHub();

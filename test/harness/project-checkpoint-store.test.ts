@@ -75,6 +75,29 @@ function checkpoint(sessionId = 'session-1', checkpointId = 'checkpoint-1'): Pro
 }
 
 describe('ProjectCheckpointStore', () => {
+  it('recovers the last verified generation on corruption and never resurrects cleared history', async () => {
+    const store = new ProjectCheckpointStore({ sessionDir: tempDir, sessionId: 'session-1' });
+    await store.save(checkpoint('session-1', 'older'), { generation: 1 });
+    await store.save(checkpoint('session-1', 'newer'), { generation: 2 });
+    await fs.writeFile(store.checkpointPath, '{"partial"');
+    const loaded = await store.load();
+    expect(loaded?.identity.checkpointId).toBe('older');
+    expect(loaded?.extensions.recoveredPrevious).toBe(true);
+    expect(loaded?.snapshotMeta.sequence).toBeGreaterThan(2);
+    await expect(store.save(checkpoint(), { generation: 2 })).rejects.toThrow();
+    await store.clear();
+    await expect(fs.stat(store.previousPath)).rejects.toThrow();
+    expect(await store.load()).toBeNull();
+  });
+
+  it('rejects a damaged previous copy', async () => {
+    const store = new ProjectCheckpointStore({ sessionDir: tempDir, sessionId: 'session-1' });
+    await store.save(checkpoint(), { generation: 1 });
+    await store.save(checkpoint(), { generation: 2 });
+    await fs.appendFile(store.previousPath, 'x');
+    await fs.writeFile(store.checkpointPath, 'not-json');
+    expect(await store.load()).toBeNull();
+  });
   it('atomically saves and loads one complete V3 session file', async () => {
     const store = new ProjectCheckpointStore({ sessionDir: tempDir, sessionId: 'session-1' });
     const saved = await store.save(checkpoint(), { generation: 1 });

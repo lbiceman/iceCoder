@@ -9,6 +9,7 @@ import { randomUUID } from 'node:crypto';
 import { isSafeIntentMessageId } from '../harness/intent-checkpoint-store.js';
 import type { WebSocket } from 'ws';
 import { Harness } from '../harness/harness.js';
+import { runWithContextWindow } from '../harness/context-window-tier.js';
 import { buildTotalTokenUsageWithContext } from '../harness/context-usage-display.js';
 import { evaluateIncompleteTaskStopHook } from '../harness/incomplete-task-stop-hook.js';
 import { describeTaskStopNotice, joinStopNotice } from '../harness/task-stop-notice.js';
@@ -505,7 +506,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     ? []
     : [
         ...toolDefs.map((tool) => tool.name),
-        ...(agentTaskEnabled ? [TASK_TOOL_NAME, CHECK_AGENT_TOOL_NAME] : []),
+        ...(agentTaskEnabled ? [TASK_TOOL_NAME, CHECK_AGENT_TOOL_NAME, 'agent_team'] : []),
       ];
   const effectiveWorkspace = sessionToolCtx.effectiveWorkspaceRoot;
   const runToolExecutor = sessionToolCtx.toolExecutor;
@@ -520,6 +521,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       });
       const userUi = uiMessages.find((m) => m.id === userMsgId);
       await captureIntentCheckpoint({
+        protectExternalEdits: true,
         sessionDir: SESSIONS_DIR,
         sessionId: runSessionId,
         messageId: userMsgId,
@@ -601,6 +603,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   }
 
   const harnessConfig: HarnessConfig = {
+    skillContext: sessionToolCtx.skillContext,
     context: {
       systemPrompt: effectiveAssembled.systemPrompt,
       tools: runtimeToolsDisabled ? [] : toolDefs,
@@ -617,6 +620,8 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       maxRounds: getHarnessMaxRoundsFromEnv(),
       timeout: getHarnessTimeoutMsFromEnv(),
       tokenBudget: getHarnessTokenBudget(),
+      maxContextTokens: modelMeta?.maxContextTokens,
+      compactionCap: modelMeta?.compactionCap,
       maxOutputTokens: modelMeta?.maxOutputTokens,
       signal: abortController.signal,
     },
@@ -624,7 +629,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       { pattern: 'fs_operation', permission: 'confirm', reason: 'File system operations require confirmation' },
       ...(unattended ? [windowsDesktopUnattendedDenyRule()] : []),
     ],
-    skipPermissionChecks,
+    skipPermissionChecks: !unattended && skipPermissionChecks,
     compactionThreshold: 40,
     compactionKeepRecent: 10,
     compactionEnableLLMSummary: true,
@@ -645,15 +650,13 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   // 若上一轮仍有后台子 Agent 在跑，复用同一个 spawner，让它们跨轮存活。
   const priorSpawner = sessionAgentSpawners.get(runSessionId);
   const agentSpawner = agentTaskEnabled
-    ? (priorSpawner && priorSpawner.hasBackgroundWork()
-        ? priorSpawner
-        : createWebAgentSpawner({
-            sessionId: runSessionId,
-            messageId: userMsgId,
-            llmAdapter,
-            reasoningEffort,
-            harnessFactory: (config, executor) => new Harness(config, executor),
-          }))
+    ? createWebAgentSpawner({
+        sessionId: runSessionId,
+        messageId: userMsgId,
+        llmAdapter,
+        reasoningEffort,
+        harnessFactory: (config, executor) => new Harness(config, executor),
+      }, priorSpawner)
     : undefined;
   if (agentSpawner) {
     harnessConfig.agentSpawner = agentSpawner;
@@ -683,7 +686,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       (msgs, opts) => llmAdapter.chat(msgs, {
         usageSource: 'chat',
         ...opts,
-        signal: abortController.signal,
+        signal: opts.signal ?? abortController.signal,
         sessionId: runSessionId,
         ...(reasoningEffort ? { reasoningEffort } : {}),
       }),
@@ -779,7 +782,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       (msgs, callback, opts) => llmAdapter.stream(msgs, callback, {
         usageSource: 'chat',
         ...opts,
-        signal: abortController.signal,
+        signal: opts.signal ?? abortController.signal,
         sessionId: runSessionId,
         ...(reasoningEffort ? { reasoningEffort } : {}),
       }),
@@ -889,10 +892,11 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     }
     broadcastToSession(runSessionId, {
       type: 'tokenUsage',
-      ...buildTotalTokenUsageWithContext(result.messages, harnessConfig.context.tools ?? [], {
-        lastInputTokens: result.loopState.lastInputTokens,
-        lastOutputTokens: result.loopState.lastOutputTokens,
-      }),
+      ...runWithContextWindow(modelMeta?.maxContextTokens, modelMeta?.compactionCap, () =>
+        buildTotalTokenUsageWithContext(result.messages, harnessConfig.context.tools ?? [], {
+          lastInputTokens: result.loopState.lastInputTokens,
+          lastOutputTokens: result.loopState.lastOutputTokens,
+        })),
       totalInputTokens: result.loopState.totalInputTokens,
       totalOutputTokens: result.loopState.totalOutputTokens,
       ...(turnAgentMsgId ? { messageId: turnAgentMsgId } : {}),

@@ -97,7 +97,7 @@ What the loop still enforces:
 - No-tool recovery and micro/hard compaction with runtime re-injection.
 - **TaskState + RepoContext** track intent, phase, touched files, and verification status.
 - **CheckpointEngine v2** adds `runtimeV2` on the same `{sessionId}.checkpoint.json` (recent tools, failures, verification state). It saves on `tool_failed` / `verification_failed` / compaction / final draft, plus once at the end of each round. Old checkpoints that still carry branch-budget or execution-mode fields open normally; those fields are dropped.
-- **Intent checkpoints** snapshot the workspace before each user turn. Rolling back to that turn restores files and deletes sub-agent records from that message onward.
+- **Intent checkpoints** capture tracked files before each turn. The GUI previews file changes and checks each file against the last recorded tool write. Later edits and unverifiable files stay on disk. Rollback removes the selected turn and later conversation and sub-agent records.
 
 ### Sub-agents
 
@@ -106,7 +106,9 @@ In the default mode the parent agent calls **`task`** to run a full child Harnes
 | Type | What it can do |
 |------|----------------|
 | `general` | Read, edit, run commands, and verify one bounded piece of work |
-| `explore` | Read-only search and tracing; no writes and no workspace-changing commands |
+| `explore` | Read-only search and call tracing |
+| `review` | Inspect local Git changes and report regressions, affected callers and test gaps with file and line references |
+| `plan` | Read-only implementation plans with dependencies, file scopes, acceptance checks and rollback |
 
 - **`run_in_background: true`** returns an agent id immediately. The parent keeps working, polls with **`check_agent`**, or receives the report on a later round.
 - **Write leases** stop parallel sub-agents from editing the same file. A sub-agent cannot spawn another sub-agent, and cannot run history-changing git (`commit`, `push`, `reset`, `checkout`, and similar).
@@ -125,11 +127,19 @@ In the default mode the parent agent calls **`task`** to run a full child Harnes
 
 Other `/` commands: `/also` (inject a note while a turn is running), `/next` (queue the next task quietly), `/open` (deterministic drive/directory listing; `~open` still works). The `+` button opens the `~` palette: `~scan`, `~tokens`, `~telemetry`.
 
+### Project workbench
+
+Choose **Open project** on the welcome screen to start a session in a directory. **Review changes** shows staged and unstaged edits across the entire Git repository, including manual edits. Quote a line into the composer, stage or unstage a hunk, discard tracked text edits after confirmation, or commit the full index locally. **Worktrees** lets you choose a local branch, optionally copy tracked edits from HEAD, reopen existing checkouts, compare branches from their merge base, and prepare a local PR draft. Open the repository root to use these actions.
+
+Agents can query the built-in JS/TS language service and optional local stdio servers configured with `ICE_LSP_SERVERS`. Review can turn working-copy diagnostics into a draft fix request. Automatic verification discovers tests by changed package and tracks results separately by directory.
+
+**Context** shows estimated token use of saved messages, the latest available compaction counts, and recalled memory sources. Each Harness run keeps its model window across asynchronous calls. Recall and reinjection share a budget that includes metadata and formatting.
+
 ### Scheduled tasks
 
 Create them on the **Tasks** page or with the **`scheduled_task`** tool. A schedule is an interval, a daily/weekly/monthly clock time, or a single run. Each task owns a session, listed under **task sessions** in the sidebar.
 
-Unattended runs auto-approve every tool confirmation, including deletes and dangerous commands (the page says so). Catastrophic blocks and host-process protection that never open a confirm dialog still apply. If the previous run is still going, the next tick is skipped.
+**Upgrade note** — Unattended runs decline confirmation requests by default, including for existing tasks. Tools that require no confirmation still run. A declined request marks the run unsuccessful. You can opt in to auto-approval for an individual trusted task in its editor. If the agent rewrites its prompt or skill list, that approval is cleared. Explicit deny rules still apply. If the previous run is still going, the next tick is skipped.
 
 ### Ice Bean (Web session indicator)
 
@@ -211,9 +221,10 @@ Harness rounds and memory ops go to `data/*/telemetry.jsonl`. Token usage is a s
 
 ### Tests and quality baseline
 
-**384** Vitest files under `test/**/*.test.ts`, covering permission and verification gates, sub-agents, scheduled tasks, memory, Web routes, and parts of the UI. Case counts and coverage come from a local run — the old “~2,000 cases / ~78%” figures are retired.
+Vitest tests under `test/**/*.test.ts` cover the Harness, memory, checkpoints, Git review, scheduled tasks, Web routes, and parts of the UI. Use the local test run for current counts.
 
 - `npm test` · `npm run test:coverage` · `npm run lint`
+- **`npm run eval:runtime`** runs the offline Harness, context, compression and memory regression suite. Use `npm run eval:runtime -- --seed=42` to vary tool histories. The JSON report scores each section as ten times its pass fraction and names any failing scenarios. A failure sets a nonzero exit code. See the [workload design](./docs/harness/runtime-eval.md).
 - **`npm run eval:agent`**: agent behavior regression. `--mode=local` runs scripted file-edit cases; `--mode=mock` must not mark those cases passed. `--category=model-led` runs the model-led cases (same file edited 5 times, failing command re-run, long read-only exploration, plus two real-model cases); `--case` accepts comma-separated ids. Every case also fails if any supervision text or `execution_mode_*` / `task_graph_*` event shows up, and its report includes a behavior table (rounds, tool calls, writes, tokens, stop reason, …). See [`docs/harness/收尾策略-模型停手与验收门控-finish.md`](./docs/harness/收尾策略-模型停手与验收门控-finish.md).
 - **`npm run telemetry:runtime`**: summarize runtime telemetry JSONL.
 
@@ -257,7 +268,7 @@ Reports: [`benchMark/reports/`](./benchMark/reports/) · Tasks: [`benchMark/task
 CLI / Web / WS / Mobile H5
   → memory + skills + user rules
   → Harness (model-led loop: tools, permissions, verify, compact)
-       → child Harness (task: general / explore, optional background)
+       → child Harness (task: general / explore / review / plan, optional background)
   → Checkpoint + write leases
   → built-in tools + MCP
 ```

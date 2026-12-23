@@ -1,11 +1,11 @@
 /**
- * 记忆文件扫描缓存（进程级，TTL 5秒）。
+ * 记忆文件扫描缓存（进程级，TTL 30秒）。
  *
  * 消除重复 I/O：recallRelevantMemories / LLMMemoryExtractor / MemoryDream
  * 等多个模块频繁调用 scanMemoryFiles，每次都遍历目录读取所有文件。
  *
  * 设计：
- * - TTL 缓存：5 秒内复用扫描结果
+ * - TTL 缓存：30 秒内复用扫描结果
  * - 主动失效：写入/删除/淘汰记忆文件后，调用 invalidate() 立即失效
  * - 进程级单例：通过 getScannerCache() 获取
  */
@@ -17,6 +17,7 @@ import { scanMemoryFiles } from './memory-scanner.js';
 interface CacheEntry {
   memories: MemoryHeader[];
   timestamp: number;
+  limit: number;
 }
 
 /** 默认 TTL（30 秒） */
@@ -27,6 +28,7 @@ const DEFAULT_TTL_MS = 30_000;
  */
 export class MemoryScannerCache {
   private cache = new Map<string, CacheEntry>();
+  private pending = new Map<string, { limit: number; promise: Promise<MemoryHeader[]> }>();
   private ttlMs: number;
 
   constructor(ttlMs: number = DEFAULT_TTL_MS) {
@@ -40,18 +42,28 @@ export class MemoryScannerCache {
    * 否则调用 scanMemoryFiles 重新扫描，并更新缓存。
    */
   async scan(memoryDir: string, maxFiles: number = 200): Promise<MemoryHeader[]> {
-    const now = Date.now();
+    if (maxFiles <= 0) return [];
     const cached = this.cache.get(memoryDir);
-
-    if (cached && (now - cached.timestamp) < this.ttlMs) {
-      // 缓存命中：截取到 maxFiles 并返回副本（防止外部修改缓存）
-      return cached.memories.slice(0, maxFiles);
+    if (cached && cached.limit >= maxFiles && Date.now() - cached.timestamp < this.ttlMs) {
+      return structuredClone(cached.memories.slice(0, maxFiles));
     }
 
-    // 缓存未命中或已过期：重新扫描
-    const memories = await scanMemoryFiles(memoryDir, maxFiles);
-    this.cache.set(memoryDir, { memories, timestamp: now });
-    return memories;
+    let scan = this.pending.get(memoryDir);
+    if (!scan || scan.limit < maxFiles) {
+      const job = { limit: maxFiles, promise: scanMemoryFiles(memoryDir, maxFiles) };
+      this.pending.set(memoryDir, job);
+      scan = job;
+    }
+    try {
+      const memories = await scan.promise;
+      // A write, invalidation or larger scan may have superseded this request.
+      if (this.pending.get(memoryDir) === scan) {
+        this.cache.set(memoryDir, { memories, limit: scan.limit, timestamp: Date.now() });
+      }
+      return structuredClone(maxFiles === scan.limit ? memories : memories.slice(0, maxFiles));
+    } finally {
+      if (this.pending.get(memoryDir) === scan) this.pending.delete(memoryDir);
+    }
   }
 
   /**
@@ -72,6 +84,7 @@ export class MemoryScannerCache {
    * 在写入/删除/淘汰记忆文件后调用。
    */
   invalidate(memoryDir: string): void {
+    this.pending.delete(memoryDir);
     this.cache.delete(memoryDir);
   }
 
@@ -79,6 +92,7 @@ export class MemoryScannerCache {
    * 使所有目录的缓存失效。
    */
   invalidateAll(): void {
+    this.pending.clear();
     this.cache.clear();
   }
 
@@ -104,7 +118,7 @@ export class MemoryScannerCache {
    */
   getManifestHash(memoryDir: string): string {
     const cached = this.cache.get(memoryDir);
-    if (!cached) return '';
+    if (!cached || Date.now() - cached.timestamp >= this.ttlMs) return '';
 
     const sorted = cached.memories
       .map(m => `${m.filename}:${m.mtimeMs}`)

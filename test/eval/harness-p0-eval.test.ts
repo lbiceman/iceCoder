@@ -329,7 +329,7 @@ describe('eval: runtime skip / failed log tail / memory persist', () => {
     expect(savings.some(e => (e.shapedSavedTokens ?? 0) > 0)).toBe(true);
   }, 30_000);
 
-  it('warns before sending when even the history alone exceeds the window', async () => {
+  it('warns and pauses before sending when even the history alone exceeds the window', async () => {
     process.env.ICE_EVAL_MODE = '1';
     process.env.ICE_CONTEXT_WINDOW = '20000';
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
@@ -337,11 +337,14 @@ describe('eval: runtime skip / failed log tail / memory persist', () => {
     const executor = createToolExecutor(tools, async () => ({ success: true, output: 'ok' }));
     const harness = new Harness(minConfig({
       tools,
-      context: { systemPrompt: `eval harness\n${'policy line about style. '.repeat(1_200)}`, tools },
+      context: { systemPrompt: `eval harness\n${'policy line about style. '.repeat(4_000)}`, tools },
     }), executor);
     stubMemoryPersist(harness);
     try {
-      await harness.run('hello', async () => finalResponse('done'));
+      const model = vi.fn(async () => finalResponse('done'));
+      const result = await harness.run('hello', model);
+      expect(result.completionStatus).toBe('paused');
+      expect(model).not.toHaveBeenCalled();
     } finally {
       delete process.env.ICE_CONTEXT_WINDOW;
     }

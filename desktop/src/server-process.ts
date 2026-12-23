@@ -120,10 +120,10 @@ function httpProbe(host: string, port: number, timeoutMs: number): Promise<boole
   });
 }
 
-async function waitForServer(port: number, host = '127.0.0.1'): Promise<boolean> {
+async function waitForServer(port: number, exited:()=>boolean, host = '127.0.0.1'): Promise<boolean> {
   const start = Date.now();
-  while (Date.now() - start < HEALTHCHECK_MAX_WAIT_MS) {
-    if (await httpProbe(host, port, HEALTHCHECK_TIMEOUT_MS)) return true;
+  while (!exited() && Date.now() - start < HEALTHCHECK_MAX_WAIT_MS) {
+    if (await httpProbe(host, port, HEALTHCHECK_TIMEOUT_MS)) return !exited();
     await new Promise((r) => setTimeout(r, 250));
   }
   return false;
@@ -166,9 +166,12 @@ export async function startServerProcess(
     writeConsole(process.stderr, `[server] exit code=${code} signal=${signal}\n`);
   });
 
-  const ready = await waitForServer(opts.port);
+  let launchError:Error|undefined;
+  child.on('error',err=>{ launchError=err; });
+  const ready = await waitForServer(opts.port,()=>!!launchError || child.exitCode!==null || child.signalCode!==null);
   if (!ready) {
-    try { child.kill('SIGTERM'); } catch (_) { /* ignore */ }
+    if(child.pid) await stopServer(child);
+    if(launchError)throw launchError;
     const hint = stderrLines.length
       ? `\n最近 server stderr:\n${stderrLines.map((l) => `  ${l}`).join('\n')}`
       : '';
@@ -197,9 +200,11 @@ function stopServer(child: ChildProcess): Promise<void> {
     }
 
     let settled = false;
+    let forceTimer:NodeJS.Timeout|undefined;
     const done = () => {
       if (settled) return;
       settled = true;
+      clearTimeout(forceTimer);
       resolve();
     };
 
@@ -208,7 +213,7 @@ function stopServer(child: ChildProcess): Promise<void> {
     // 先 SIGTERM，让 server 有机会终止后台 shell / MCP
     try { child.kill('SIGTERM'); } catch { /* ignore */ }
 
-    const forceTimer = setTimeout(() => {
+    forceTimer = setTimeout(() => {
       // child.killed only means a signal was sent, not that the process exited.
       // Wait for exit/signalCode; otherwise force-kill the whole server tree.
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -220,7 +225,7 @@ function stopServer(child: ChildProcess): Promise<void> {
           const { spawn: sp } = require('node:child_process') as typeof import('node:child_process');
           const systemRoot = (process.env.SystemRoot || process.env.windir || 'C:\\Windows').trim();
           const taskkill = path.join(systemRoot, 'System32', 'taskkill.exe');
-          sp(taskkill, ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+          sp(taskkill, ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide:true })
             .on('exit', done)
             .on('error', done);
         } catch {

@@ -40,6 +40,7 @@ export class ScheduledTaskScheduler {
   private tail: Promise<void> = Promise.resolve();
   /** 正在投递中的任务 id：立即执行与定时唤醒不串行，投递完成前外部 isBusy 还看不到队列项。 */
   private readonly delivering = new Set<string>();
+  private readonly manualClaims = new Set<string>();
 
   constructor(options: ScheduledTaskSchedulerOptions) {
     this.store = options.store;
@@ -91,14 +92,21 @@ export class ScheduledTaskScheduler {
   }
 
   async runNow(id: string): Promise<void> {
-    const task = await this.store.get(id);
-    if (!task) throw new Error(`定时任务不存在: ${id}`);
-    if (await this.checkBusy(task)) throw new Error(SCHEDULED_TASK_BUSY_MESSAGE);
-    await this.trigger(task);
+    if (this.manualClaims.has(id) || this.delivering.has(id)) throw new Error(SCHEDULED_TASK_BUSY_MESSAGE);
+    this.manualClaims.add(id);
+    try {
+      const task = await this.store.get(id);
+      if (!task) throw new Error(`定时任务不存在: ${id}`);
+      if (await this.isBusy(task) || this.delivering.has(id)) throw new Error(SCHEDULED_TASK_BUSY_MESSAGE);
+      await this.trigger(task);
+    } finally {
+      this.manualClaims.delete(id);
+    }
   }
 
   private async checkBusy(task: ScheduledTask): Promise<boolean> {
-    return this.delivering.has(task.id) || (await this.isBusy(task));
+    return this.delivering.has(task.id) || this.manualClaims.has(task.id)
+      || (await this.isBusy(task)) || this.manualClaims.has(task.id);
   }
 
   /** 串行化 start / wake / reschedule；前一步失败不阻断后一步。 */
@@ -249,6 +257,7 @@ export class ScheduledTaskScheduler {
   }
 
   private async trigger(task: ScheduledTask): Promise<void> {
+    if (this.delivering.has(task.id)) throw new Error(SCHEDULED_TASK_BUSY_MESSAGE);
     this.delivering.add(task.id);
     try {
       await this.store.updateRunState(task.id, {

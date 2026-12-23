@@ -137,6 +137,8 @@ describe('agent-eval sandbox (scripted LLM + real tools)', () => {
     'local-mutating-verify-command-not-fresh',
     'local-explicit-two-commands',
     'local-read-only-no-file-change',
+    'parallel-isolated-delivery',
+    'project-skill-lookup',
     'local-subagent-parallel-explore',
     'local-subagent-background-check',
     'model-led-same-file-five-edits',

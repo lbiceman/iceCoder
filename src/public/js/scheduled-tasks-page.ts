@@ -122,6 +122,7 @@ export const ScheduledTasksPage = (() => {
       `<article class="sched-card${task.enabled ? '' : ' is-disabled'}" data-task-id="${escapeHtml(task.id)}">` +
         '<div class="sched-card-head">' +
           `<span class="sched-card-name">${escapeHtml(task.name)}</span>` +
+          (task.autoApprove ? '<span class="sched-badge">' + t('tasks.autoApproved') + '</span>' : '') +
           (task.once ? '<span class="sched-badge is-once">' + t('tasks.once') + '</span>' : '') +
           `<span class="sched-status sched-status-${escapeHtml(status)}">${escapeHtml(t(STATUS_KEYS[status] || '') || status)}</span>` +
           `<span class="sched-badge${task.enabled ? ' is-on' : ''}">${task.enabled ? t('tasks.enabled') : t('common.off')}</span>` +
@@ -314,7 +315,7 @@ export const ScheduledTasksPage = (() => {
       });
   }
 
-  /** 与后端行为对应：chat-ws-confirm 无人值守自动通过、SCHEDULED_TASK_SESSION_MAX_BYTES 会话轮换。 */
+  /** 与后端行为对应：chat-ws-confirm 无人值守确认策略、SCHEDULED_TASK_SESSION_MAX_BYTES 会话轮换。 */
   function unattendedNoticeHtml() {
     return (
       '<div class="sched-notice" role="note">' +
@@ -752,6 +753,7 @@ export const ScheduledTasksPage = (() => {
           '</div>' +
           '<span class="sched-hint sched-interval-hint"></span>' +
         '</div>' +
+        `<label class="sched-check"><input type="checkbox" name="autoApprove"${task?.autoApprove === true ? ' checked' : ''}><span>${t('tasks.allowConfirm')}</span></label>` +
         (task ? '' :
           '<label class="sched-check"><input type="checkbox" name="enabled" checked><span>' + t('tasks.enableOnCreate') + '</span></label>') +
         '<div class="sched-form-error" hidden></div>' +
@@ -787,6 +789,7 @@ export const ScheduledTasksPage = (() => {
     if (attachError) return { error: attachError };
     const once = form.elements.mode.value === 'once';
     const payload = { name, prompt, ...schedule, once, ...composer.getPayload() };
+    payload.autoApprove = form.elements.autoApprove.checked;
     if (!isEdit) payload.enabled = !!form.elements.enabled.checked;
     return { payload };
   }

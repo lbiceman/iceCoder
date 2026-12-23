@@ -1,3 +1,4 @@
+import { bindContinuity, sameWorkspace } from './checkpoint-continuity.js';
 import type { UnifiedMessage, ToolCall } from '../llm/types.js';
 import type { LoopState, StopReason } from './types.js';
 import type { TaskStateSnapshot, RepoContextSnapshot } from '../types/runtime-snapshot.js';
@@ -50,6 +51,7 @@ export interface TaskCheckpoint {
 
 export interface TaskCheckpointUpdate {
   status: TaskCheckpointStatus;
+  pendingEffects?: string[];
   userGoal: string;
   taskState: TaskStateSnapshot;
   repoContext: RepoContextSnapshot;
@@ -75,6 +77,8 @@ export interface TaskCheckpointUpdate {
 export class TaskCheckpointManager {
   readonly checkpointPath: string;
   private readonly store: ProjectCheckpointStore;
+  workspaceRoot?: string;
+  team?: import('./agents/team-board.js').TeamBoard;
 
   constructor(sessionDir: string, sessionId = 'default') {
     this.store = new ProjectCheckpointStore({ sessionDir, sessionId });
@@ -87,6 +91,7 @@ export class TaskCheckpointManager {
 
   toActiveCheckpoint(project: ProjectCheckpointV3): TaskCheckpoint | null {
     const checkpoint = projectToLegacyCheckpoint(project);
+    if (project.extensions.recoveredPrevious === true) return { ...checkpoint, status: 'paused' };
     if (checkpoint.status === 'failed') return null;
     if (checkpoint.status === 'completed') {
       if (!checkpointHasPendingWork(project)) return null;
@@ -108,7 +113,9 @@ export class TaskCheckpointManager {
     update: TaskCheckpointUpdate,
     decorate?: (project: ProjectCheckpointV3) => ProjectCheckpointV3,
   ): Promise<TaskCheckpoint> {
-    const existingProject = await this.store.load();
+    const durable = await this.store.load();
+    const existingProject = durable && this.workspaceRoot && !sameWorkspace(durable, this.workspaceRoot)
+      ? null : durable;
     const now = new Date().toISOString();
     const completionFacts = CompletionFactsView.fromCompletionSnapshot({
       conditions: update.completion?.conditions ?? existingProject?.completion.conditions ?? [],
@@ -126,6 +133,13 @@ export class TaskCheckpointManager {
       completionFacts,
     );
     const projectCheckpoint = decorate ? decorate(built) : built;
+    if (this.team) {
+      const board=this.team.snapshot();
+      if (board) projectCheckpoint.extensions.teamBoard=board;
+      else delete projectCheckpoint.extensions.teamBoard;
+    }
+    if (durable && !existingProject) projectCheckpoint.snapshotMeta.sequence = durable.snapshotMeta.sequence;
+    if (this.workspaceRoot) await bindContinuity(projectCheckpoint, this.workspaceRoot, update.pendingEffects ?? [], existingProject, this.checkpointPath);
     if (!this.store.isPersistBlocked()) {
       await this.store.save(projectCheckpoint);
     }

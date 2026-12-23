@@ -102,7 +102,7 @@
   color: var(--agent-status-color);
   white-space: nowrap;
 }
-.agent-card__stop {
+.agent-card__guide, .agent-card__stop {
   flex-shrink: 0;
   font-size: 11px;
   padding: 1px 8px;
@@ -114,6 +114,12 @@
 }
 .agent-card__stop:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); }
 .agent-card__stop:disabled { opacity: 0.6; cursor: default; }
+.agent-card__guide:hover { border-color: var(--text-primary); }
+.agent-card__compose:not([hidden]) { display:flex; align-items:center; flex-wrap:wrap; gap:6px; padding:6px 12px 10px; }
+.agent-card__compose input { min-width:0; flex:1 1 120px; padding:6px 8px; color:inherit; border:1px solid var(--border-color); background:var(--bg-input); border-radius:6px; }
+.agent-card__compose button { padding:5px 9px; background:var(--bg-hover); color:var(--text-primary); cursor:pointer; border-radius:6px; }
+.agent-card__receipt { color:var(--text-secondary); font-size:12px; }
+.agent-card__receipt:empty { display:none; }
 .agent-card__chevron {
   flex-shrink: 0;
   display: inline-block;

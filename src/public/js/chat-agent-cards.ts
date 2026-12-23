@@ -140,6 +140,7 @@ export const ChatAgentCards = (() => {
   function headMetaParts(view) {
     const parts = [];
     if (view.background) parts.push(t('agent.background'));
+    if (view.worktreeState) parts.push(t('agent.worktree.' + view.worktreeState));
     parts.push(statusText(view));
     const elapsed = elapsedOf(view);
     if (elapsed > 0) parts.push(formatElapsed(elapsed));
@@ -204,6 +205,10 @@ export const ChatAgentCards = (() => {
     head.appendChild(lease);
     head.appendChild(el('span', 'agent-card__meta'));
     const stop = el('button', 'agent-card__stop', t('agent.stop'));
+    const guide = el('button','agent-card__guide',t('agent.follow'));
+    guide.type='button';
+    guide.hidden=true;
+    head.appendChild(guide);
     stop.type = 'button';
     stop.hidden = true;
     head.appendChild(stop);
@@ -213,6 +218,48 @@ export const ChatAgentCards = (() => {
     const now = el('div', 'agent-card__now');
     now.hidden = true;
     card.appendChild(now);
+    const compose=el('form','agent-card__compose');
+    compose.hidden=true;
+    const field=el('input');
+    field.placeholder=t('agent.followHint');
+    field.ariaLabel=field.placeholder;
+    field.maxLength=1200;
+    const submit=el('button','',t('agent.sendNote'));
+    submit.type='submit';
+    const message=el('span','agent-card__receipt');
+    message.setAttribute('role','status');
+    compose.appendChild(field);
+    compose.appendChild(submit);
+    compose.appendChild(message);
+    card.appendChild(compose);
+    guide.addEventListener('click',ev=>{
+      ev.stopPropagation();
+      compose.hidden=!compose.hidden;
+      guide.setAttribute('aria-expanded',String(!compose.hidden));
+      if(!compose.hidden)field.focus();
+      notifyLayout(card);
+    });
+    let nonce='';
+    field.oninput=()=>{nonce='';message.textContent='';};
+    compose.onsubmit=async ev=>{
+      ev.preventDefault();
+      const sid=activeSessionId();
+      const target=card.getAttribute('data-agent-id');
+      if(!target||submit.disabled||!field.value.trim())return;
+      nonce ||= crypto.randomUUID?.() ?? Date.now()+'-'+Math.random().toString(36).slice(2);
+      field.disabled=submit.disabled=true;
+      try {
+        const response=await fetch('/api/sessions/'+encodeURIComponent(sid)+'/agents/'+encodeURIComponent(target)+'/messages',{
+          method:'POST',headers:{'Content-Type':'application/json','X-Ice-Team':'1'},
+          body:JSON.stringify({text:field.value,messageId:nonce}),
+        });
+        if(!response.ok || !(await response.json()).queued)throw new Error();
+        field.value='';
+        nonce='';
+        message.textContent=t('agent.noteQueued');
+      }catch{message.textContent=t('agent.noteFailed');}
+      finally{field.disabled=submit.disabled=false;}
+    };
     now.addEventListener('click', () => onHeadClick(card));
 
     const body = el('div', 'agent-card__body');
@@ -238,6 +285,7 @@ export const ChatAgentCards = (() => {
       onHeadClick(card);
     });
     head.addEventListener('keydown', (ev) => {
+      if (ev.target !== head) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         onHeadClick(card);
@@ -359,6 +407,10 @@ export const ChatAgentCards = (() => {
     const stop = card.querySelector('.agent-card__stop');
     const running = view.status === 'running' || view.status === 'queued';
     stop.hidden = !running;
+    const guide=card.querySelector('.agent-card__guide');
+    if(guide)guide.hidden=!running;
+    const compose=card.querySelector('.agent-card__compose');
+    if(compose&&!running)compose.hidden=true;
     if (running && stop.disabled && stop.getAttribute('data-stopping') !== '1') stop.disabled = false;
     if (!running) {
       stop.disabled = false;
@@ -471,6 +523,10 @@ export const ChatAgentCards = (() => {
     const errorText = view.error || (detail && detail.statusReason) || '';
     if (errorText) box.appendChild(el('div', 'agent-card__error', errorText));
 
+    if (view.worktreeRoot && view.worktreeState !== 'merged') {
+      box.appendChild(el('div', 'agent-card__section-title', t('agent.worktree.path')));
+      box.appendChild(el('code', 'agent-card__report', view.worktreeRoot));
+    }
     const report = (detail && detail.report) || view.reportPreview || '';
     if (report) {
       box.appendChild(el('div', 'agent-card__section-title', t('agent.report')));

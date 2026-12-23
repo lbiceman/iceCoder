@@ -9,6 +9,7 @@ import { createInterface, type Interface as ReadlineInterface } from 'node:readl
 import type { ChildProcess } from 'node:child_process';
 import path from 'node:path';
 import { promises as fs } from 'node:fs';
+import { createCliAgents } from '../utils/cli-agents.js';
 import type { BootstrapResult } from '../bootstrap.js';
 import type { ParsedArgs } from '../utils/args-parser.js';
 import { getFlagNum, getFlagStr, hasFlag } from '../utils/args-parser.js';
@@ -423,7 +424,9 @@ ${c.bold}终端内置命令:${c.reset}
       toolDefs = shouldDisableRuntimeTools() ? [] : wsCtx.toolDefs;
       toolDefs = await applyUseWindowsToolOffering(toolDefs, ctx.paths.configPath);
       const assembled = await loadAssembledPrompt(wsCtx.effectiveWorkspaceRoot);
+      const agentSpawner = await createCliAgents(ctx, toolDefs.length > 0);
       const promptToolNames = toolDefs.map((tool) => tool.name);
+      if (agentSpawner) promptToolNames.push('task', 'check_agent', 'agent_team');
       // Lazy Tool Offering（CLI）：按信号裁剪文档工具
       const offeringResult = selectToolsForOffering(toolDefs, {
         userMessage: input,
@@ -451,6 +454,7 @@ ${c.bold}终端内置命令:${c.reset}
       const effectiveAssembled = alignPromptWithAvailableTools(assembled, promptToolNames);
       const harnessDynamic = harnessOverlayToContextFields(effectiveAssembled);
       const harnessConfig: HarnessConfig = {
+        agentSpawner,
         context: {
           systemPrompt: effectiveAssembled.systemPrompt,
           tools: toolDefs,
@@ -477,6 +481,7 @@ ${c.bold}终端内置命令:${c.reset}
         fileMemoryManager: fileMemoryManager ?? undefined,
         sessionDir: ctx.paths.sessionsDir,
         sessionId: 'default',
+        skillContext: wsCtx.skillContext,
         workspaceRoot: wsCtx.effectiveWorkspaceRoot,
         verificationExemptDirs,
         onConfirm: createCliOnConfirm(spinner),

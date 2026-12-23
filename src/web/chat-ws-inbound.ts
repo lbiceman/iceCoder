@@ -230,6 +230,7 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
         try {
           cancelPendingStructuredSave(sid);
           const result = await getRuntimeRestoreCoordinator().restore({
+            requireWriteReceipts: true,
             sessionDir: SESSIONS_DIR,
             sessionId: sid,
             messageId,

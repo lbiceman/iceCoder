@@ -48,6 +48,7 @@ export async function saveTaskCheckpoint(
   runtimeState: CheckpointRuntimeState | undefined,
   stopReason?: StopReason,
   resilienceTrigger?: CheckpointSaveTrigger,
+  pendingEffects?: string[],
 ): Promise<void> {
   if (!deps.checkpointManager || !runtimeState) return;
 
@@ -60,6 +61,7 @@ export async function saveTaskCheckpoint(
 
       const checkpointSave: TaskCheckpointUpdate = {
         status,
+        pendingEffects,
         userGoal,
         taskState: runtimeState.taskState.snapshot(),
         repoContext: runtimeState.repoContext.snapshot(),

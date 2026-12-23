@@ -76,7 +76,7 @@ export function normalizeRunCommand(
 
   return {
     command: remainder,
-    cwd: path.resolve(parsed.cdPath),
+    cwd: path.resolve(workDir, parsed.cdPath),
     fixes,
   };
 }

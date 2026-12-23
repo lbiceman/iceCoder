@@ -11,6 +11,7 @@
  * 参考 MCP 规范：https://modelcontextprotocol.io/specification
  */
 
+import { McpReferenceTools } from './mcp-reference-tools.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { resolveMcpServerLaunch } from './resolve-mcp-command.js';
 import { StreamableHttpSession } from './mcp-streamable-http.js';
@@ -85,6 +86,10 @@ export class MCPClient {
   private buffer = '';
   private _ready = false;
   private tools: MCPToolDefinition[] = [];
+  onToolsChanged?: () => void;
+  private capabilities: Record<string, unknown> = {};
+  private readonly references = new McpReferenceTools((method, params, signal) =>
+    this.sendRequest(method, params, REQUEST_TIMEOUT, undefined, signal));
   private protocolMode: MCPProtocolMode = 'legacy';
   private negotiatedVersion = LEGACY_PROTOCOL_VERSION;
 
@@ -121,8 +126,9 @@ export class MCPClient {
     });
 
     // 监听 stdout（JSON-RPC 消息）
-    this.process.stdout!.on('data', (chunk: Buffer) => {
-      this.handleData(chunk.toString());
+    this.process.stdout!.setEncoding('utf8');
+    this.process.stdout!.on('data', (chunk: string) => {
+      this.handleData(chunk);
     });
 
     // 监听 stderr（日志，不处理）
@@ -175,6 +181,7 @@ export class MCPClient {
       ? result.protocolVersion.trim()
       : HTTP_PROTOCOL_VERSION;
     this.http?.setProtocolVersion(negotiated);
+    this.capabilities = result?.capabilities ?? {};
 
     await this.sendNotification('notifications/initialized', {});
 
@@ -255,6 +262,7 @@ export class MCPClient {
       );
     }
 
+    this.capabilities = result.capabilities ?? {};
     this.protocolMode = 'modern';
     this.negotiatedVersion = selected;
     this._ready = true;
@@ -285,6 +293,7 @@ export class MCPClient {
     await this.sendNotification('notifications/initialized', {});
 
     this.protocolMode = 'legacy';
+    this.capabilities = result?.capabilities ?? {};
     this.negotiatedVersion = result?.protocolVersion || LEGACY_PROTOCOL_VERSION;
     this._ready = true;
     console.log(`[mcp:${this.serverName}] 协议: legacy (${this.negotiatedVersion})`);
@@ -294,11 +303,28 @@ export class MCPClient {
    * 获取服务器提供的工具列表。
    */
   async listTools(): Promise<MCPToolDefinition[]> {
-    const result = await this.sendRequest('tools/list', {});
-    if (this.protocolMode === 'modern') {
-      this.assertModernResultType('tools/list', result, ['complete']);
+    const tools = new Map<string, MCPToolDefinition>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    const referenceOnly = !this.capabilities.tools && (this.capabilities.prompts || this.capabilities.resources);
+    while (!referenceOnly) {
+      const page = await this.sendRequest('tools/list', cursor === undefined ? {} : { cursor });
+      if (this.protocolMode === 'modern') this.assertModernResultType('tools/list', page, ['complete']);
+      if (!Array.isArray(page?.tools)) throw new Error('Invalid MCP tools/list page');
+      for (const tool of page.tools) {
+        if (typeof tool?.name !== 'string' || !tool.name.trim()) throw new Error('Invalid MCP tool name');
+        if (!tools.has(tool.name)) tools.set(tool.name, tool);
+        if (tools.size > 10000) throw new Error('MCP tool catalog exceeds 10000 tools');
+      }
+      if (page.nextCursor == null || page.nextCursor === '') break;
+      if (typeof page.nextCursor !== 'string' || seen.has(page.nextCursor) || seen.size >= 99) {
+        throw new Error('Invalid or repeated MCP tools/list cursor, or page limit exceeded');
+      }
+      cursor = page.nextCursor as string;
+      seen.add(cursor);
     }
-    this.tools = result?.tools || [];
+    // Publish only complete snapshots. A broken later page leaves the previous snapshot intact.
+    this.tools = this.references.build(this.capabilities, [...tools.values()]);
     console.log(`[mcp:${this.serverName}] 发现 ${this.tools.length} 个工具`);
     return this.tools;
   }
@@ -309,12 +335,14 @@ export class MCPClient {
    * 部分 MCP Server（如 Puppeteer）会把工具执行失败当作 JSON-RPC error 返回，
    * 而非 result.isError；此处转为 MCPToolResult，避免 Manager 误判为服务器故障。
    */
-  async callTool(toolName: string, args: Record<string, any>): Promise<MCPToolResult> {
+  async callTool(toolName: string, args: Record<string, any>, signal?: AbortSignal): Promise<MCPToolResult> {
     try {
+      const reference = this.references.get(toolName);
+      if (reference) return await reference(args, signal);
       const result = await this.sendRequest('tools/call', {
         name: toolName,
         arguments: args,
-      });
+      }, REQUEST_TIMEOUT, undefined, signal);
 
       if (this.protocolMode === 'modern') {
         this.assertModernResultType('tools/call', result, ['complete', 'input_required']);
@@ -370,9 +398,11 @@ export class MCPClient {
     params: Record<string, any>,
     timeout = REQUEST_TIMEOUT,
     forceModernVersion?: string,
+    signal?: AbortSignal,
   ): Promise<any> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.http) {
-      return this.sendHttpRequest(method, params, timeout, forceModernVersion);
+      return this.sendHttpRequest(method, params, timeout, forceModernVersion, signal);
     }
 
     return new Promise((resolve, reject) => {
@@ -389,23 +419,42 @@ export class MCPClient {
         params: this.withRequestMetadata(params, forceModernVersion),
       };
 
-      const timer = setTimeout(() => {
-        this.pendingRequests.delete(id);
-        reject(new Error(`MCP server ${this.serverName} 请求超时: ${method} (${timeout}ms)`));
-      }, timeout);
-
-      this.pendingRequests.set(id, { resolve, reject, timer });
-
-      // 裸 JSON + 换行符（MCP stdio 标准格式）
       const message = JSON.stringify(request) + '\n';
-
-      this.process.stdin!.write(message, (err) => {
-        if (err) {
-          clearTimeout(timer);
-          this.pendingRequests.delete(id);
-          reject(new Error(`MCP server ${this.serverName} 写入失败: ${err.message}`));
+      const cancel = (reason: unknown) => {
+        if (!this.pendingRequests.delete(id)) return;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        reject(reason);
+        if (method === 'tools/call') {
+          void this.sendNotification('notifications/cancelled', { requestId: id }).catch(() => {});
         }
+      };
+      const onAbort = () => cancel(signal?.reason);
+      const timer = setTimeout(() => cancel(
+        new Error(`MCP server ${this.serverName} 请求超时: ${method} (${timeout}ms)`),
+      ), timeout);
+      signal?.addEventListener('abort', onAbort, {once: true});
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        this.pendingRequests.delete(id);
+      };
+      this.pendingRequests.set(id, {
+        resolve: value => { cleanup(); resolve(value); },
+        reject: error => { cleanup(); reject(error); },
+        timer,
       });
+      try {
+        this.process.stdin.write(message, err => {
+          if (err) {
+            cleanup();
+            reject(new Error(`MCP server ${this.serverName} 写入失败: ${err.message}`));
+          }
+        });
+      } catch (error) {
+        cleanup();
+        reject(error);
+      }
     });
   }
 
@@ -414,6 +463,7 @@ export class MCPClient {
     params: Record<string, any>,
     timeout: number,
     forceModernVersion?: string,
+    signal?: AbortSignal,
   ): Promise<any> {
     if (!this.http) {
       throw new Error(`MCP server ${this.serverName} 未启动`);
@@ -425,7 +475,13 @@ export class MCPClient {
       method,
       params: this.withRequestMetadata(params, forceModernVersion),
     };
-    const msg = await this.http.request(request, timeout);
+    const http = this.http;
+    const msg = await http.request(request, timeout, signal).catch(error => {
+      if (signal?.aborted && method === 'tools/call') {
+        void http.notify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id } }).catch(() => {});
+      }
+      throw error;
+    });
     if (msg.error) {
       throw new MCPRequestError(msg.error.code, msg.error.message, msg.error.data);
     }
@@ -501,6 +557,7 @@ export class MCPClient {
       }
 
       // 检测格式：Content-Length 头 或 裸 JSON
+      if ('Content-Length:'.startsWith(this.buffer)) return;
       if (this.buffer.startsWith('Content-Length:')) {
         // LSP 风格分帧
         if (!this.tryParseContentLength()) return;
@@ -550,12 +607,10 @@ export class MCPClient {
     const contentLength = parseInt(match[1]);
     const bodyStart = headerEnd + 4;
 
-    if (this.buffer.length < bodyStart + contentLength) {
-      return false; // 消息体不完整
-    }
-
-    const body = this.buffer.substring(bodyStart, bodyStart + contentLength);
-    this.buffer = this.buffer.substring(bodyStart + contentLength);
+    const remaining = Buffer.from(this.buffer.slice(bodyStart), 'utf8');
+    if (remaining.length < contentLength) return false;
+    const body = remaining.subarray(0, contentLength).toString('utf8');
+    this.buffer = remaining.subarray(contentLength).toString('utf8');
     this.handleMessage(body);
     return true;
   }
@@ -632,7 +687,12 @@ export class MCPClient {
           }
         }
       }
-      // 通知消息（无 id）— 目前忽略
+      if (msg.id == null) {
+        const method = (msg as { method?: string }).method;
+        if (method === 'notifications/tools/list_changed') this.onToolsChanged?.();
+        if (method === 'notifications/resources/list_changed') this.references.invalidate('resources');
+        if (method === 'notifications/prompts/list_changed') this.references.invalidate('prompts');
+      }
     } catch (err) {
       console.error(`[mcp:${this.serverName}] JSON 解析失败:`, body.substring(0, 200));
     }

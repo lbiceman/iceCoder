@@ -29,7 +29,7 @@ export const EtlChronicle = (() => {
   const SEARCH_TOOLS = { glob: true, grep: true };
 
   /** 与 src/harness/chapter-scene.ts 的 TEST_COMMAND_RE 同步。 */
-  const TEST_COMMAND_RE = /(?:^|[^\w.-])(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\b|\b(?:vitest|jest|pytest|phpunit|rspec)\b|\bgo\s+test\b|\bcargo\s+test\b|\bmvn\s+(?:test|verify)\b|\bgradle(?:w)?\s+test\b|\bdotnet\s+test\b|\bctest\b/i;
+  const TEST_COMMAND_RE = /(?:^|[;&|\n])\s*(?:\w+=\S+\s+)*(?:(?:npx|bunx|pnpm\s+exec|uv\s+run)\s+)?(?:[^\s;&|]*[\\/])?(?:(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\b|(?:vitest|jest|pytest|phpunit|rspec|ctest)\b|(?:go|cargo|gradlew?(?:\.bat)?|dotnet|swift)\s+test\b|(?:bundle\s+exec\s+rspec|php\s+\S*phpunit)\b|mvnw?(?:\.cmd)?\s+(?:test|verify)\b|(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\s+-m\s+(?:pytest|unittest)\b|node\s+(?:--test\b|(?:\S*[\\/])?(?:test|[\w.-]+\.(?:test|spec))\.[cm]?js\b))/i;
 
   const STATUS_LABELS = {
     get running() { return t('etl.status.running'); },
@@ -215,17 +215,19 @@ export const EtlChronicle = (() => {
   }
 
   function testVerdictFromTools(tools) {
-    let verdict = 'none';
-    if (!Array.isArray(tools)) return verdict;
+    const results = new Map();
+    if (!Array.isArray(tools)) return 'none';
     for (let i = 0; i < tools.length; i++) {
       const tool = tools[i];
       if (!tool || tool.toolName !== 'run_command') continue;
-      if (!isTestCommand(tool.target || tool.preview || '')) continue;
-      if (tool.status === 'failed') verdict = 'failed';
-      else if (tool.status === 'running') verdict = 'running';
-      else verdict = 'passed';
+      const command = String(tool.target || tool.preview || '').trim();
+      if (!isTestCommand(command)) continue;
+      results.set(command, tool.status);
     }
-    return verdict;
+    const current = new Set(results.values());
+    if (current.has('failed') || current.has('error') || current.has('warn')) return 'failed';
+    if (current.has('running') || current.has('pending')) return 'running';
+    return current.size ? 'passed' : 'none';
   }
 
   function collectWritePaths(tools) {

@@ -7,6 +7,7 @@
  *   ice run "写一个用户注册 API" --json
  */
 
+import { createCliAgents } from '../utils/cli-agents.js';
 import type { BootstrapResult } from '../bootstrap.js';
 import type { ParsedArgs } from '../utils/args-parser.js';
 import { getFlagNum, hasFlag } from '../utils/args-parser.js';
@@ -88,7 +89,9 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
       systemPromptPath: ctx.paths.systemPromptPath,
       defaultSystemPrompt: DEFAULT_SYSTEM_PROMPT,
     });
+    const agentSpawner = await createCliAgents(ctx, toolDefs.length > 0);
     const promptToolNames = toolDefs.map((tool) => tool.name);
+    if (agentSpawner) promptToolNames.push('task', 'check_agent', 'agent_team');
     // Lazy Tool Offering（CLI）：按信号裁剪文档工具；CLI 暂无上传/引用/多模态
     const offeringResult = selectToolsForOffering(toolDefs, {
       userMessage: task,
@@ -119,6 +122,7 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
     const mergedSystemContext = { ...docToolsContext, ...mcpRuntimeContext };
 
     const harnessConfig: HarnessConfig = {
+      agentSpawner,
       context: {
         systemPrompt: effectiveAssembled.systemPrompt,
         tools: toolDefs,
@@ -142,6 +146,7 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
       memoryDir: memoryFilesDir,
       sessionDir: ctx.paths.sessionsDir,
       sessionId: 'default',
+      skillContext: wsCtx.skillContext,
       workspaceRoot: wsCtx.effectiveWorkspaceRoot,
       verificationExemptDirs,
       onConfirm: createCliOnConfirm(!jsonOutput ? spinner : undefined),

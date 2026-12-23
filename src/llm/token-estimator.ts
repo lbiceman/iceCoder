@@ -71,6 +71,8 @@ export function estimateMessageTokens(msg: UnifiedMessage): number {
   } else if (Array.isArray(msg.content)) {
     for (const block of msg.content) {
       if (block.text) tokens += estimateStringTokens(block.text);
+      // Provider tiling varies. Count an image allowance, never its base64 transport string.
+      if (block.type === 'image' && block.imageUrl) tokens += 1024;
     }
   }
   if (msg.toolCalls) {

@@ -431,7 +431,7 @@ export const ChatExecutionPlan = (() => {
   }
 
   function headerActionsHtml() {
-    return `<button type="button" class="etl-minimize" title="${t('etl.minimize')}" aria-label="${t('etl.minimizePanel')}">${minimizeIconHtml()}</button>`;
+    return `<button type="button" class="etl-review-open" data-review-tab="git">${getLocale() === 'en' ? 'Review' : '审查'}</button><button type="button" class="etl-review-open" data-review-tab="context">${getLocale() === 'en' ? 'Context' : '上下文'}</button><button type="button" class="etl-minimize" title="${t('etl.minimize')}" aria-label="${t('etl.minimizePanel')}">${minimizeIconHtml()}</button>`;
   }
 
   function filesSheetHtml() {
@@ -2462,7 +2462,7 @@ export const ChatExecutionPlan = (() => {
     badge.textContent = sceneOpLabel(file.op);
     const name = document.createElement('span');
     name.className = 'etl-chapter-scene-path';
-    name.textContent = file.path;
+    name.textContent = file.path.replace(/\\/g, '/').split('/').slice(-2).join('/');
     name.title = file.path;
     row.appendChild(badge);
     row.appendChild(name);
@@ -3049,6 +3049,7 @@ export const ChatExecutionPlan = (() => {
       record.isFinal = !!round.isFinal;
       record.endTs = roundTs + (round.durationMs || 1500);
       if (round.stopReason) record.stopReason = round.stopReason;
+      if (round.completionReason) record.completionReason = round.completionReason;
       if (round.completionStatus) record.completionStatus = round.completionStatus;
       const tools = round.tools || [];
       for (let t = 0; t < tools.length; t++) {
@@ -3212,6 +3213,7 @@ export const ChatExecutionPlan = (() => {
         record.endTs = ts;
         record.status = 'done';
         if (evt.stopReason) record.stopReason = String(evt.stopReason);
+        if (evt.completionReason) record.completionReason = String(evt.completionReason);
         if (evt.completionStatus) record.completionStatus = String(evt.completionStatus);
       }
       if (evt.type === 'model_task_final') {
@@ -3294,13 +3296,17 @@ export const ChatExecutionPlan = (() => {
   };
 
   function roundCompletionText(record) {
+    if (record.completionReason === 'verification_failed') return t('etl.verificationFailed');
+    if (record.completionStatus === 'failed') return t('etl.notDone');
+    if (record.completionStatus === 'paused') return t('etl.paused');
+    if (record.completionStatus === 'interrupted') return t('etl.interrupted');
     if (record.completionStatus === 'completed_unverified') {
       return t('etl.doneUnverified');
     }
     if (record.stopReason && STOP_REASON_LABELS[record.stopReason]) {
-      return '✅ ' + STOP_REASON_LABELS[record.stopReason];
+      return (record.stopReason === 'model_done' ? '✅ ' : '') + STOP_REASON_LABELS[record.stopReason];
     }
-    return t('etl.doneVerified');
+    return record.stopReason && record.stopReason !== 'model_done' ? t('etl.interrupted') : t('etl.doneVerified');
   }
 
   function deriveRoundReason(record) {
@@ -4982,6 +4988,7 @@ export const ChatExecutionPlan = (() => {
       toolCallIds: Array.isArray(record.toolCallIds) ? record.toolCallIds.slice() : [],
       branchReasons: Array.isArray(record.branchReasons) ? record.branchReasons.slice() : [],
       stopReason: record.stopReason || '',
+      completionReason: record.completionReason || '',
       completionStatus: record.completionStatus || '',
       activeTitle: record.activeTitle || '',
       phase: record.phase || '',

@@ -12,6 +12,7 @@ import { ToolExecutor } from '../../tools/tool-executor.js';
 import { ToolRegistry } from '../../tools/tool-registry.js';
 import type { ToolOutputCallback, ToolResult } from '../../tools/types.js';
 import { CHECK_AGENT_TOOL_NAME, TASK_TOOL_NAME } from './task-tool.js';
+import { teamTool } from './team-board.js';
 
 export type TaskToolHandler = (toolCall: ToolCall) => Promise<ToolResult>;
 export type CheckAgentToolHandler = (toolCall: ToolCall) => Promise<ToolResult>;
@@ -21,6 +22,7 @@ export class AgentAwareToolExecutor extends ToolExecutor {
     private readonly inner: ToolExecutor,
     private readonly onTask: TaskToolHandler,
     private readonly onCheckAgent?: CheckAgentToolHandler,
+    private readonly aroundParent?: (call: ToolCall, execute: () => Promise<ToolResult>) => Promise<ToolResult>,
   ) {
     super(new ToolRegistry());
   }
@@ -32,7 +34,7 @@ export class AgentAwareToolExecutor extends ToolExecutor {
   ): Promise<ToolResult> {
     const handler = toolCall.name === TASK_TOOL_NAME
       ? this.onTask
-      : toolCall.name === CHECK_AGENT_TOOL_NAME ? this.onCheckAgent : undefined;
+      : toolCall.name === CHECK_AGENT_TOOL_NAME || toolCall.name === teamTool.name ? this.onCheckAgent : undefined;
     if (handler) {
       try {
         return await handler(toolCall);
@@ -44,7 +46,8 @@ export class AgentAwareToolExecutor extends ToolExecutor {
         };
       }
     }
-    return this.inner.executeTool(toolCall, onOutput, signal);
+    const execute = () => this.inner.executeTool(toolCall, onOutput, signal);
+    return this.aroundParent ? this.aroundParent(toolCall, execute) : execute();
   }
 }
 
@@ -58,6 +61,7 @@ export class AgentRecordingToolExecutor extends ToolExecutor {
   constructor(
     private readonly inner: ToolExecutor,
     private readonly recorder: AgentToolRecorder,
+    private readonly onTeam?: TaskToolHandler,
   ) {
     super(new ToolRegistry());
   }
@@ -67,6 +71,7 @@ export class AgentRecordingToolExecutor extends ToolExecutor {
     onOutput?: ToolOutputCallback,
     signal?: AbortSignal,
   ): Promise<ToolResult> {
+    if (toolCall.name === teamTool.name && this.onTeam) return this.onTeam(toolCall);
     await this.recorder.beforeTool(toolCall);
     const result = await this.inner.executeTool(toolCall, onOutput, signal);
     return (await this.recorder.afterTool(toolCall, result)) ?? result;

@@ -15,6 +15,7 @@ import { ToolValidator, createDefaultValidationRules } from './tool-validator.js
 import { createFileTools } from './builtin/file-tools.js';
 import { createUrlFetchTool } from './builtin/url-fetch-tool.js';
 import { createDocParseTools } from './builtin/doc-parse-tool.js';
+import { createCodeIntelligenceTool } from './builtin/code-intelligence.js';
 import { createSearchTools } from './builtin/search-tools.js';
 import { createShellTool } from './builtin/shell-tool.js';
 import { createPptxParseTool } from './builtin/pptx-parse-tool.js';
@@ -25,6 +26,7 @@ import { createFilesystemBrowserTools } from './builtin/filesystem-browser-tool.
 import { createDiffTool } from './builtin/diff-tool.js';
 import { createBatchEditTool } from './builtin/batch-edit-tool.js';
 import { createWebSearchTool } from './builtin/web-search-tool.js';
+import { createReviewChangesTool } from './builtin/review-changes.js';
 import { createGitTool } from './builtin/git-tool.js';
 import { createPatchTool } from './builtin/patch-tool.js';
 import { createImageReadTool } from './builtin/image-read-tool.js';
@@ -90,6 +92,7 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
   }
 
   // 注册搜索工具
+  registry.register(createCodeIntelligenceTool(workDir));
   for (const tool of createSearchTools(workDir)) {
     registry.register(tool);
   }
@@ -126,6 +129,7 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
 
   // 注册 Git 操作工具
   registry.register(createGitTool(workDir));
+  registry.register(createReviewChangesTool(workDir));
 
   // 注册 Patch 应用工具
   registry.register(createPatchTool(workDir, sessionId));

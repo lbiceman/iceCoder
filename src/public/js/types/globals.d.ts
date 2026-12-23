@@ -2,6 +2,7 @@ export {};
 
 /** Electron preload 注入；未注入时为 undefined。 */
 interface IceDesktopApi {
+  pickProjectDirectory?: () => Promise<string | null>;
   notifyTaskDone?: (payload: unknown) => void;
   onTaskDoneNotifyClick?: (handler: (sessionId: string) => void) => void;
   _iceTaskDoneNotifyClickBound?: boolean;

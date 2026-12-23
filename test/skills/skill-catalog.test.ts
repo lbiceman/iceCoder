@@ -1,0 +1,108 @@
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { Harness } from '../../src/harness/harness.js';
+import { discoverSkills } from '../../src/skills/skill-catalog.js';
+import { resolveWorkspaceToolContext } from '../../src/harness/workspace-run-context.js';
+import { ToolRegistry } from '../../src/tools/tool-registry.js';
+import { ToolExecutor } from '../../src/tools/tool-executor.js';
+import { FileParser } from '../../src/parser/file-parser.js';
+
+let root: string;
+let user: string;
+async function put(file: string, data: string) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(file, data);
+}
+beforeEach(async () => {
+  root = await fs.mkdtemp(path.join(os.tmpdir(), 'ice-skill-test-'));
+  user = path.join(root, 'personal');
+  await put(path.join(user, 'ship.md'), 'USER');
+  await put(path.join(root, '.agents/skills/ship/SKILL.md'),
+    '---\nname: "部署"\ndescription: >\n  容器发布\n  和回退流程\naliases: [deliver, 上线]\n---\nPROJECT');
+  await put(path.join(root, '.agents/skills/ship/notes.md'), 'incorrect');
+  await put(path.join(root, '.claude/skills/ship/SKILL.md'), 'other');
+});
+afterEach(async () => fs.rm(root, { recursive: true, force: true }));
+
+describe('scoped skill catalog', () => {
+  it('advertises only bundled text references and checks revisions even for metadata-only updates',async()=>{
+    const folder=path.join(root,'.agents/skills/ship');
+    await put(path.join(folder,'references','guide.md'),'reference text');
+    await put(path.join(folder,'examples','run.sh'),'not text');
+    const [,read]=(await discoverSkills(root,user)).tools('ship');
+    const page=JSON.parse((await read.handler({id:'ship'})).output);
+    expect(page.resources).toEqual(['references/guide.md']);
+    expect((await read.handler({id:'ship',resource:'references/guide.md'})).output).toContain('reference text');
+    expect((await read.handler({id:'ship',resource:'../notes.md'})).success).toBe(false);
+    await put(path.join(folder,'SKILL.md'),'---\nversion: 9\n---\nPROJECT');
+    expect((await read.handler({id:'ship',revision:page.revision})).success).toBe(false);
+  });
+  it('supports translated discovery, manual-only skills and revision-checked paging',async()=>{
+    const file = path.join(root,'.opencode/skills/verify/SKILL.md');
+    await put(file,'---\nversion: 2.1\ndescription: pull request checks\n---\nFirst');
+    await put(path.join(root,'.codex/skills/manual/SKILL.md'),'---\ndisable-model-invocation: true\n---\nsecret reference');
+    const catalog = await discoverSkills(root,'');
+    expect(catalog.search('合并请求')[0]).toMatchObject({id:'verify',version:'2.1'});
+    expect(catalog.search('manual')).toEqual([]);
+    const [,read]=catalog.tools('verify');
+    expect((await read.handler({id:'manual'})).success).toBe(false);
+    expect(await catalog.explicitContext('$manual')).toContain('secret reference');
+    const {revision} = JSON.parse((await read.handler({id:'verify'})).output);
+    await put(file,'second version');
+    expect((await read.handler({id:'verify',revision,offset:1})).success).toBe(false);
+  });
+  it('resolves prioritized aliases and keeps skill bodies out of search', async () => {
+    const c = await discoverSkills(root, user);
+    expect(c.entries).toHaveLength(1);
+    expect(c.search('请生成容器发布说明')[0]).toMatchObject({ id: 'ship', name: '部署', source: 'project' });
+    expect(JSON.stringify(c.search('ship'))).not.toContain('PROJECT');
+    expect(await c.explicitContext('容器发布')).toBeUndefined();
+    expect(await c.explicitContext('请 $上线 完成')).toContain('PROJECT');
+    expect(await c.explicitContext('#project:ship.md go')).toContain('PROJECT');
+    expect(await c.explicitContext('example: ' + String.fromCharCode(96) + '$ship' + String.fromCharCode(96))).toBeUndefined();
+    expect(await (await discoverSkills(user, user)).explicitContext('$ship')).toContain('USER');
+  });
+
+  it('bounds explicit injection and reads by id with paging and updated files', async () => {
+    const file = path.join(root, '.icecoder/skills/big.md');
+    await put(file, 'a'.repeat(16100) + 'END');
+    const c = await discoverSkills(root, user);
+    expect(await c.explicitContext('$big')).toContain('Truncated');
+    const [, read] = c.tools('big');
+    expect((await read.handler({ id: '../../secrets' })).success).toBe(false);
+    expect(JSON.parse((await read.handler({ id: 'big', offset: 16000 })).output).content).toContain('END');
+    await put(file, 'updated');
+    expect((await read.handler({ id: 'big' })).output).toContain('updated');
+  });
+
+  it('ignores linked directories and nested support Markdown', async () => {
+    await fs.mkdir(path.join(root, '.icecoder'));
+    await fs.symlink(user, path.join(root, '.icecoder/skills'), process.platform === 'win32' ? 'junction' : 'dir');
+    const c = await discoverSkills(root, '');
+    expect(c.entries.map(e => e.location)).toEqual(['.agents/skills/ship/SKILL.md']);
+  });
+
+  it('registers lookup tools in the same workspace tool context as web and CLI', async () => {
+    const registry = new ToolRegistry();
+    const ctx = await resolveWorkspaceToolContext({
+      sessionDir: path.join(root, 'sessions'), sessionId: 'test', defaultWorkDir: root, userMessage: '$deliver',
+      fileParser: new FileParser(), defaultToolRegistry: registry, defaultToolExecutor: new ToolExecutor(registry),
+    });
+    expect(ctx.skillContext).toContain('PROJECT');
+    const harness = new Harness({
+      context: { systemPrompt: 'initial', tools: ctx.toolDefs }, loop: { maxRounds: 2 },
+      memoryDisabled: true, skipCompletionGate: true, workspaceRoot: root, skillContext: ctx.skillContext,
+    }, ctx.toolExecutor);
+    let sent = '';
+    const run = await harness.run('$deliver', async messages => {
+      sent = JSON.stringify(messages);
+      return { content: 'ok', finishReason: 'stop', usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2, provider: 'test' } };
+    });
+    expect(sent).toContain('PROJECT');
+    expect(JSON.stringify(run.messages)).not.toContain('PROJECT');
+    const result = await ctx.toolExecutor.executeTool({ name: 'search_skills', id: 's', arguments: { query: '部署' } });
+    expect(JSON.parse(result.output)[0].id).toBe('ship');
+  });
+});

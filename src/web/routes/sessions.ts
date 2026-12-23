@@ -10,7 +10,14 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import path from 'path';
 import '../../cli/paths.js';
-import { resolveEffectiveWorkspaceRoot } from '../../harness/session-workspace-store.js';
+import { isPlausibleWorkspaceRoot } from '../../harness/workspace-lock.js';
+import { contextInsights } from '../context-insights.js';
+import { inspectCode } from '../../tools/builtin/code-intelligence.js';
+import { changeReview, compareReview, reviewDiff, reviewStatus, reviewWorktrees } from '../../tools/builtin/git-review.js';
+import { createDraft, readDelivery } from '../../tools/builtin/github-delivery.js';
+import { isSessionRuntimeBusy } from '../session-runtime-busy.js';
+import { resolveEffectiveWorkspaceRoot, saveSessionWorkspace } from '../../harness/session-workspace-store.js';
+import { getRuntimeRestoreCoordinator } from '../../harness/runtime-restore-coordinator.js';
 import { getDefaultWorkDir } from '../../cli/paths.js';
 import { backfillPlaceholderSessionTitles } from '../session-title.js';
 import {
@@ -256,13 +263,16 @@ function rejectUnsafeSessionId(res: Response, sessionId: string): boolean {
 }
 
 /** 新建空会话并写入 index（REST 与定时任务共用）。 */
-export async function createSessionRecord(title: string): Promise<SessionMeta> {
+export async function createSessionRecord(title: string, workspaceRoot?: string): Promise<SessionMeta> {
   const id = randomUUID().slice(0, 8);
   const now = Date.now();
   const meta: SessionMeta = { id, title, createdAt: now, updatedAt: now, messageCount: 0 };
   await mutateSessionIndex(async (index) => {
     index.unshift(meta);
     await ensureDir();
+    if (workspaceRoot) await saveSessionWorkspace(SESSIONS_DIR, id, {
+      lockedRoot: workspaceRoot, lockedAt: new Date().toISOString(), changeCount: 0, referenceReads: [],
+    });
     await writeJsonArrayAtomic(path.join(SESSIONS_DIR, `${id}.json`), []);
     return index;
   });
@@ -370,8 +380,81 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
    * POST /api/sessions - 创建新会话
    */
   router.post('/', async (req: Request, res: Response): Promise<void> => {
-    const meta = await createSessionRecord((req.body?.title as string) || '新会话');
+    const project = req.body?.project;
+    if (project !== undefined && (typeof project !== 'string' || !path.isAbsolute(project)
+      || !isPlausibleWorkspaceRoot(project) || !(await fs.stat(project).catch(() => null))?.isDirectory())) {
+      res.status(400).json({ error: '请选择存在的项目目录，并使用完整路径。' });
+      return;
+    }
+    const meta = await createSessionRecord((req.body?.title as string) || '新会话', project);
     res.json({ success: true, session: meta });
+  });
+
+  router.get('/:id/context-insights', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (rejectUnsafeSessionId(res, req.params.id)) return;
+    res.json(contextInsights(await readStructuredMessagesFile(SESSIONS_DIR, req.params.id) ?? []));
+  });
+
+  router.route('/:id/review').get(async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = String(req.params.id);
+    if (rejectUnsafeSessionId(res, id)) return;
+    const { workspaceRoot } = await resolveEffectiveWorkspaceRoot(SESSIONS_DIR, id);
+    try {
+      if (req.query.view === 'compare' && typeof req.query.branch === 'string') {
+        res.json(await compareReview(workspaceRoot, req.query.branch,
+          typeof req.query.path === 'string' ? req.query.path : undefined,
+          typeof req.query.revision === 'string' ? req.query.revision : undefined));
+        return;
+      }
+      if (req.query.view === 'delivery') {
+        res.json(await readDelivery(workspaceRoot));
+        return;
+      }
+      if (req.query.view === 'worktrees') {
+        res.json(await reviewWorktrees(workspaceRoot));
+        return;
+      }
+      if (req.query.view === 'diagnostics' && typeof req.query.path === 'string') {
+        const status = await reviewStatus(workspaceRoot);
+        const file = status.files.find(f => f.path === req.query.path && f.status !== 'D');
+        if (!file) throw new Error('请刷新变更列表。');
+        res.json(await inspectCode(workspaceRoot, { path: file.path, action: 'diagnostics', limit: 15 }));
+        return;
+      }
+      res.json(typeof req.query.path === 'string'
+        ? await reviewDiff(workspaceRoot, req.query.path, req.query.staged === '1')
+        : await reviewStatus(workspaceRoot));
+    } catch (err) {
+      res.status(409).json({ error: (err as Error).message });
+    }
+  }).post(async (req, res) => {
+    const id = String(req.params.id);
+    if (rejectUnsafeSessionId(res, id)) return;
+    if (!req.is('application/json') || req.get('X-Ice-Review') !== '1' || !req.body?.version) {
+      res.status(400).json({ error: 'Invalid review request' });
+      return;
+    }
+    if (isSessionRuntimeBusy(id)) {
+      res.status(409).json({ error: '正在执行任务，请在完成后操作。' });
+      return;
+    }
+    const { workspaceRoot } = await resolveEffectiveWorkspaceRoot(SESSIONS_DIR, id);
+    try {
+      if (req.body.action === 'createDraft') {
+        if (req.body.confirm !== true) throw new Error('请先确认创建草稿 PR。');
+        res.json(await createDraft(workspaceRoot,req.body));
+        return;
+      }
+      const result = await changeReview(workspaceRoot, req.body);
+      if (result.directory && result.branch) {
+        const session = await createSessionRecord(result.branch, result.directory);
+        res.json({ ...result, session });
+      } else res.json(result);
+    } catch (err) {
+      res.status(409).json({ error: (err as Error).message });
+    }
   });
 
   /**
@@ -494,10 +577,26 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
     res.json({ chapters });
   });
 
-  /**
-   * GET /api/sessions/:id/chapters/:messageId/scene
-   * 选中章的文件列表。
-   */
+  /** Preview the same file plan used by WebSocket restore, without changing the session. */
+  router.get('/:id/chapters/:messageId/restore-preview', async (req, res): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = String(req.params.id);
+    if (rejectUnsafeSessionId(res, id)) return;
+    const messageId = String(req.params.messageId);
+    if (!isSafeIntentMessageId(messageId)) {
+      res.status(400).json({ error: 'invalid message id' });
+      return;
+    }
+    try {
+      res.json(await getRuntimeRestoreCoordinator().preview({
+        requireWriteReceipts: true,
+        sessionDir: SESSIONS_DIR, sessionId: id, messageId, defaultWorkDir: getDefaultWorkDir(),
+      }));
+    } catch {
+      res.status(409).json({ error: 'Cannot read checkpoint' });
+    }
+  });
+
   router.get('/:id/chapters/:messageId/scene', async (req: Request, res: Response): Promise<void> => {
     res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
     const id = String(req.params.id || SESSION_ID);
@@ -694,6 +793,28 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
       ok: true,
       agents: messageId ? views.filter((v) => v.messageId === messageId) : views,
     });
+  });
+
+  router.post('/:id/agents/:agentId/messages', async (req: Request, res: Response): Promise<void> => {
+    const id = String(req.params.id);
+    const target = String(req.params.agentId);
+    if (rejectUnsafeSessionId(res,id)) return;
+    const text=req.body?.text;
+    const messageId=req.body?.messageId;
+    if(!req.is('application/json') || req.get('X-Ice-Team')!=='1' || !isValidAgentId(target)
+      || typeof text!=='string' || !text.trim() || text.length>1200 || typeof messageId!=='string' || !isValidAgentId(messageId)){
+      res.status(400).json({error:'Invalid team message'});
+      return;
+    }
+    const spawner=await liveAgentSpawner(id);
+    const {workspaceRoot}=await resolveEffectiveWorkspaceRoot(SESSIONS_DIR,id);
+    if(!spawner?.isLive(target)) {
+      res.status(409).json({error:'Agent is no longer running'});
+      return;
+    }
+    const result=await spawner.coordinate(workspaceRoot,'parent',{id:'ui-'+messageId,name:'agent_team',arguments:{action:'send',target,text}});
+    if(!result.success)res.status(409).json({error:result.error});
+    else res.json({queued:true});
   });
 
   /**
