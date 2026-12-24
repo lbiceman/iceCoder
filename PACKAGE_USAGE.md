@@ -1,6 +1,5 @@
 # iceCoder 打包与分发使用说明
 
-> 最后更新：2026-07-09  
 > 日常开发命令（`dev`、测试、Benchmark、`~` 命令）见 [`docs/使用文档.md`](./docs/使用文档.md)。本文只说明 **`npm pack` 产物如何安装与运行**。
 
 ## 简介
@@ -14,20 +13,18 @@ iceCoder 可通过 `npm pack` 打成 **`ice-coder-<version>.tgz`**，在**无完
 
 ## 构建安装包（维护者）
 
-在**有源码**的仓库根目录执行：
+在仓库根目录安装依赖后，根据目标选择命令。
 
 ```bash
 npm install
-npm run build
+npm run build      # 编译服务端和前端
+npm run check      # 类型检查、完整测试、构建
+npm run release    # 本地生成安装包
 ```
 
-`build` 依次执行：
+`build` 使用 `tsc` 输出到 `dist/`，再用 Vite 将前端静态资源写入 `dist/public/`。`build` 和 `check` 都保留当前版本号，不生成安装包。
 
-1. **patch 版本 +1**（写入 `package.json` / `package-lock.json`，与 Claude Code 发版升版本同一原理）
-2. `tsc` — 输出到 `dist/`
-3. `vite build` — 前端静态资源写入 `dist/public/`（生产 Web 用）
-4. `npm pack` — 生成 **`ice-coder-<version>.tgz`**
-5. 复制为 **`releases/npm/ice-coder.tgz`**（固定文件名，供 README 下载）
+`release` 会重新构建，成功后默认将 `package.json` 和 `package-lock.json` 的 patch 版本加一，再运行 `npm pack` 生成 **`ice-coder-<version>.tgz`**，最后复制到 **`releases/npm/ice-coder.tgz`**。此命令仅创建本地文件，不上传 npm。
 
 CI 环境默认不自增（避免流水线改脏版本）；本地可用 `ICE_BUMP_VERSION=0` 关闭。
 
@@ -37,7 +34,7 @@ CI 环境默认不自增（避免流水线改脏版本）；本地可用 `ICE_BU
 
 | 路径 | 说明 |
 |------|------|
-| `dist/` | 编译后的 Node 入口、CLI、Harness、Web 服务 |
+| `dist/` | 编译后的 Node 入口、CLI、Harness、Web 服务，排除 `dist/dev/` 中的开发代码 |
 | `data/agents/plan.json` | 默认 Plan Agent |
 | `data/config.example.json` | API 配置模板 |
 | `data/skills/创建Agent.md` | 创建 Agent 的技能 |
@@ -52,7 +49,7 @@ CI 环境默认不自增（避免流水线改脏版本）；本地可用 `ICE_BU
 
 ### 方式一：从 tgz 全局安装（推荐 CLI）
 
-Claude Code / OpenCode 装新包会替换旧包，是因为每次发版 **version 会变**。`npm run build` 会把 patch 版本 +1，随后 `npm install -g` 就会覆盖全局旧的 `iceCoder`。
+`npm run release` 在本地默认自增版本，随后执行 `npm install -g` 可替换全局旧版 `iceCoder`。
 
 仓库已发布的包在 [`releases/npm/ice-coder.tgz`](./releases/npm/ice-coder.tgz)（与 Windows exe 并列，固定文件名）。下载后：
 
@@ -206,11 +203,10 @@ iceCoder tools
 iceCoder config
 ```
 
-若 `iceCoder web` 报 `Provider adapter "undefined" is not registered`，多半是 **全局 `ice-coder` 版本过旧**（仍按 `providerName` 注册），而 `data/config.json` 已改为 `id` 字段。在源码仓执行 `npm run build:server` 后重新安装：
+若 `iceCoder web` 报 `Provider adapter "undefined" is not registered`，可能是全局 `ice-coder` 仍按 `providerName` 注册，而 `data/config.json` 已改为 `id` 字段。在源码仓重新打包安装。
 
 ```bash
-npm install -g ./ice-coder-<version>.tgz --force
-# 或开发期：npm run install:global
+npm run build:install
 ```
 
 能列出工具且无配置报错即说明 `dist/` 与依赖正常；完整能力需配置有效 API Key 后执行 `iceCoder web` 或 `iceCoder run`。
@@ -226,7 +222,7 @@ npm install -g ./ice-coder-<version>.tgz --force
 ## 注意事项
 
 1. **API Key**：仅保存在使用者本机 `data/config.json` 或 `~/.iceCoder/` 对应配置路径，勿泄露。
-2. **包版本**：`package.json` 中 `name` 为 `ice-coder`，`bin` 为 `iceCoder`；每次 `npm run build` 会自增 patch，tgz 形如 `ice-coder-1.0.1.tgz`。
+2. **包版本**　`package.json` 中 `name` 为 `ice-coder`，`bin` 为 `iceCoder`。`npm run release` 在本地默认自增 patch，文件名形如 `ice-coder-1.0.1.tgz`。
 3. **依赖**：安装 tgz 时会解析 `package.json` 的 `dependencies`；开发依赖（Vitest、Vite 等）不会装入生产安装。
 4. **旧配置**：三档监管已于 2026-10-16 移除；旧 `config.json` 里残留的 `supervisorMode` 会被忽略，`~/.iceCoder/supervisor-config.json` 不再读取，可自行删除。
 

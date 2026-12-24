@@ -315,7 +315,8 @@ export const StatsPage = (() => {
     }
     panel.innerHTML =
         auxMetric(t('stats.read'), formatTokenCount(num(recall.count)), t('stats.readSelected', { n: num(recall.totalSelected) })) +
-        auxMetric(t('stats.write'), formatTokenCount(num(extract.totalMemories) || num(extract.count)), t('stats.extract', { n: num(extract.count) })) +
+        auxMetric(t('stats.write'), formatTokenCount((num(extract.totalMemories) || num(extract.count)) + num(extract.explicitWrites)),
+          t('stats.extract', { n: num(extract.count) }) + (num(extract.explicitWrites) ? ' · ' + t('stats.explicitWrites', { n: num(extract.explicitWrites) }) : '')) +
         auxMetric(t('stats.edit'), formatTokenCount(num(dream.totalModified)), t('stats.dream', { n: num(dream.count) }));
   }
 

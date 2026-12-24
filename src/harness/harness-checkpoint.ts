@@ -28,6 +28,7 @@ export interface CheckpointDeps {
 }
 
 export interface CheckpointRuntimeState {
+  interruptedEffects?: string[];
   taskState: TaskState;
   repoContext: RepoContext;
   failedToolCallSignatures: Map<string, number>;
@@ -61,7 +62,9 @@ export async function saveTaskCheckpoint(
 
       const checkpointSave: TaskCheckpointUpdate = {
         status,
-        pendingEffects,
+        pendingEffects: status === 'completed' ? [] : [...new Set([
+          ...(pendingEffects ?? []), ...(runtimeState.interruptedEffects ?? []),
+        ])].slice(0, 20),
         userGoal,
         taskState: runtimeState.taskState.snapshot(),
         repoContext: runtimeState.repoContext.snapshot(),

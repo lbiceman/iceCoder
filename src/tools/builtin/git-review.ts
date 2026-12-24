@@ -4,6 +4,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { supportsCodeQuery } from './lsp-client.js';
 import { resolveGitExecutable } from './git-tool.js';
+import { beginWorkspaceOperation } from '../../core/workspace-coordinator.js';
 
 export interface ReviewFile {
   path: string;
@@ -41,6 +42,16 @@ async function requireRoot(root: string) {
   }
 }
 
+/** Read only the summary for the welcome page. Avoid building patches and index hashes. */
+export async function reviewOverview(root: string) {
+  await requireRoot(root);
+  const [branch, changes] = await Promise.all([
+    git(root, ['branch', '--show-current']),
+    git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '-uall']),
+  ]);
+  return { branch: branch.trim() || 'HEAD', changed: changes.split('\0').filter(Boolean).length };
+}
+
 export async function reviewStatus(root: string) {
   await requireRoot(root);
   const raw = await git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '-uall']);
@@ -58,12 +69,14 @@ export async function reviewStatus(root: string) {
   const branch = (await git(root, ['branch', '--show-current'])).trim() || 'HEAD';
   const head = (await git(root, ['rev-parse', '--verify', 'HEAD']).catch(() => '')).trim();
   const index = await git(root, ['diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '-z']);
-  return { branch, head, files, revision: digest([root, branch, head, index].join('\0')) };
+  return { branch, head, files, workspaceId: digest(root), revision: digest([root, branch, head, index].join('\0')) };
 }
 
 /** Resolve exactly the origin associated with the checkout under review. */
 export async function reviewOrigin(root:string) {
-  const url = (await git(root,['remote','get-url','origin'])).trim();
+  const url = (await git(root,['remote','get-url','origin']).catch(() => {
+    throw new Error('无法读取 origin 远端。请先配置 GitHub 仓库并推送当前分支。仍可在“工作树”里比较本地提交。');
+  })).trim();
   const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9_-]+\/[a-z0-9_.-]+?)(?:\.git)?$/i.exec(url);
   if (!match || match[1].split('/').some(part=>/^\.+$/.test(part))) throw new Error('需要指向 github.com 的 origin。');
   return match[1];
@@ -223,13 +236,11 @@ export type ReviewAction = {
   message?: string;
 };
 
-const locks = new Set<string>();
-export async function changeReview(root: string, req: ReviewAction): Promise<{
+export async function changeReview(root: string, req: ReviewAction, sessionId?: string): Promise<{
   directory?: string; branch?: string; committed?: boolean; ok?: boolean;
 }> {
   const cwd = await fs.realpath(root);
-  if (locks.has(cwd)) throw new Error('另一个 Git 操作正在进行。');
-  locks.add(cwd);
+  const release = beginWorkspaceOperation(cwd, 'Git 操作', sessionId);
   try {
     const { action, version, hunk } = req;
     if (action === 'commit' || action === 'worktree' || action === 'openWorktree') {
@@ -238,7 +249,20 @@ export async function changeReview(root: string, req: ReviewAction): Promise<{
       if (action === 'commit') {
         const message = typeof req.message === 'string' ? req.message.trim() : '';
         if (!message || message.length > 4000 || !status.files.some(f => f.staged)) throw new Error('请先暂存改动并输入提交说明。');
-        await git(root, ['commit', '-m', message]);
+        const tree = (await git(root, ['write-tree'])).trim();
+        if ((await reviewStatus(root)).revision !== version) throw changed();
+        try {
+          await git(root, ['commit', '-m', message]);
+        } catch (err) {
+          // A hook or a lost process receipt may report failure after HEAD moved.
+          // Only reconcile the exact tree, first parent and message. Never retry.
+          const log = await git(root, ['log','-1','--format=%H%x00%T%x00%P%x00%B']).catch(()=>'');
+          const [head, committedTree, parents, body] = log.split('\0');
+          if (!head || head === status.head) throw err;
+          if (committedTree !== tree || parents?.split(' ')[0] !== status.head || body?.trim() !== message) {
+            throw Error('提交期间 HEAD 已变化，请刷新并核对历史，避免重复提交。');
+          }
+        }
         return { committed: true };
       }
       return await prepareWorktree(cwd, req, status);
@@ -253,6 +277,6 @@ export async function changeReview(root: string, req: ReviewAction): Promise<{
     await git(root, ['apply', '--whitespace=nowarn', ...flags, '-'], patch);
     return { ok: true };
   } finally {
-    locks.delete(cwd);
+    release();
   }
 }

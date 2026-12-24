@@ -7,6 +7,8 @@ import { initializeToolSystem } from '../tools/index.js';
 import { collectSessionProvidedTools } from '../tools/session-tool-providers.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
 import type { ToolRegistry } from '../tools/tool-registry.js';
+import { createRememberProjectTool } from '../tools/builtin/remember-project.js';
+import { hasExplicitRememberWriteRequest } from '../memory/file-memory/memory-write-pipeline.js';
 import {
   applyUserMessageWorkspaceLock,
   type ApplyWorkspaceLockResult,
@@ -52,6 +54,9 @@ export async function resolveWorkspaceToolContext(
     llmAdapter: params.llmAdapter,
   });
 
+  if (hasExplicitRememberWriteRequest(params.userMessage)) {
+    toolSystem.registry.register(createRememberProjectTool(effectiveWorkspaceRoot, params.sessionId));
+  }
   const catalog = await discoverSkills(effectiveWorkspaceRoot);
   for (const tool of catalog.tools(params.userMessage)) toolSystem.registry.register(tool);
   const skillContext = await catalog.explicitContext(params.userMessage);

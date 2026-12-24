@@ -1,11 +1,75 @@
 import { mkdtemp, mkdir, writeFile, rm, rename } from 'node:fs/promises';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { scanInputs } from '../../src/harness/verified-inputs.js';
 import os from 'node:os';
-import { beforeEach, afterEach, it, expect } from 'vitest';
+import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { bindContinuity, inspectContinuity } from '../../src/harness/checkpoint-continuity.js';
 import type { ProjectCheckpointV3 } from '../../src/types/runtime-checkpoint.js';
 
 let root: string;
+it('never reuses a partial fingerprint after reaching a configured budget', async () => {
+  await writeFile(path.join(root,'large.ts'),Buffer.alloc(1024 * 1024 + 1));
+  try {
+    vi.stubEnv('ICE_VERIFICATION_MAX_MIB','1');
+    expect(await scanInputs(root)).toMatchObject({digest:null,reason:'byte limit'});
+    vi.stubEnv('ICE_VERIFICATION_MAX_MIB','2');
+    expect((await scanInputs(root)).digest).toBeTruthy();
+    vi.stubEnv('ICE_VERIFICATION_MAX_ENTRIES','1');
+    expect(await scanInputs(root)).toMatchObject({digest:null,reason:'entry limit'});
+  } finally { vi.unstubAllEnvs(); }
+});
+it('reads large files in chunks and tracks in-place dependency metadata edits', async () => {
+  const dir = path.join(root, 'node_modules');
+  await mkdir(dir);
+  const lock = path.join(dir, '.package-lock.json');
+  const file = path.join(root, 'generated.ts');
+  const bytes = Buffer.alloc(1024 * 1024, 65);
+  await writeFile(lock, '1');
+  await writeFile(file, bytes);
+  const initial = await scanInputs(root);
+  expect(initial.digest).toBeTruthy();
+  await writeFile(lock,'2');
+  const modified = await scanInputs(root);
+  expect(modified.digest).not.toBe(initial.digest);
+  bytes[800000] = 66;
+  await writeFile(file, bytes);
+  expect((await scanInputs(root)).digest).not.toBe(modified.digest);
+  await writeFile(file, Buffer.alloc(bytes.length,65));
+  expect((await scanInputs(root)).digest).toBe(modified.digest);
+});
+function git(...args:string[]) {
+  execFileSync('git', args, {cwd:root, windowsHide:true});
+}
+
+it('keeps a stable digest across scans but includes the index even with identical working files', async () => {
+  git('init','-q');
+  const before = await scanInputs(root);
+  expect(before.digest).toBeTruthy();
+  expect(await scanInputs(root)).toEqual(before);
+  git('add','src/main.js');
+  const staged = await scanInputs(root);
+  expect(staged.digest).toBeTruthy();
+  expect(staged.digest).not.toBe(before.digest);
+  expect(await scanInputs(root)).toEqual(staged);
+});
+
+it('includes ignored configuration and regenerated outputs even when Git sees neither', async () => {
+  git('init','-q');
+  await writeFile(path.join(root,'.gitignore'),'.env\ndist/\n');
+  await mkdir(path.join(root,'dist'));
+  const local = path.join(root,'.env');
+  const built = path.join(root,'dist/app.js');
+  await writeFile(local,'PORT=8080');
+  await writeFile(built,'1');
+  const a = await scanInputs(root);
+  await writeFile(local,'PORT=9090');
+  const b = await scanInputs(root);
+  await writeFile(built,'22');
+  const c = await scanInputs(root);
+  expect([a,b,c].every(input => input.digest)).toBe(true);
+  expect(new Set([a.digest,b.digest,c.digest]).size).toBe(3);
+});
 const checkpoint = () => ({
   workspace: {}, extensions: {}, execution: {taskState: {filesChanged: ['src/main.js'], filesRead: []}},
   completion: {verificationState: {lastResult: {status:'passed', evidenceRef:'cmd1'}}},

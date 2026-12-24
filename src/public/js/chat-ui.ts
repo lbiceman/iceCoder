@@ -1,5 +1,7 @@
 // @ts-nocheck
-import { t, intlLocale } from './i18n.ts';
+import { t } from './i18n.ts';
+import { matchCheckpoint, messageAliases } from './models/checkpoint-match.ts';
+import { createTokenUsageBar, mountTokenUsageBar } from './views/token-usage.ts';
 /**
  * 聊天 UI 渲染模块
  * 负责：消息渲染、流式输出、工具调用展示、滚动控制、输入框管理
@@ -2467,23 +2469,7 @@ export const ChatUI = (() => {
   }
 
   function collectMessageIdAliases(messageId) {
-    const ids = [];
-    if (messageId) ids.push(messageId);
-    const users = collectUserMessages();
-    for (let i = 0; i < users.length; i++) {
-      const m = users[i];
-      if (m.id === messageId && m._prevId && !ids.includes(m._prevId)) ids.push(m._prevId);
-      if (m._prevId === messageId && m.id && !ids.includes(m.id)) ids.push(m.id);
-    }
-    return ids;
-  }
-
-  function findUserMessageRecord(messageId) {
-    const users = collectUserMessages();
-    for (let i = 0; i < users.length; i++) {
-      if (users[i].id === messageId || users[i]._prevId === messageId) return users[i];
-    }
-    return null;
+    return messageAliases(messageId, collectUserMessages());
   }
 
   function getSnapshotCheckpointEntriesSafe() {
@@ -2495,74 +2481,6 @@ export const ChatUI = (() => {
       }
     } catch (_e) { /* ignore */ }
     return [];
-  }
-
-  function normalizeRestorePreview(text) {
-    return String(text || '').replace(/\s+/g, ' ').trim();
-  }
-
-  function previewMatchesContent(preview, content) {
-    const p = normalizeRestorePreview(preview).replace(/…$/, '').trim();
-    const c = normalizeRestorePreview(content);
-    if (!p || !c) return false;
-    return c === p || c.startsWith(p) || p.startsWith(c);
-  }
-
-  function parseSnapshotEntryTime(entry) {
-    if (!entry) return NaN;
-    if (typeof entry.userMessageTime === 'number' && isFinite(entry.userMessageTime)) {
-      return entry.userMessageTime;
-    }
-    if (entry.createdAt) {
-      const parsed = Date.parse(entry.createdAt);
-      if (isFinite(parsed)) return parsed;
-    }
-    return NaN;
-  }
-
-  function matchSnapshotEntryForMessage(messageId, sentAt) {
-    const entries = getSnapshotCheckpointEntriesSafe();
-    if (!entries.length) return null;
-    const aliases = collectMessageIdAliases(messageId);
-    let e;
-    for (let i = 0; i < entries.length; i++) {
-      e = entries[i];
-      if (e && e.messageId && aliases.includes(e.messageId)) return e;
-    }
-    const users = collectUserMessages();
-    const msg = findUserMessageRecord(messageId);
-    if (users.length && users.length === entries.length) {
-      for (let u = 0; u < users.length; u++) {
-        if (users[u].id === messageId || users[u]._prevId === messageId) {
-          return entries[u] || null;
-        }
-      }
-    }
-    const content = msg && typeof msg.content === 'string' ? msg.content : '';
-    const ts = (typeof sentAt === 'number' && isFinite(sentAt))
-      ? sentAt
-      : (msg && typeof msg.sentAt === 'number' ? msg.sentAt : NaN);
-    const contentHits = [];
-    for (let j = 0; j < entries.length; j++) {
-      if (previewMatchesContent(entries[j].preview, content)) contentHits.push(entries[j]);
-    }
-    if (contentHits.length === 1) return contentHits[0];
-    if (isFinite(ts)) {
-      const pool = contentHits.length ? contentHits : entries;
-      let best = null;
-      let bestDelta = Infinity;
-      for (let k = 0; k < pool.length; k++) {
-        const et = parseSnapshotEntryTime(pool[k]);
-        if (!isFinite(et)) continue;
-        const delta = Math.abs(et - ts);
-        if (delta < bestDelta) {
-          bestDelta = delta;
-          best = pool[k];
-        }
-      }
-      if (best && bestDelta <= 8000) return best;
-    }
-    return contentHits[0] || null;
   }
 
   function idHasKnownCheckpoint(id) {
@@ -2577,22 +2495,20 @@ export const ChatUI = (() => {
     return false;
   }
 
+  function findCheckpointId(messageId, sentAt) {
+    const users = collectUserMessages();
+    const aliases = messageAliases(messageId, users);
+    const known = aliases.find(idHasKnownCheckpoint);
+    if (known) return known;
+    return matchCheckpoint(messageId, sentAt, users, getSnapshotCheckpointEntriesSafe(), aliases)?.messageId;
+  }
+
   function hasCheckpointForMessage(messageId, sentAt) {
-    const aliases = collectMessageIdAliases(messageId);
-    for (let i = 0; i < aliases.length; i++) {
-      if (idHasKnownCheckpoint(aliases[i])) return true;
-    }
-    const hit = matchSnapshotEntryForMessage(messageId, sentAt);
-    return !!(hit && hit.messageId);
+    return !!findCheckpointId(messageId, sentAt);
   }
 
   function resolveCheckpointMessageId(messageId, sentAt) {
-    const aliases = collectMessageIdAliases(messageId);
-    for (let i = 0; i < aliases.length; i++) {
-      if (idHasKnownCheckpoint(aliases[i])) return aliases[i];
-    }
-    const hit = matchSnapshotEntryForMessage(messageId, sentAt);
-    return (hit && hit.messageId) || messageId;
+    return findCheckpointId(messageId, sentAt) || messageId;
   }
 
   /** 与状态快照同一套门闩：WS.canRestoreRuntime = harnessCanRestore && !processing。 */
@@ -2702,104 +2618,6 @@ export const ChatUI = (() => {
     }
     timeEl.dateTime = new Date(timestamp).toISOString();
     timeEl.textContent = timeText;
-  }
-
-  function formatTokenCount(n) {
-    const num = typeof n === 'number' && isFinite(n) ? Math.max(0, Math.round(n)) : 0;
-    try {
-      return num.toLocaleString(intlLocale());
-    } catch (_e) {
-      return String(num);
-    }
-  }
-
-  function normalizeTurnTokenUsage(usage) {
-    if (!usage || typeof usage !== 'object') return null;
-    const input = typeof usage.inputTokens === 'number' ? usage.inputTokens : 0;
-    const output = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0;
-    if (input <= 0 && output <= 0) return null;
-    return { inputTokens: input, outputTokens: output };
-  }
-
-  function normalizeUsedModel(usedModel) {
-    return typeof usedModel === 'string' ? usedModel.trim() : '';
-  }
-
-  function normalizeAgentTokenUsage(agentUsage) {
-    if (!agentUsage || typeof agentUsage !== 'object') return null;
-    const tokens = Number(agentUsage.tokens);
-    const agents = Number(agentUsage.agents);
-    if (!isFinite(tokens) || !isFinite(agents) || agents <= 0) return null;
-    return { tokens: Math.max(0, tokens), agents: Math.floor(agents) };
-  }
-
-  function createTokenUsageBar(usage, usedModel, agentUsage) {
-    const normalized = normalizeTurnTokenUsage(usage);
-    const model = normalizeUsedModel(usedModel);
-    const subAgents = normalizeAgentTokenUsage(agentUsage);
-    if (!normalized && !model) return null;
-    const total = normalized ? (normalized.inputTokens + normalized.outputTokens) : 0;
-    const bar = document.createElement('div');
-    bar.className = 'msg-token-usage';
-    bar.setAttribute('aria-label', model ? t('chat.tokenUsageModel', { model }) : t('chat.tokenUsage'));
-
-    function addItem(label, value, extraClass) {
-      const item = document.createElement('span');
-      item.className = extraClass ? `msg-token-usage__item ${extraClass}` : 'msg-token-usage__item';
-      const lbl = document.createElement('span');
-      lbl.className = 'msg-token-usage__label';
-      lbl.textContent = label;
-      const val = document.createElement('span');
-      val.className = 'msg-token-usage__value';
-      val.textContent = value;
-      item.appendChild(lbl);
-      item.appendChild(val);
-      bar.appendChild(item);
-      return item;
-    }
-
-    if (normalized) {
-      addItem(t('chat.input'), formatTokenCount(normalized.inputTokens));
-      addItem(t('chat.output'), formatTokenCount(normalized.outputTokens));
-      if (subAgents) {
-        addItem(t('chat.mainAgent'), formatTokenCount(total));
-        addItem(t('chat.subAgentCount', { n: subAgents.agents }), formatTokenCount(subAgents.tokens), 'msg-token-usage__item--sub-agent');
-      } else {
-        addItem(t('chat.total'), formatTokenCount(total));
-      }
-    }
-    if (model) {
-      const modelItem = addItem(t('chat.model'), model, 'msg-token-usage__item--model');
-      modelItem.title = model;
-    }
-    return bar;
-  }
-
-  function mountTokenUsageBar(messageEl, usage, usedModel, agentUsage) {
-    if (!messageEl) return;
-    const normalized = normalizeTurnTokenUsage(usage);
-    const model = normalizeUsedModel(usedModel);
-    const existing = messageEl.querySelector('.msg-token-usage');
-    if (!normalized && !model) {
-      if (existing) existing.remove();
-      return;
-    }
-    const bar = createTokenUsageBar(normalized, model, agentUsage);
-    if (!bar) return;
-    if (existing) {
-      existing.replaceWith(bar);
-      return;
-    }
-    const content = messageEl.querySelector('.msg-content');
-    if (content) {
-      if (content.nextSibling) {
-        messageEl.insertBefore(bar, content.nextSibling);
-      } else {
-        messageEl.appendChild(bar);
-      }
-      return;
-    }
-    messageEl.appendChild(bar);
   }
 
   function updateMessageTokenUsage(msg) {

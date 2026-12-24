@@ -49,55 +49,27 @@ export const MobileComposerHost = (() => {
     }
   }
 
-  function markPendingSend() {
-    sessionStorage.setItem('mobile-pending-send', '1');
-  }
-
-  function tryPendingSend() {
-    if (!sessionStorage.getItem('mobile-pending-send')) return;
-    sessionStorage.removeItem('mobile-pending-send');
-    setTimeout(() => {
-      if (window.ChatPage && typeof window.ChatPage.triggerSend === 'function') {
-        window.ChatPage.triggerSend();
-      }
-    }, 80);
-  }
-
-  /**
-   * 工作首页发送：先确保会话并进入聊天详情，再触发 ChatPage.handleSend。
-   * @returns {boolean} true 表示已拦截默认发送流程
-   */
+  // The dashboard and conversation share one composer. Once the session is
+  // active, handleSend must proceed immediately so that the first bubble can
+  // switch the layout. Waiting for an existing bubble here causes recursion.
+  let switching = false;
   function handleWorkPageSend() {
-    const Store = window.ChatSessionStore;
-    if (!Store) return false;
-
-    markPendingSend();
-
-    function finishSwitch() {
-      if (window.MobileWorkPage && typeof window.MobileWorkPage.syncChatActivity === 'function') {
-        window.MobileWorkPage.syncChatActivity();
-      }
-      tryPendingSend();
-    }
-
-    const activeId = Store.getActiveSessionId();
-    if (activeId) {
-      finishSwitch();
-      return true;
-    }
-
-    Store.createSession(t('session.new'), (session) => {
-      if (!session) {
-        sessionStorage.removeItem('mobile-pending-send');
+    const store = window.ChatSessionStore;
+    if (switching) return true;
+    if (!store || store.getActiveSessionId()) return false;
+    switching = true;
+    const input = hostEl?.querySelector('#chat-input');
+    const draft = input?.value ?? input?.textContent;
+    store.createSession(t('session.new'), session => {
+      if (!session || (store.getActiveSessionId() && store.getActiveSessionId() !== session.id)) {
+        switching = false;
         return;
       }
-      const wsSend = window.ChatWebSocket ? window.ChatWebSocket.send : null;
-      Store.switchSession(session.id, wsSend, (ok) => {
-        if (!ok) {
-          sessionStorage.removeItem('mobile-pending-send');
-          return;
-        }
-        finishSwitch();
+      store.switchSession(session.id, window.ChatWebSocket?.send, ok => {
+        switching = false;
+        if (!ok || store.getActiveSessionId() !== session.id || !input?.isConnected ||
+            document.body.dataset.page !== 'work' || (input.value ?? input.textContent) !== draft) return;
+        window.ChatPage?.triggerSend?.();
       });
     });
     return true;
@@ -111,7 +83,6 @@ export const MobileComposerHost = (() => {
     attachToSlot,
     attachToChatCore,
     handleWorkPageSend,
-    tryPendingSend,
     ensureChatPageMounted,
     getHost,
   };

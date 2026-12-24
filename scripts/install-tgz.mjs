@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 把当前仓库打好的 tgz 装到全局。
- * `npm run build` 会先自增 patch 版本，npm 看到新版本就会覆盖旧包；
+ * `npm run release` 在本地默认自增 patch 版本，再生成安装包。
  * 仍带 --force，避免同一次 tgz 重复安装被跳过。
  */
 import { spawnSync } from 'node:child_process';
@@ -22,7 +22,7 @@ export function resolveInstallArgs(tgzPath) {
 
 function main() {
   if (!fs.existsSync(tgz)) {
-    console.error(`找不到 ${pkg.name}-${pkg.version}.tgz 或 releases/npm/ice-coder.tgz，请先运行 npm run build`);
+    console.error(`找不到 ${pkg.name}-${pkg.version}.tgz 或 releases/npm/ice-coder.tgz，请先运行 npm run release`);
     process.exit(1);
   }
 

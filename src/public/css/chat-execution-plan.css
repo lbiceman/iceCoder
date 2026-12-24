@@ -1824,3 +1824,13 @@ body.etl-splitter-dragging * {
   cursor: wait;
   opacity: 0.7;
 }
+.etl-interrupted-review {
+  margin-inline-start: auto;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}

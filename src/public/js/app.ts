@@ -1,4 +1,4 @@
-// @ts-nocheck
+import { createPageRegistry } from './views/page-registry.ts';
 import { t } from './i18n.ts';
 /**
  * SPA 路由和主应用逻辑
@@ -18,26 +18,7 @@ import { t } from './i18n.ts';
    * 切页只是 display 切换，不销毁聊天 DOM 与其 WS / sessionPet / 流式状态。
    * 见 docs/requirement 关于「切页面状态丢失」的根因分析。
    */
-  const pages = {
-    chat: { shell: 'desktop', root: null, mounted: false },
-    settings: { shell: 'desktop', root: null, mounted: false },
-    memory: { shell: 'desktop', root: null, mounted: false },
-    agents: { shell: 'desktop', root: null, mounted: false },
-    skills: { shell: 'desktop', root: null, mounted: false },
-    rules: { shell: 'desktop', root: null, mounted: false },
-    tasks: { shell: 'desktop', root: null, mounted: false },
-    todos: { shell: 'desktop', root: null, mounted: false },
-    stats: { shell: 'desktop', root: null, mounted: false },
-    work: { shell: 'mobile', root: null, mounted: false },
-    workChat: { shell: 'mobile', root: null, mounted: false },
-    mMemory: { shell: 'mobile', root: null, mounted: false },
-    mAgents: { shell: 'mobile', root: null, mounted: false },
-    mSkills: { shell: 'mobile', root: null, mounted: false },
-    mRules: { shell: 'mobile', root: null, mounted: false },
-    mTasks: { shell: 'mobile', root: null, mounted: false },
-    mTodos: { shell: 'mobile', root: null, mounted: false },
-    mConfig: { shell: 'mobile', root: null, mounted: false },
-  };
+  const { pages, leave, mount } = createPageRegistry(window);
 
   // ---- DOM 引用 ----
   const pageContainer = document.getElementById('page-container');
@@ -127,7 +108,7 @@ import { t } from './i18n.ts';
     return t('theme.' + id);
   }
 
-  function getStoredTheme(shell) {
+  function getStoredTheme(shell = undefined) {
     if (!shell) shell = currentShell || detectShellForTheme();
     const stored = localStorage.getItem(getThemeStorageKey(shell));
     if (THEMES.indexOf(stored) !== -1) return stored;
@@ -139,7 +120,7 @@ import { t } from './i18n.ts';
     return THEMES[(i < 0 ? 0 : i + 1) % THEMES.length];
   }
 
-  function setTheme(theme, shell) {
+  function setTheme(theme, shell = undefined) {
     if (THEMES.indexOf(theme) === -1) return;
     if (!shell) shell = currentShell || detectShellForTheme();
     document.documentElement.setAttribute('data-theme', theme);
@@ -218,7 +199,7 @@ import { t } from './i18n.ts';
     return isRemoteTokenUrl() || parseMobilePathRoute(window.location.pathname) !== null;
   }
 
-  function mobileUrl(pathname, search) {
+  function mobileUrl(pathname, search = undefined) {
     if (search === undefined) search = window.location.search || '';
     return pathname + search;
   }
@@ -400,6 +381,7 @@ import { t } from './i18n.ts';
   }
 
   function navigateDesktop(page) {
+    if (pages[page]?.shell !== 'desktop') page = 'chat';
     if (setupRequired && page !== 'settings') {
       page = 'settings';
     }
@@ -407,16 +389,7 @@ import { t } from './i18n.ts';
     const prev = currentPage;
     currentPage = page;
 
-    let newHash = '#/chat';
-    if (page === 'settings') newHash = '#/settings';
-    else if (page === 'memory') newHash = '#/memory';
-    else if (page === 'agents') newHash = '#/agents';
-    else if (page === 'skills') newHash = '#/skills';
-    else if (page === 'rules') newHash = '#/rules';
-    else if (page === 'tasks') newHash = '#/tasks';
-    else if (page === 'todos') newHash = '#/todos';
-    else if (page === 'stats') newHash = '#/stats';
-
+    const newHash = '#/' + page;
     if (window.location.hash !== newHash) {
       history.replaceState(null, '', newHash);
     }
@@ -424,57 +397,7 @@ import { t } from './i18n.ts';
     // 侧栏 tab 高亮依赖 hashchange；replaceState 不会触发，需手动同步。
     window.dispatchEvent(new HashChangeEvent('hashchange'));
 
-    // 离开 memory/skills：停掉 fetch/AbortController；DOM 子树保留隐藏以备复用
-    if (
-      prev === 'memory' &&
-      page !== 'memory' &&
-      window.MemoryPage &&
-      typeof window.MemoryPage.destroy === 'function'
-    ) {
-      window.MemoryPage.destroy();
-      pages.memory.mounted = false;
-    }
-    if (
-      prev === 'agents' &&
-      page !== 'agents' &&
-      window.AgentsPage &&
-      typeof window.AgentsPage.destroy === 'function'
-    ) {
-      window.AgentsPage.destroy();
-      pages.agents.mounted = false;
-    }
-    if (
-      prev === 'skills' &&
-      page !== 'skills' &&
-      window.SkillsPage &&
-      typeof window.SkillsPage.destroy === 'function'
-    ) {
-      window.SkillsPage.destroy();
-      pages.skills.mounted = false;
-    }
-    if (prev === 'rules' && page !== 'rules' && window.RulesPage) {
-      window.RulesPage.destroy();
-      pages.rules.mounted = false;
-    }
-    if (prev === 'tasks' && page !== 'tasks' && window.TasksPage) {
-      window.TasksPage.destroy();
-      pages.tasks.mounted = false;
-    }
-    if (prev === 'todos' && page !== 'todos' && window.TodosPage) {
-      window.TodosPage.destroy();
-      pages.todos.mounted = false;
-    }
-    if (
-      prev === 'stats' &&
-      page !== 'stats' &&
-      window.StatsPage &&
-      typeof window.StatsPage.destroy === 'function'
-    ) {
-      window.StatsPage.destroy();
-      pages.stats.mounted = false;
-    }
-
-    // 聊天页/设置页保持 keep-alive：不调用 destroy，子树仅切 display
+    leave(prev, page);
     renderPage(page);
   }
 
@@ -504,52 +427,8 @@ import { t } from './i18n.ts';
       setMobileHash(mobilePageToHash(page, { sessionId: route.sessionId }));
     }
 
-    if (
-      prev === 'mMemory' &&
-      page !== 'mMemory' &&
-      window.MobileMemoryPage &&
-      typeof window.MobileMemoryPage.destroy === 'function'
-    ) {
-      window.MobileMemoryPage.destroy();
-      pages.mMemory.mounted = false;
-    }
-    if (
-      prev === 'mAgents' &&
-      page !== 'mAgents' &&
-      window.MobileAgentsPage &&
-      typeof window.MobileAgentsPage.destroy === 'function'
-    ) {
-      window.MobileAgentsPage.destroy();
-      pages.mAgents.mounted = false;
-    }
-    if (
-      prev === 'mSkills' &&
-      page !== 'mSkills' &&
-      window.MobileSkillsPage &&
-      typeof window.MobileSkillsPage.destroy === 'function'
-    ) {
-      window.MobileSkillsPage.destroy();
-      pages.mSkills.mounted = false;
-    }
-    if (prev === 'mRules' && page !== 'mRules' && window.MobileRulesPage) {
-      window.MobileRulesPage.destroy();
-      pages.mRules.mounted = false;
-    }
-    if (prev === 'mTasks' && page !== 'mTasks' && window.MobileTasksPage) {
-      window.MobileTasksPage.destroy();
-      pages.mTasks.mounted = false;
-    }
-    if (prev === 'mTodos' && page !== 'mTodos' && window.MobileTodosPage) {
-      window.MobileTodosPage.destroy();
-      pages.mTodos.mounted = false;
-    }
-
-    if (page === 'workChat') {
-      renderPage('workChat', route.sessionId);
-    } else {
-      renderPage(page);
-    }
-
+    leave(prev, page);
+    renderPage(page, route.sessionId);
     syncMobileNavActive(route);
   }
 
@@ -583,18 +462,7 @@ import { t } from './i18n.ts';
     syncMobileNavActive(route);
   }
 
-  function renderPage(page, sessionId) {
-    const prevPage = document.body.dataset.page;
-    if (prevPage === 'settings' && page !== 'settings') {
-      const leavingSettings = window.SettingsPage || window.ConfigPage;
-      if (leavingSettings && typeof leavingSettings.onDeactivate === 'function') {
-        leavingSettings.onDeactivate();
-      }
-    }
-    if (prevPage === 'mConfig' && page !== 'mConfig' && window.ConfigPage && typeof window.ConfigPage.onDeactivate === 'function') {
-      window.ConfigPage.onDeactivate();
-    }
-
+  function renderPage(page, sessionId = undefined) {
     document.body.dataset.page = page;
     document.body.dataset.shell = currentShell;
     if (window.ChatExecutionPlan && typeof window.ChatExecutionPlan.setPageActive === 'function') {
@@ -607,95 +475,7 @@ import { t } from './i18n.ts';
     const root = ensurePageRoot(page);
     if (!root) return;
     root.style.display = '';
-    const entry = pages[page];
-    if (!entry.mounted) {
-      if (page === 'settings') {
-        const settingsPage = window.SettingsPage || window.ConfigPage;
-        if (settingsPage) settingsPage.render(root);
-      } else if (page === 'memory' && window.MemoryPage) {
-        window.MemoryPage.render(root);
-      } else if (page === 'agents' && window.AgentsPage) {
-        window.AgentsPage.render(root);
-      } else if (page === 'skills' && window.SkillsPage) {
-        window.SkillsPage.render(root);
-      } else if (page === 'rules' && window.RulesPage) {
-        window.RulesPage.render(root);
-      } else if (page === 'tasks' && window.TasksPage) {
-        window.TasksPage.render(root);
-      } else if (page === 'todos' && window.TodosPage) {
-        window.TodosPage.render(root);
-      } else if (page === 'stats' && window.StatsPage) {
-        window.StatsPage.render(root);
-      } else if (page === 'work' && window.MobileWorkPage) {
-        window.MobileWorkPage.render(root);
-      } else if (page === 'workChat' && window.MobileChatPage) {
-        window.MobileChatPage.render(root, sessionId);
-      } else if (page === 'mMemory' && window.MobileMemoryPage) {
-        window.MobileMemoryPage.render(root);
-      } else if (page === 'mAgents' && window.MobileAgentsPage) {
-        window.MobileAgentsPage.render(root);
-      } else if (page === 'mSkills' && window.MobileSkillsPage) {
-        window.MobileSkillsPage.render(root);
-      } else if (page === 'mRules' && window.MobileRulesPage) {
-        window.MobileRulesPage.render(root);
-      } else if (page === 'mTasks' && window.MobileTasksPage) {
-        window.MobileTasksPage.render(root);
-      } else if (page === 'mTodos' && window.MobileTodosPage) {
-        window.MobileTodosPage.render(root);
-      } else if (page === 'mConfig' && window.MobileConfigPage) {
-        window.MobileConfigPage.render(root);
-      } else {
-        window.ChatPage.render(root);
-      }
-      entry.mounted = true;
-    } else if (page === 'settings') {
-      const activeSettingsPage = window.SettingsPage || window.ConfigPage;
-      if (activeSettingsPage && typeof activeSettingsPage.onActivate === 'function') {
-        activeSettingsPage.onActivate();
-      }
-    } else if (page === 'memory' && window.MemoryPage) {
-      // memory 因 destroy 已重置内部状态，每次进入重新 render
-      window.MemoryPage.render(root);
-    } else if (page === 'agents' && window.AgentsPage) {
-      window.AgentsPage.render(root);
-    } else if (page === 'skills' && window.SkillsPage) {
-      window.SkillsPage.render(root);
-    } else if (page === 'rules' && window.RulesPage) {
-      window.RulesPage.render(root);
-    } else if (page === 'tasks' && window.TasksPage) {
-      window.TasksPage.render(root);
-    } else if (page === 'todos' && window.TodosPage) {
-      window.TodosPage.render(root);
-    } else if (page === 'stats' && window.StatsPage) {
-      window.StatsPage.render(root);
-    } else if (page === 'chat' && window.ChatPage && typeof window.ChatPage.onActivate === 'function') {
-      window.ChatPage.onActivate();
-    } else if (page === 'work' && window.MobileWorkPage && typeof window.MobileWorkPage.onActivate === 'function') {
-      window.MobileWorkPage.onActivate();
-    } else if (page === 'workChat' && window.MobileChatPage) {
-      if (sessionId) {
-        window.MobileChatPage.render(root, sessionId);
-      } else if (typeof window.MobileChatPage.onActivate === 'function') {
-        window.MobileChatPage.onActivate();
-      }
-    } else if (page === 'mMemory' && window.MobileMemoryPage) {
-      window.MobileMemoryPage.render(root);
-    } else if (page === 'mAgents' && window.MobileAgentsPage) {
-      window.MobileAgentsPage.render(root);
-    } else if (page === 'mSkills' && window.MobileSkillsPage) {
-      window.MobileSkillsPage.render(root);
-    } else if (page === 'mRules' && window.MobileRulesPage) {
-      window.MobileRulesPage.render(root);
-    } else if (page === 'mTasks' && window.MobileTasksPage) {
-      window.MobileTasksPage.render(root);
-    } else if (page === 'mTodos' && window.MobileTodosPage) {
-      window.MobileTodosPage.render(root);
-    } else if (page === 'mConfig' && window.MobileConfigPage) {
-      window.MobileConfigPage.render(root);
-      if (window.ConfigPage && typeof window.ConfigPage.onActivate === 'function') {
-        window.ConfigPage.onActivate();
-      }
-    }
+    mount(page, root, sessionId);
   }
 
   /**
@@ -705,8 +485,7 @@ import { t } from './i18n.ts';
   function ensureChatPageMounted() {
     const entry = pages.chat;
     if (entry.mounted || !window.ChatPage) return;
-    window.ChatPage.render(ensurePageRoot('chat'));
-    entry.mounted = true;
+    mount('chat', ensurePageRoot('chat'));
   }
 
   // ---- 系统状态 ----
@@ -759,8 +538,8 @@ import { t } from './i18n.ts';
     // 无 hash 时，窄屏自动跳转 H5 工作页（非远程、非 /m/chat）
     if (path === '/' && !window.location.hash && !isRemoteTokenUrl()) {
       if (window.matchMedia('(max-width: 768px)').matches) {
-        window.location.replace('#/m/work');
-        return;
+        // A hash change does not reload the document. Continue booting this page.
+        history.replaceState(history.state, '', '#/m/work');
       }
     }
 

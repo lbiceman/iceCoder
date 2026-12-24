@@ -1,8 +1,11 @@
 import {
   advanceSchedule,
+  intervalToMs,
+  nextClockRunAt,
   type ScheduledTask,
   type ScheduledTaskStore,
 } from './scheduled-task-store.js';
+import { processExited } from '../core/process-claims.js';
 
 /** Node 的 setTimeout 上限约 24.8 天；留出余量。 */
 export const MAX_TIMEOUT_MS = 2_147_000_000;
@@ -11,7 +14,8 @@ const RETRY_BASE_MS = 1_000;
 const RETRY_MAX_MS = 60_000;
 
 export interface ScheduledTaskSchedulerOptions {
-  store: Pick<ScheduledTaskStore, 'list' | 'get' | 'replaceNextRunAt' | 'updateRunState' | 'update'>;
+  store: Pick<ScheduledTaskStore, 'list' | 'get' | 'replaceNextRunAt' | 'updateRunState' | 'update'>
+    & Partial<Pick<ScheduledTaskStore, 'claimDue'>>;
   /** 将任务投递到执行链路（入队）；抛错表示投递失败。 */
   execute: (task: ScheduledTask) => Promise<void>;
   /** 上一次执行尚未结束（仍在跑或仍在队列中）时返回 true：定时触发跳过本次，立即执行报错。 */
@@ -25,6 +29,26 @@ export const SCHEDULED_TASK_INTERRUPTED_MESSAGE = '服务重启，上次执行�
 /** 一次性任务到点时上一次执行仍未结束：保持启用，按该间隔重试直到能执行。 */
 export const ONCE_BUSY_RETRY_MS = 10_000;
 
+/** Bound catch-up by wall time, even after a long outage. Never drain a backlog. */
+function latestMissed(task: ScheduledTask, cutoff: number): number | undefined {
+  if (!task.catchUp || task.nextRunAt === null || task.nextRunAt > cutoff ||
+      task.lastStatus === 'queued' || task.lastError === SCHEDULED_TASK_INTERRUPTED_MESSAGE) return;
+  const since = cutoff - 86_400_000;
+  let at = task.nextRunAt;
+  if (!task.once) {
+    if (task.scheduleKind === 'interval') {
+      at = advanceSchedule(task, at, cutoff) - intervalToMs(task.intervalValue, task.intervalUnit);
+    } else {
+      at = nextClockRunAt(task, Math.max(since, at) - 1);
+      if (at <= cutoff) {
+        const following = nextClockRunAt(task, at);
+        if (following <= cutoff) at = following;
+      }
+    }
+  }
+  return at >= since && at <= cutoff && at > (task.lastRunAt ?? -1) ? at : undefined;
+}
+
 export class ScheduledTaskScheduler {
   private readonly store: ScheduledTaskSchedulerOptions['store'];
   private readonly execute: ScheduledTaskSchedulerOptions['execute'];
@@ -35,7 +59,7 @@ export class ScheduledTaskScheduler {
   /** 每次 start / stop 递增；异步工作捕获自己的 generation，过期后不得再产生副作用。 */
   private generation = 0;
   private retryDelayMs = RETRY_BASE_MS;
-  /** start 扫描未完成时的快照：重试 wake 对 <= 该时刻的过期任务只推进、不补跑。 */
+  /** 保留启动时刻，扫描失败重试时仍按同一停机窗口处理。 */
   private catchUpBefore: number | null = null;
   private tail: Promise<void> = Promise.resolve();
   /** 正在投递中的任务 id：立即执行与定时唤醒不串行，投递完成前外部 isBusy 还看不到队列项。 */
@@ -59,12 +83,11 @@ export class ScheduledTaskScheduler {
         const now = this.now();
         this.catchUpBefore = now;
         const tasks = await this.store.list();
-        for (const task of tasks) {
+        for (const row of tasks) {
           if (!this.isCurrent(gen)) return;
-          await this.markInterruptedIfStale(task);
-          if (!task.enabled || task.nextRunAt === null || task.nextRunAt > now) continue;
-          await this.consumeDue(task, now);
-          await this.markMissedIfOnce(task);
+          const task = await this.markInterruptedIfStale(row);
+          if (!task.enabled || task.nextRunAt === null || task.nextRunAt > now || !this.isCurrent(gen)) continue;
+          await this.handleDowntime(task, now, now, gen);
         }
         await this.armNearest(gen);
         if (this.isCurrent(gen)) this.catchUpBefore = null;
@@ -105,6 +128,8 @@ export class ScheduledTaskScheduler {
   }
 
   private async checkBusy(task: ScheduledTask): Promise<boolean> {
+    if (task.lastStatus === 'queued' && Number.isSafeInteger(task.runOwnerPid) && task.runOwnerPid! > 0
+        && !processExited(task.runOwnerPid!)) return true;
     return this.delivering.has(task.id) || this.manualClaims.has(task.id)
       || (await this.isBusy(task)) || this.manualClaims.has(task.id);
   }
@@ -124,21 +149,46 @@ export class ScheduledTaskScheduler {
   }
 
   /** 到点后先落盘：重复任务推进到下一个未来时间，一次性任务停用。 */
-  private async consumeDue(task: ScheduledTask, now: number): Promise<void> {
+  private async consumeDue(task: ScheduledTask, now: number, missed = false): Promise<boolean> {
+    if (this.store.claimDue) return this.store.claimDue(task, task.once ? null : this.advance(task, now), missed);
     if (task.once) await this.store.update(task.id, { enabled: false });
     else await this.store.replaceNextRunAt(task.id, this.advance(task, now));
+    return true;
   }
 
   /** 进程在执行中途退出时状态停在 queued，启动后改记为中断，否则卡片会一直显示执行中。 */
-  private async markInterruptedIfStale(task: ScheduledTask): Promise<void> {
-    if (task.lastStatus !== 'queued' || (await this.checkBusy(task))) return;
-    await this.store.updateRunState(task.id, {
+  private async markInterruptedIfStale(task: ScheduledTask): Promise<ScheduledTask> {
+    if (task.lastStatus !== 'queued' || (await this.checkBusy(task))) return task;
+    return await this.store.updateRunState(task.id, {
       lastStatus: 'error',
       lastError: SCHEDULED_TASK_INTERRUPTED_MESSAGE,
-    });
+    }, task);
   }
 
-  /** 停机补扫只推进不补跑；一次性任务因此不会再执行，记录原因供卡片展示。 */
+  private async handleDowntime(task: ScheduledTask, now: number, cutoff: number, gen: number) {
+    const at = latestMissed(task, cutoff);
+    if (at != null && this.store.claimDue && !(await this.checkBusy(task))) {
+      if (!this.isCurrent(gen)) return;
+      const next = task.once ? null : this.advance(task, now);
+      if (!await this.store.claimDue(task, next, false, {startedAt:now, catchUpAt:at})) return;
+      await this.deliverClaimed(task, gen);
+      return;
+    }
+    if (this.isCurrent(gen) && await this.consumeDue(task, now, true)
+        && task.lastStatus !== 'queued' && task.lastError !== SCHEDULED_TASK_INTERRUPTED_MESSAGE) {
+      await this.markMissedIfOnce(task);
+    }
+  }
+
+  private async deliverClaimed(task: ScheduledTask, gen: number) {
+    if (!this.isCurrent(gen)) {
+      await this.store.updateRunState(task.id, {lastStatus:'error', lastError:SCHEDULED_TASK_INTERRUPTED_MESSAGE});
+      return;
+    }
+    try { await this.trigger(task, true); }
+    catch (err) { console.error('[scheduled-tasks] 任务投递失败', task.id, err); }
+  }
+
   private async markMissedIfOnce(task: ScheduledTask): Promise<void> {
     if (!task.once) return;
     await this.store.updateRunState(task.id, {
@@ -167,35 +217,43 @@ export class ScheduledTaskScheduler {
       const due = tasks.filter(
         (task) => task.enabled && task.nextRunAt !== null && task.nextRunAt <= now,
       );
-      // start 扫描未完成时遗留的过期任务只推进、不补跑。
+      // 重试启动扫描时遵循同一条补跑策略。
       const skipBefore = this.catchUpBefore;
-      const missed = (task: ScheduledTask) => skipBefore !== null && task.nextRunAt! <= skipBefore;
       // 先逐个持久化下次时间；失败的任务保持到点状态，留给重试，已持久化的照常触发。
       const persisted: ScheduledTask[] = [];
       let failure: unknown;
       let failed = false;
-      for (const task of due) {
+      for (const row of due) {
         if (!this.isCurrent(gen)) return;
         try {
-          if (task.once && !missed(task) && (await this.checkBusy(task))) {
-            await this.store.replaceNextRunAt(task.id, now + ONCE_BUSY_RETRY_MS);
+          const task = await this.markInterruptedIfStale(row);
+          if (!task.enabled || task.nextRunAt == null || task.nextRunAt > now || !this.isCurrent(gen)) continue;
+          if (skipBefore !== null && task.nextRunAt <= skipBefore) {
+            await this.handleDowntime(task, now, skipBefore, gen);
+            continue;
+          }
+          const busy = await this.checkBusy(task);
+          if (task.once && busy) {
+            if (this.store.claimDue) {
+              if (!await this.store.claimDue(task, now + ONCE_BUSY_RETRY_MS)) continue;
+            } else await this.store.replaceNextRunAt(task.id, now + ONCE_BUSY_RETRY_MS);
             console.log(`[scheduled-tasks] 「${task.name}」上一次执行尚未结束，${ONCE_BUSY_RETRY_MS / 1000} 秒后重试`);
             continue;
           }
-          await this.consumeDue(task, now);
-          persisted.push(task);
+          if (!this.isCurrent(gen)) return;
+          if (!busy && this.store.claimDue) {
+            if (await this.store.claimDue(task, task.once ? null : this.advance(task, now), false, { startedAt: now })) {
+              await this.deliverClaimed(task, gen);
+            }
+          } else if (await this.consumeDue(task, now) && !busy) persisted.push(task);
         } catch (err) {
           if (!failed) failure = err;
           failed = true;
         }
       }
       if (!this.isCurrent(gen)) return;
-      const runnable = persisted.filter((task) => !missed(task));
-      for (const task of persisted) {
-        if (missed(task)) await this.markMissedIfOnce(task);
-      }
       // 一次性任务已在上面确认空闲，不再走「忙碌即跳过」，否则停用后这一次就丢了。
-      await Promise.allSettled(runnable.map((task) => (task.once ? this.trigger(task) : this.triggerUnlessBusy(task))));
+      await Promise.allSettled(persisted.map((task) => (task.once ? this.trigger(task) : this.triggerUnlessBusy(task))));
       // 有持久化失败时不扫描：到点任务会让 delay 变成 0，改走退避重试。
       if (failed) throw failure;
       await this.armNearest(gen);
@@ -256,11 +314,11 @@ export class ScheduledTaskScheduler {
     await this.trigger(task);
   }
 
-  private async trigger(task: ScheduledTask): Promise<void> {
+  private async trigger(task: ScheduledTask, reserved = false): Promise<void> {
     if (this.delivering.has(task.id)) throw new Error(SCHEDULED_TASK_BUSY_MESSAGE);
     this.delivering.add(task.id);
     try {
-      await this.store.updateRunState(task.id, {
+      if (!reserved) await this.store.updateRunState(task.id, {
         lastRunAt: this.now(),
         lastStatus: 'queued',
         lastError: null,

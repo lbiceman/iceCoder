@@ -1,0 +1,180 @@
+/** Built by the system .NET Framework compiler on first use. */
+export const WINDOWS_LAUNCHER = String.raw`// Minimal .NET Framework launcher. The helper runs under the host account.
+// Only the child receives the AppContainer token. No network capabilities.
+using System;
+using System.IO;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.ComponentModel;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Runtime.InteropServices;
+
+static class Sandbox {
+    const string Kernel = "kernel32.dll";
+    [StructLayout(LayoutKind.Sequential)] struct Capabilities {
+        public IntPtr sid, capabilities;
+        public uint count, reserved;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct Startup {
+        public int size;
+        public IntPtr reserved, desktop, title;
+        public int x,y,xSize,ySize,xChars,yChars,fill,flags;
+        public short show, reserved2;
+        public IntPtr reserved3, stdin, stdout, stderr, attributes;
+    }
+    [StructLayout(LayoutKind.Sequential)] struct ProcessInfo {
+        public IntPtr process, thread;
+        public uint pid, tid;
+    }
+    [DllImport("userenv.dll", CharSet=CharSet.Unicode)] static extern int CreateAppContainerProfile(
+        string name, string display, string description, IntPtr capabilities, int count, out IntPtr sid);
+    [DllImport("userenv.dll", CharSet=CharSet.Unicode)] static extern int DeriveAppContainerSidFromAppContainerName(string name, out IntPtr sid);
+    [DllImport("userenv.dll", CharSet=CharSet.Unicode)] static extern int DeleteAppContainerProfile(string name);
+    [DllImport(Kernel, SetLastError=true)] static extern bool InitializeProcThreadAttributeList(IntPtr attrs, int count, int flags, ref IntPtr size);
+    [DllImport(Kernel, SetLastError=true)] static extern bool UpdateProcThreadAttribute(IntPtr attrs, int flags, IntPtr key, IntPtr data, IntPtr size, IntPtr previous, IntPtr length);
+    [DllImport(Kernel, CharSet=CharSet.Unicode, SetLastError=true)] static extern bool CreateProcess(
+        string image, StringBuilder cmd, IntPtr pa, IntPtr ta, bool inherit, uint flags, IntPtr env,
+        string cwd, ref Startup start, out ProcessInfo info);
+    [DllImport(Kernel)] static extern IntPtr GetStdHandle(int which);
+    [DllImport(Kernel, SetLastError=true)] static extern bool SetHandleInformation(IntPtr h, uint mask, uint flags);
+    [DllImport(Kernel, SetLastError=true)] static extern IntPtr CreateJobObject(IntPtr sa, string name);
+    [DllImport(Kernel, SetLastError=true)] static extern bool SetInformationJobObject(IntPtr job, int type, byte[] data, int len);
+    [DllImport(Kernel, SetLastError=true)] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport(Kernel, SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr p, out int code);
+    [DllImport(Kernel, SetLastError=true)] static extern uint WaitForSingleObject(IntPtr p, uint ms);
+    [DllImport(Kernel, SetLastError=true)] static extern uint ResumeThread(IntPtr t);
+    [DllImport(Kernel)] static extern bool TerminateProcess(IntPtr p, uint code);
+    [DllImport(Kernel)] static extern bool CloseHandle(IntPtr p);
+    static void Check(bool ok, string step) {
+        if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(),step + " (" + Marshal.GetLastWin32Error() + ")");
+    }
+    static void Access(string path, SecurityIdentifier sid, bool grant, bool readOnly = false) {
+        DirectoryInfo dir = new DirectoryInfo(path);
+        DirectorySecurity acl = dir.GetAccessControl(AccessControlSections.Access);
+        if (grant) {
+            var rule = new FileSystemAccessRule(sid, readOnly ? FileSystemRights.ReadAndExecute : FileSystemRights.Modify,
+                InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow);
+            if (acl.GetAccessRules(true,false,typeof(SecurityIdentifier)).Cast<FileSystemAccessRule>()
+                .Any(entry => entry.IdentityReference.Equals(sid) && entry.AccessControlType == AccessControlType.Allow)) return;
+            acl.AddAccessRule(rule);
+        } else acl.PurgeAccessRules(sid);
+        dir.SetAccessControl(acl);
+    }
+
+    static int Launch(string cwd, string line, IntPtr sid) {
+        IntPtr zero = IntPtr.Zero;
+        var caps = new Capabilities { sid=sid };
+        IntPtr cap = Marshal.AllocHGlobal(Marshal.SizeOf(caps));
+        Marshal.StructureToPtr(caps,cap,false);
+        var start = new Startup();
+        start.size = Marshal.SizeOf(start);
+        start.flags = 0x100;
+        start.stdin = GetStdHandle(-10); start.stdout = GetStdHandle(-11); start.stderr = GetStdHandle(-12);
+        IntPtr size = zero;
+        InitializeProcThreadAttributeList(zero,2,0,ref size);
+        start.attributes = Marshal.AllocHGlobal(size);
+        Check(InitializeProcThreadAttributeList(start.attributes,2,0,ref size),"initialize attributes");
+        Check(UpdateProcThreadAttribute(start.attributes,0,(IntPtr)0x20009,cap,
+            (IntPtr)Marshal.SizeOf(caps),zero,zero),"AppContainer token");
+        var handles = new []{start.stdin,start.stdout,start.stderr}.Distinct().ToArray();
+        foreach (var h in handles) Check(SetHandleInformation(h,1,1),"stdio inheritance");
+        IntPtr list = Marshal.AllocHGlobal(IntPtr.Size * handles.Length);
+        Marshal.Copy(handles,0,list,handles.Length);
+        Check(UpdateProcThreadAttribute(start.attributes,0,(IntPtr)0x20002,list,
+            (IntPtr)(IntPtr.Size * handles.Length),zero,zero),"stdio handles");
+
+        // Kill descendants on exit, including termination of the launcher.
+        IntPtr job = CreateJobObject(zero,null);
+        Check(job!=zero,"create job");
+        var limits = new byte[IntPtr.Size==8 ? 144 : 112];
+        BitConverter.GetBytes(0x2000 | 0x8).CopyTo(limits,16); // KILL_ON_JOB_CLOSE, ACTIVE_PROCESS
+        BitConverter.GetBytes(64).CopyTo(limits,IntPtr.Size==8 ? 40 : 28);
+        Check(SetInformationJobObject(job,9,limits,limits.Length),"configure job");
+        var shell = Path.Combine(Environment.SystemDirectory,"cmd.exe");
+        var cmd = new StringBuilder("\""+shell+"\" /d" + (line==null ? "" : " /s /c \""+line+"\""));
+        ProcessInfo proc;
+        Check(CreateProcess(shell,cmd,zero,zero,true,0x80004,zero,cwd,ref start,out proc),"launch isolated cmd");
+        try {
+            Check(AssignProcessToJobObject(job,proc.process),"attach job");
+            Check(ResumeThread(proc.thread)!=uint.MaxValue,"start shell");
+            Check(WaitForSingleObject(proc.process,uint.MaxValue)==0,"wait for shell");
+            int code;
+            Check(GetExitCodeProcess(proc.process,out code),"read exit code");
+            return code;
+        } finally {
+            TerminateProcess(proc.process,125);
+            CloseHandle(job);
+            CloseHandle(proc.thread);
+            CloseHandle(proc.process);
+        }
+    }
+
+    static void Release(string root,string id,string lockPath,IntPtr sid) {
+        if (!File.Exists(lockPath)) return;
+        FileStream last;
+        try { last = File.Open(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None); }
+        catch (IOException e) { if ((e.HResult & 0xffff)==32) return; throw; }
+        using (last) {
+            if (Directory.Exists(root)) Access(root,new SecurityIdentifier(sid),false);
+        }
+        File.Delete(lockPath);
+        DeleteAppContainerProfile(id);
+    }
+
+    static int Run(string[] args) {
+        string root = args[0], cwd = args[1], id = args[2];
+        bool cleanup = args.Length>3 && args[3]=="--cleanup";
+        string line = args.Length>3 && !cleanup ? Encoding.Unicode.GetString(Convert.FromBase64String(args[3])) : null;
+        using (var mutex = new Mutex(false, @"Local\"+id)) {
+            try { mutex.WaitOne(); } catch (AbandonedMutexException) {}
+            FileStream lease = null;
+            IntPtr sid = IntPtr.Zero;
+            string lockPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"..",id+".lock");
+            try {
+                if (cleanup) {
+                    Marshal.ThrowExceptionForHR(DeriveAppContainerSidFromAppContainerName(id,out sid));
+                    Release(root,id,lockPath,sid);
+                    return 0;
+                }
+                int hr = CreateAppContainerProfile(id,id,id,IntPtr.Zero,0,out sid);
+                if (hr==unchecked((int)0x800700b7)) hr = DeriveAppContainerSidFromAppContainerName(id,out sid);
+                Marshal.ThrowExceptionForHR(hr);
+                lease = new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.ReadWrite);
+                string bin = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bin");
+                if (Directory.Exists(bin)) Access(bin,new SecurityIdentifier(sid),true,true);
+                Access(root,new SecurityIdentifier(sid),true);
+            } catch {
+                if (lease != null) {
+                    lease.Dispose();
+                    Release(root,id,lockPath,sid);
+                }
+                throw;
+            } finally { mutex.ReleaseMutex(); }
+            try {
+                // Windows appends Packages/<id>/AC to LOCALAPPDATA itself.
+                string home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Packages",id,"AC","Temp");
+                foreach (string key in new []{"TEMP","TMP","USERPROFILE","HOME","APPDATA"})
+                    Environment.SetEnvironmentVariable(key,home);
+                string tools = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bin");
+                Environment.SetEnvironmentVariable("PATH",tools+";"+Environment.GetEnvironmentVariable("PATH"));
+                // Node otherwise resolves scripts by enumerating the root of
+                // each drive, which the AppContainer is not allowed to do.
+                Environment.SetEnvironmentVariable("NODE_OPTIONS","--preserve-symlinks --preserve-symlinks-main");
+                return Launch(cwd,line,sid);
+            } finally {
+                try { mutex.WaitOne(); } catch (AbandonedMutexException) {}
+                try {
+                    lease.Dispose();
+                    Release(root,id,lockPath,sid);
+                } finally { mutex.ReleaseMutex(); }
+            }
+        }
+    }
+    static int Main(string[] args) {
+        try { return Run(args); }
+        catch (Exception e) { Console.Error.WriteLine("[iceCoder sandbox] "+e.Message); return 125; }
+    }
+}`;

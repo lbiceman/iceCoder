@@ -11,5 +11,8 @@ export interface Delivery {
   verified:boolean;
   pr:{number:number; title:string; url:string; draft:boolean}|null;
   ci:{state:string; complete:boolean; details:{name:string;state:string;summary:string}[]};
+  annotations?: {check:string; path:string; line:number|null; message:string}[];
+  annotationsPartial?: boolean;
+  commentsPartial?: boolean;
   comments:{path:string;line:number|null;text:string;current:boolean}[];
 }

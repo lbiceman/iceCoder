@@ -1,0 +1,156 @@
+import { RECEIPT_WINDOW_MS, type ChatPayload, type Delivery, type DeliveryAck } from '../../contracts/chat-delivery.ts';
+
+interface Entry {
+  createdAt: number;
+  payload: ChatPayload;
+  id: string;
+  session: string;
+  server?: string;
+  firstSent?: number;
+  attempts: number;
+  uncertain?: boolean;
+}
+
+type TabStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+const key = 'ice:unconfirmed-text:v1';
+const maxChars = 128 * 1024;
+
+export function localTabStorage(): TabStorage | undefined {
+  try {
+    if (!new URLSearchParams(window.location.search).has('token')) return window.sessionStorage;
+  } catch { /* Storage may be blocked by the browser. */ }
+}
+
+function uuid() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 64;
+  b[8] = (b[8] & 63) | 128;
+  return [...b].map((v,i) => ([4,6,8,10].includes(i) ? '-' : '') + v.toString(16).padStart(2,'0')).join('');
+}
+
+/** Keep attachment bytes in this tab only. Allow a single outstanding request per subscription. */
+export class ChatOutbox {
+  private items: Entry[] = [];
+  private session = '';
+  private server = '';
+  private flight?: string;
+
+  constructor(private readonly capacity = 64, private readonly tab?: TabStorage) {
+    if (!tab) return;
+    try {
+      const raw = tab.getItem(key);
+      if (!raw) return;
+      const rows = raw.length <= maxChars ? JSON.parse(raw) : [];
+      const now = Date.now();
+      if (Array.isArray(rows)) for (const row of rows.slice(0, capacity)) {
+        if (!row || typeof row.session !== 'string' || !/^[\w-]{1,256}$/.test(row.session)
+            || typeof row.content !== 'string' || !row.content || !Number.isSafeInteger(row.createdAt)
+            || row.createdAt > now || now-row.createdAt >= RECEIPT_WINDOW_MS) continue;
+        // Never turn storage into a send queue. The user must first inspect the
+        // conversation and explicitly restore the text into the composer.
+        this.items.push({id:uuid(),session:row.session,createdAt:row.createdAt,attempts:0,
+          uncertain:true,payload:{type:'message',content:row.content}});
+      }
+    } catch { /* Fall back to memory on corrupt data or denied access. */ }
+    this.save();
+  }
+
+  private save() {
+    if (!this.tab) return;
+    const rows = [];
+    let remaining = maxChars - 2;
+    for (const {payload,session,createdAt} of this.items) {
+      if (!payload.content || payload.content.length > remaining || payload.images?.length ||
+          payload.referencePaths?.length || payload.skills?.length || payload.command ||
+          Date.now()-createdAt >= RECEIPT_WINDOW_MS) continue;
+      const row = JSON.stringify({session,createdAt,content:payload.content});
+      if (row.length + 1 > remaining) continue;
+      remaining -= row.length + 1;
+      rows.push(row);
+    }
+    try {
+      if (rows.length) this.tab.setItem(key,'[' + rows.join(',') + ']');
+      else this.tab.removeItem(key);
+    } catch {
+      try { this.tab.removeItem(key); } catch { /* blocked */ }
+    }
+  }
+
+  count(session: string) { return this.items.filter(e => e.session === session).length; }
+  full() { return this.items.length >= this.capacity; }
+
+  enqueue(session: string, payload: ChatPayload) {
+    if (!session || this.full()) return false;
+    const id = uuid();
+    this.items.push({ session, payload: structuredClone({ ...payload, messageId: payload.messageId || id }), id, attempts: 0, createdAt: Date.now() });
+    this.save();
+    return true;
+  }
+
+  subscribe(session: string, server: string) {
+    this.session = session;
+    this.server = server;
+    this.flight = undefined;
+  }
+
+  disconnect() { this.subscribe('', ''); }
+
+  /** Stop may race an ACK. Do not replay this session's unsent work after a reconnect. */
+  pause(session: string) {
+    for (const item of this.items) {
+      if (item.session !== session) continue;
+      item.uncertain = true;
+      if (this.flight === item.id) this.flight = undefined;
+    }
+  }
+
+  snapshot(session: string) {
+    const first = this.items.find(e => e.session === session);
+    return { count: this.count(session), elsewhere: this.items.length - this.count(session),
+      uncertain: !!first?.uncertain, awaiting: !!first && this.flight === first.id };
+  }
+
+  next(now = Date.now()): Delivery | undefined {
+    if (!this.session || !this.server || this.flight) return;
+    const first = this.items.find(e => e.session === this.session);
+    if (!first || first.uncertain) return;
+    if ((first.server && first.server !== this.server) || first.attempts >= 4 ||
+        (first.firstSent !== undefined && (now < first.firstSent || now - first.firstSent >= RECEIPT_WINDOW_MS - 30_000))) {
+      first.uncertain = true;
+      return;
+    }
+    first.attempts++;
+    first.firstSent ??= now;
+    first.server = this.server;
+    this.flight = first.id;
+    return { ...first.payload, deliveryId: first.id, sessionId: first.session, serverId: this.server };
+  }
+
+  retry(id: string) {
+    if (id !== this.flight) return false;
+    this.flight = undefined;
+    return true;
+  }
+
+  acknowledge(receipt: DeliveryAck) {
+    const i = this.items.findIndex(e => e.id === receipt.deliveryId && e.session === receipt.sessionId);
+    if (i < 0) return false;
+    const item = this.items[i];
+    if (!item.attempts) return false;
+    if (item.id === this.flight) this.flight = undefined;
+    if (receipt.state === 'accepted') this.items.splice(i, 1);
+    else if (receipt.state !== 'session_changed') item.uncertain = true;
+    this.save();
+    return true;
+  }
+
+  takeUncertain(session: string) {
+    const index = this.items.findIndex(e => e.session === session && e.uncertain);
+    if (index >= 0) {
+      const [entry] = this.items.splice(index, 1);
+      this.save();
+      return entry.payload;
+    }
+  }
+}

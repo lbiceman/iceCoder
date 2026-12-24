@@ -53,13 +53,34 @@ Agent 可使用 `agent_team` 直接协调。下表给出了调用参数。每个
 
 ## 工具与技能
 
-MCP 工具不超过 20 个时直接提供定义。超过阈值时，`search_mcp_tools` 从当前角色可用的工具中按名称或用途检索，下一轮最多新增 5 个定义，最多保留最近 10 个。精确名称优先。服务启动时完整读取分页列表，异常分页保留上次完整清单。stdio 的工具列表变更通知更新服务注册表，当前轮的可用工具仍受启动时的快照限制。
+MCP 工具超过 20 个或其定义估算超过 4096 token 时，Harness 在当前角色和会话的可用工具中启用 `search_mcp_tools`。否则直接提供定义。每页最多 5 个，最多保留最近 10 个。延迟加载的定义预算取上下文上限的 5%，下限 512、上限 4096 token。单个工具超过预算时单独提供完整定义，另一个上下文检查仍可能要求缩减输入。模型可从响应里的 `evicted` 看到被移除的名称。
+
+### 限定 MCP 服务的工具
+
+在设置的 MCP 面板中编辑服务 JSON，或在 `mcp.json` 中为相应服务配置下列字段。示例使用服务端返回的原始工具名称，实际使用时保留已有的启动命令或连接地址。
+
+```json
+{
+  "command": "my-mcp-server",
+  "enabled_tools": ["get_release_notes", "list_tags", "publish_release"],
+  "disabled_tools": ["publish_release"],
+  "toolAliases": {
+    "get_release_notes": ["版本发布说明", "迭代周报", "release highlights"]
+  }
+}
+```
+
+省略 `enabled_tools` 时包含服务提供的全部工具。空数组表示全部关闭。`disabled_tools` 最后生效。名单区分大小写，使用完整名称，不支持通配符。资源和提示词工具同样受限。服务启动和工具清单热更新都先筛选再注册。异常分页保留上次完整清单。运行中的会话使用本轮快照，新工具在下次创建快照时可见。调用已移除工具会失败。
+
+`toolAliases` 仅用于本地搜索，每项最多索引 32 个短语，每个最长 160 个字符。保存后，在 MCP 设置页当前服务下输入用途并点击“试搜”，可预览最多 5 个匹配名称。预览使用已生效的服务配置，不调用工具、不写入会话，不改变正在运行的 Agent 可用工具。实际会话还会按角色和定义预算进一步限制。
 
 服务声明资源或提示词能力时，可以先用对应服务器的 `list_resources` 或 `list_prompts` 获取条目，再使用 `read_resource` 或 `get_prompt` 读取文本。提示词保留为工具结果。二进制资源仅返回描述信息。列出下一页时传入上页的 `nextCursor`。
 
-MCP 和技能搜索共用中英文关键词和常用开发术语对照。`search_mcp_tools` 返回 `nextOffset` 时，使用相同的 `query` 加 `offset` 查找下一页。无匹配时可改用更短的关键词、服务名或精确名称。没有向外部翻译服务传输查询。
+MCP 和技能共用本地检索索引，结合中英文概念、动作、名称、说明、别名和按字段加权的 BM25 排序。MCP 还会索引部分参数名、标题、描述和枚举，不使用默认值或示例。没有向外部翻译或向量服务传输查询。
 
-搜索可以区分“查看构建”和“查看构建日志”，也会识别“列出分支，不要删除”等常见限制。只有排除语句时不主动推荐对应操作。该功能依赖名称、说明开头和词表，不能代替权限检查。排除只影响本次搜索候选，不会撤销已加载的工具。
+调用 `search_mcp_tools` 时可传入 `query`、`server` 或两者。精确完整工具名优先。只传 `server` 时浏览该服务，例如 `{"server":"my_docs"}`。返回 `nextOffset` 时保留原有条件，把该值作为 `offset`。无结果时会提供最多 32 个当前可用服务名。必须等工具实际出现在下一轮定义中才能调用。
+
+搜索会区分“查看发布说明”和“部署应用”，也会识别“列出分支，不要删除”等常见限制。只读查询和显式排除会移除已激活但与当前限制冲突的定义。此判断依赖名称、说明开头、破坏性提示和词表，不能代替权限检查。技能建议只提供元数据。多词 `aliases`、`triggers` 和 `keywords` 可用于检索，含空格的短语和关键词不会被当成显式调用 ID。
 
 项目技能按 `.icecoder/skills`、`.agents/skills`、`.claude/skills`、`.opencode/skills`、`.codex/skills` 的顺序发现，随后读取用户技能目录。支持根目录 Markdown 和一级子目录中的 `SKILL.md`。目录名或文件名作为 ID，同名优先采用前面的来源。可识别 `name`、`description`、`aliases`、`triggers`、`version` 和 `disable-model-invocation` 的常见写法。设为仅手动启用的技能不会进入模型搜索，用户可显式选择。
 
@@ -87,6 +108,8 @@ npm run eval:continuity
 npm run eval:workbench
 npm run --silent eval:discovery
 npm run --silent eval:discovery -- scripts/discovery-eval-builtins.json
+npm run --silent eval:discovery:transfer
+npm run eval:mcp:preview
 npm run eval:agent -- --mode=local --suite=collaboration --repeat=3 --format=markdown
 npm run eval:runtime -- --seed=42
 npm run eval:session -- --format=markdown
@@ -99,6 +122,10 @@ npm run eval:session -- --format=markdown
 - `catalogSize` 为候选数量，`uniqueTargets` 为有正向查询的不同工具数量，`untestedTargets` 列出只当干扰项的工具。默认题集包含 69 条正向查询，52 个工具各至少一次作为正确答案，另有 9 条无目标查询。
 - 每条查询在目录正序和倒序各运行一次，两次都命中才计入 `top1` 或 `top5`。无目标查询只要有一次返回候选就计入 `falseSuggestions`。
 - 可用 `exclude` 指定前五名不应出现的工具。`constrained` 给出此类查询数量，`unwantedSuggestions` 统计其中任一次出现排除项的查询数。默认 12 条排除要求已包含在正向查询内。首位命中时仍会报告排除项违规，详情见 `misses`。
+
+`eval:discovery:transfer` 使用真实的延迟搜索入口，在 76、96、112 和 128 个模拟候选中分别测试直述、改写或中文查询，同时报告 1000 个模拟定义的首次搜索和后续搜索耗时。128 项目录包括功能开关、队列、DNS、备份、容器镜像、Webhook、排班和监控的成对读写操作。工具仅提供英文名称和说明，中文原句及改写只用于查询。目录正序、倒序都命中才计分。中文未排第一、任一目标未进入前五，或带只读标签的查询推荐了标注的写操作，评测将以非零状态退出。固定样本参与过调优，新服务仍建议用自己的中文问法试搜。
+
+`eval:mcp:preview` 使用本地配置路由和模拟服务，检查浏览器里 390 和 1280 像素下的试搜、清空和草稿保留。
 
 评估自己的目录时，把下列结构保存为本地 JSON 文件，将路径作为 `eval:discovery --` 后的参数。每个目标用唯一的工具名或技能 ID 标注，无匹配时填 `null`。评测只读取名称和说明，不执行工具。
 

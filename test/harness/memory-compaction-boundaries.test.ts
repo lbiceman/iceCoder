@@ -1,0 +1,56 @@
+import { describe, expect, it } from 'vitest';
+import { ContextCompactor, estimateTokens } from '../../src/harness/context-compactor.js';
+import {
+  clipMessagesForExtraction, countExtractionConversationMessages, hasMemoryWritesSince,
+} from '../../src/harness/memory-conversation.js';
+import type { UnifiedMessage } from '../../src/llm/types.js';
+
+describe('long conversations and compaction', () => {
+  it('uses the same conversation cursor for tool writes and extraction', () => {
+    const history: UnifiedMessage[] = [
+      { role: 'system', content: 'rules' },
+      { role: 'user', content: 'remember' },
+      { role: 'assistant', content: '', toolCalls: [
+        { id: 'write', name: 'run_command', arguments: { command: 'echo data > memory-files/a.md' } },
+      ] },
+      { role: 'tool', content: 'ok', toolCallId: 'write' },
+    ];
+    const cursor = countExtractionConversationMessages(history);
+    expect(hasMemoryWritesSince(history, 0, '.')).toBe(true);
+    expect(hasMemoryWritesSince([...history, { role: 'user', content: 'next' }], cursor, '.')).toBe(false);
+    const retry = [...history, history[2]];
+    expect(hasMemoryWritesSince(retry, cursor, '.')).toBe(false);
+    expect(hasMemoryWritesSince([
+      ...retry, { role: 'tool', content: '{"success":false}', toolCallId: 'write' },
+    ], cursor, '.')).toBe(false);
+  });
+
+  it('retains the first user request and the newest messages even after a long assistant prefix', () => {
+    const rows: UnifiedMessage[] = Array.from({ length: 100 }, (_, i) => ({
+      role: i === 21 || i === 98 ? 'user' : 'assistant', content: String(i),
+    }));
+    const selected = clipMessagesForExtraction(rows);
+    expect(selected).toHaveLength(20);
+    expect(selected[0]).toEqual(rows[21]);
+    expect(selected.slice(1)).toEqual(rows.slice(-19));
+  });
+
+  it('counts the entire recovery envelope and retains the latest changed file and test', () => {
+    const compactor = new ContextCompactor({ maxRuntimeRecoveryTokens: 400 });
+    const long = '文本'.repeat(500);
+    const message = compactor.buildRuntimeRecoveryContext({
+      goal: '修复测试' + long, intent: 'edit', phase: 'editing', workspaceMutationVersion: 1,
+      filesRead: [], filesChanged: [long + 'a.ts', long + 'b.ts', long + 'last.ts'], commandsRun: [],
+    }, {
+      filesRead: [], filesChanged: [], commandsRun: [], testCommands: ['npm test ' + long],
+      recentDiagnostics: [long],
+    });
+    const tokens = estimateTokens([message]);
+    expect(tokens).toBeLessThanOrEqual(400);
+    expect(message.content).toContain(`estimatedTokens="${tokens}"`);
+    expect(message.content).toContain('修复测试');
+    expect(message.content).toContain('last.ts');
+    expect(message.content).toContain('npm test');
+    expect(message.content).toContain('</runtime-recovery-context>');
+  });
+});

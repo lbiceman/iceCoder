@@ -31,7 +31,7 @@ export interface ToolPreflightDecision {
 }
 
 function sandboxBlockPreflightReason(
-  sandboxReason: 'hard_block' | 'host_kill' | 'blacklist' | undefined,
+  sandboxReason: 'hard_block' | 'host_kill' | undefined,
 ): NonNullable<ToolPreflightDecision['reason']> {
   return sandboxReason === 'hard_block' ? 'shell_hard_block' : 'host_kill';
 }
@@ -234,7 +234,6 @@ export function checkToolPreflight(input: ToolPreflightInput): ToolPreflightDeci
     if (command) {
       const sandbox = analyzeShellSandbox(command, {
         workDir: input.workspaceRoot,
-        includeBlacklist: false,
       });
       if (sandbox.blocked) {
         return {
@@ -252,7 +251,6 @@ export function checkToolPreflight(input: ToolPreflightInput): ToolPreflightDeci
     if (command) {
       const sandbox = analyzeShellSandbox(command, {
         workDir: input.workspaceRoot,
-        includeBlacklist: false,
       });
       if (sandbox.blocked) {
         return {

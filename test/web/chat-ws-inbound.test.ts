@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WebSocket } from 'ws';
 import { createInboundMessageHandler } from '../../src/web/chat-ws-inbound.js';
+import { deliveryServerId } from '../../src/web/chat-delivery.js';
 import { subscribeWsToSession, clearBroadcastState, getSubscribedSessionId, addChatClient } from '../../src/web/chat-ws-broadcast.js';
 import {
   getSessionFile,
@@ -12,6 +13,8 @@ import {
   sessionProcessing,
   setActiveSessionId,
   getActiveSessionId,
+  getCachedMessages,
+  setCachedMessages,
   setSessionRunPhase,
   getSessionRunPhase,
 } from '../../src/web/chat-ws-runtime.js';
@@ -85,6 +88,22 @@ afterEach(async () => {
 });
 
 describe('chat-ws-inbound', () => {
+  it('confirms a retried message once and refuses a different subscription', async () => {
+    const ws = fakeWs();
+    const sid = uniqueSid('receipt');
+    subscribeWsToSession(ws, sid);
+    const handle = createInboundMessageHandler(dummyDeps);
+    const msg = { type: 'message', sessionId: sid, content: 'hello', serverId: deliveryServerId,
+      deliveryId: '8bd34a43-df5f-4ef0-ad86-27e94a37f748' };
+    const submit = () => handle(ws, Buffer.from(JSON.stringify(msg)));
+    await Promise.all([submit(),submit()]);
+    expect(enqueueAndMaybeKickoff).toHaveBeenCalledTimes(1);
+    expect(ws.sent.filter((row:any) => row.type === 'delivery_ack' && row.state === 'accepted')).toHaveLength(2);
+    subscribeWsToSession(ws, uniqueSid('other'));
+    await submit();
+    expect(ws.sent.at(-1)).toMatchObject({type:'delivery_ack', state:'session_changed'});
+    expect(enqueueAndMaybeKickoff).toHaveBeenCalledTimes(1);
+  });
   it('ping → pong', async () => {
     const ws = fakeWs();
     const handler = createInboundMessageHandler(dummyDeps);
@@ -361,6 +380,27 @@ describe('chat-ws-inbound', () => {
       expect(typeof switched.canRestore).toBe('boolean');
     } finally {
       setActiveSessionId(prevFocused);
+    }
+  });
+
+  it('serializes rapid switches without replacing live messages with a stale disk snapshot', async () => {
+    const previous = getActiveSessionId();
+    const first = uniqueSid('first');
+    const second = uniqueSid('last');
+    const ws = fakeWs();
+    subscribeWsToSession(ws,uniqueSid('start'));
+    const handler = createInboundMessageHandler(dummyDeps);
+    const go = (sessionId:string) => handler(ws,Buffer.from(JSON.stringify({type:'switch_session',sessionId})));
+    try {
+      setCachedMessages(second,[{role:'user',content:'newer than disk'}]);
+      await Promise.all([go(first),go(second)]);
+      expect(getSubscribedSessionId(ws)).toBe(second);
+      expect(getCachedMessages(second)?.[0]?.content).toBe('newer than disk');
+      await go('../bad');
+      expect(ws.sent.at(-1)).toMatchObject({ok:false,reason:'invalid_session'});
+      expect(getSubscribedSessionId(ws)).toBe(second);
+    } finally {
+      setActiveSessionId(previous);
     }
   });
 

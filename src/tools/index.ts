@@ -146,7 +146,7 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
   registry.register(createEnvInfoTool());
 
   // 注册撤销编辑工具
-  registry.register(createUndoEditTool());
+  registry.register(createUndoEditTool(workDir));
 
   // Windows 键鼠与截屏。是否发给模型由 useWindows 开关决定，这里只负责能执行。
   for (const tool of createWindowsDesktopTools()) {

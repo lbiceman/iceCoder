@@ -18,6 +18,11 @@ export type MCPConfigTransportType =
  * 远程 Streamable HTTP：`type: "streamablehttp"|"http"` + `url` + 可选 `headers`。
  */
 export interface MCPServerConfig {
+  /** Exact names as returned by tools/list. An empty allow list intentionally enables none. */
+  enabled_tools?: string[];
+  disabled_tools?: string[];
+  /** Local search hints keyed by unprefixed tool name. */
+  toolAliases?: Record<string, string[]>;
   /** 启动命令（stdio，如 npx, uvx, node） */
   command?: string;
   /** 命令参数 */
@@ -36,6 +41,8 @@ export interface MCPServerConfig {
   url?: string;
   /** 远程请求头（如 Authorization） */
   headers?: Record<string, string>;
+  /** Name of a service-side ICE_MCP_*_TOKEN variable. Never resolved into this config. */
+  bearerTokenEnv?: string;
 }
 
 /**
@@ -98,6 +105,7 @@ export interface JsonRpcNotification {
 export interface MCPToolDefinition {
   name: string;
   description?: string;
+  annotations?: { destructiveHint?: boolean; readOnlyHint?: boolean };
   inputSchema: {
     type: 'object';
     properties?: Record<string, any>;

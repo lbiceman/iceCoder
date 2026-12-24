@@ -21,7 +21,6 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { IceCoderConfigFile } from '../web/types.js';
-import { DEFAULT_SHELL_BLACKLIST_PATTERNS } from '../tools/shell-sandbox.js';
 import { applyWindowsPathDefaults } from '../tools/shell-spawn-env.js';
 import { ensureDirWritable } from './ensure-dir-writable.js';
 import {
@@ -268,10 +267,9 @@ export const MCP_SERVERS_TEMPLATE: Record<string, Record<string, unknown>> = {
   },
 };
 
-/** 惰性构造：shell-sandbox 与本文件互相导入，模块顶层读取黑名单常量会在循环加载时拿到 undefined。 */
 function createDefaultConfig(): IceCoderConfigFile {
   return {
-    shellBlacklist: [...DEFAULT_SHELL_BLACKLIST_PATTERNS],
+    sandboxEnabled: false,
     providers: [
       {
         id: 'default',

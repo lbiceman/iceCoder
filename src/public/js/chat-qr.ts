@@ -143,7 +143,7 @@ export const ChatQR = (() => {
     fetch('/api/remote/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify({chatSessionId: window.ChatSessionStore?.getActiveSessionId?.() || undefined}),
     })
       .then((res) =>  res.json())
       .then((data) => {

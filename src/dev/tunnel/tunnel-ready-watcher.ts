@@ -24,15 +24,15 @@ export function startTunnelReadyWatcher(options: TunnelReadyWatcherOptions): () 
     return () => {};
   }
 
+  let stopped = false;
   const envUrlEarly = process.env.TUNNEL_URL?.trim();
   if (envUrlEarly) {
     queueMicrotask(() => {
-      options.onReady(envUrlEarly);
+      if (!stopped) options.onReady(envUrlEarly);
     });
-    return () => {};
+    return () => { stopped = true; };
   }
 
-  let stopped = false;
   let timeoutId: ReturnType<typeof setTimeout> | null = null;
   const startedAt = Date.now();
   const intervalMs = Math.max(500, parseInt(process.env.ICE_TUNNEL_PROBE_MS ?? '2500', 10) || 2500);
@@ -54,6 +54,7 @@ export function startTunnelReadyWatcher(options: TunnelReadyWatcherOptions): () 
     if (stopped) return;
 
     const url = await fetchQuickTunnelPublicUrl();
+    if (stopped) return;
     if (url) {
       options.onReady(url);
       return;

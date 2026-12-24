@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * ChatPage 的 WS 会话事件处理（从 chat-page.js 拆分，2026-08-11）。
  * 职责：connected / session_cleared / session_updated / sync / user_message_appended / workspace_updated。

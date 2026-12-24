@@ -11,6 +11,7 @@
 
 import { promises as fs } from 'node:fs';
 import { MCPClient } from './mcp-client.js';
+import { registeredDefinition, selectServerTools, validateToolPolicy } from './tool-catalog.js';
 import type {
   MCPServerConfig,
   MCPServerInfo,
@@ -154,6 +155,7 @@ export class MCPManager {
     this.servers.set(name, record);
 
     try {
+      validateToolPolicy(config);
       await client.start();
       let pending = false;
       let fetching = true;
@@ -167,7 +169,7 @@ export class MCPManager {
             pending = false;
             const next = await client.listTools();
             if (!current()) return;
-            record.tools = next;
+            record.tools = selectServerTools(config, next);
             this.notifyCatalogChanged();
           }
         } catch (err) {
@@ -177,7 +179,7 @@ export class MCPManager {
         }
       };
       client.onToolsChanged = () => { void refresh(); };
-      const tools = await client.listTools();
+      const tools = selectServerTools(config, await client.listTools());
       if (!current()) return;
       record.status = 'ready';
       fetching = false;
@@ -235,18 +237,13 @@ export class MCPManager {
       if (record.status !== 'ready') continue;
 
       for (const mcpTool of record.tools) {
-        const fullName = `mcp_${serverName}_${mcpTool.name}`;
-        const baseDescription = mcpTool.description || mcpTool.name;
+        const baseDescription = typeof mcpTool.description === 'string' && mcpTool.description || mcpTool.name;
         const screenshotNote = /screenshot/i.test(mcpTool.name)
           ? ' Screenshots are returned as in-memory image data (not workspace files); after capture, use the saved path from the tool result with image_read — do not guess paths like {name}.png in the project root.'
           : '';
 
         tools.push({
-          definition: {
-            name: fullName,
-            description: `[MCP:${serverName}] ${baseDescription}${screenshotNote}`,
-            parameters: mcpTool.inputSchema || { type: 'object', properties: {}, required: [] },
-          },
+          definition: registeredDefinition(serverName, record.config, mcpTool, baseDescription + screenshotNote),
           handler: this.createToolHandler(serverName, mcpTool.name),
         });
       }

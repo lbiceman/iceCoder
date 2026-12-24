@@ -48,6 +48,35 @@ afterEach(async () => {
 // ═══════════════════════════════════════════════
 
 describe('backupBeforeDream', () => {
+  it('并发备份互不覆盖，配置更新后读取新目录', async () => {
+    const dream = createMemoryDream({ enableBackup: false });
+    dream.updateConfig({ enableBackup: true, backupDir, maxBackups: 3 });
+    await writeMemoryFile(tempDir, 'one.md');
+    const plan = { file_deletes: ['one.md'] };
+    const paths = await Promise.all([
+      dream.backupBeforeDream(tempDir, plan),
+      dream.backupBeforeDream(tempDir, plan),
+    ]);
+    expect(new Set(paths).size).toBe(2);
+    const names = await dream.listBackups();
+    expect(names).toHaveLength(2);
+    expect(names.every(item => item.fileCount === 1)).toBe(true);
+    expect(await dream.restoreFromBackup(tempDir, '../unknown')).toBe(0);
+  });
+
+  it('跳过无效清单条目，并去重恢复合法文件', async () => {
+    const dream = createMemoryDream({ enableBackup: true, backupDir });
+    const dir = path.join(backupDir, 'backup-existing');
+    await fs.mkdir(dir, { recursive: true });
+    await writeMemoryFile(dir, 'item.md', 'stored');
+    await fs.writeFile(path.join(dir, 'manifest.json'), JSON.stringify({
+      backedUpFiles: [null, { filename: '../other.md' }, { filename: 'item.md' }, { filename: 'item.md' }],
+    }));
+    expect(await dream.listBackups()).toEqual([{ name: 'backup-existing', timestamp: '', fileCount: 1 }]);
+    expect(await dream.restoreFromBackup(tempDir)).toBe(1);
+    expect(await fs.readFile(path.join(tempDir, 'item.md'), 'utf8')).toBe('stored');
+  });
+
   it('备份将被覆盖的文件', async () => {
     await writeMemoryFile(tempDir, 'user_role.md', 'original content of user_role');
     await writeMemoryFile(tempDir, 'MEMORY.md', '# Index\n- user_role.md');

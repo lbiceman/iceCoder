@@ -12,8 +12,8 @@ import {
   readIntentCheckpointFile,
   type IntentFileRef,
 } from './intent-checkpoint-store.js';
-import { extractUnifiedDiffFromText } from '../web/tool-display-extract.js';
-import { readToolTraceDiffIndex } from '../web/session-tool-trace-diffs.js';
+import { extractUnifiedDiffFromText } from '../core/tool-display-extract.js';
+import { readToolTraceDiffIndex } from '../session/tool-trace-store.js';
 import {
   remapPathToWorkspace,
   remapSnapshotToWorkspace,

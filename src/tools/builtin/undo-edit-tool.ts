@@ -6,6 +6,7 @@
 
 import { promises as fs } from 'node:fs';
 import type { RegisteredTool } from '../types.js';
+import { fileSandboxError } from '../sandbox/policy.js';
 
 /** 编辑历史条目 */
 interface EditHistoryEntry {
@@ -57,16 +58,22 @@ class EditHistory {
    * @param steps - 撤销步数
    * @returns 恢复的文件路径列表
    */
-  async popAndRestore(steps: number): Promise<{ restored: string[]; errors: string[] }> {
+  async popAndRestore(steps: number, workDir = process.cwd()): Promise<{ restored: string[]; errors: string[] }> {
     const restored: string[] = [];
     const errors: string[] = [];
 
     for (let i = 0; i < steps; i++) {
-      const entry = this.stack.pop();
+      const entry = this.stack.at(-1);
       if (!entry) {
         errors.push('No more edit history to undo.');
         break;
       }
+      const boundary = fileSandboxError(workDir, entry.filePath);
+      if (boundary) {
+        errors.push(boundary);
+        break;
+      }
+      this.stack.pop();
 
       try {
         if (entry.originalContent === null) {
@@ -127,7 +134,7 @@ export function getEditHistory(): EditHistory {
 /**
  * 创建撤销编辑工具。
  */
-export function createUndoEditTool(): RegisteredTool {
+export function createUndoEditTool(workDir = process.cwd()): RegisteredTool {
   return {
     definition: {
       name: 'undo_edit',
@@ -175,7 +182,7 @@ export function createUndoEditTool(): RegisteredTool {
         return { success: false, output: '', error: 'No edit history to undo.' };
       }
 
-      const { restored, errors } = await history.popAndRestore(steps);
+      const { restored, errors } = await history.popAndRestore(steps, workDir);
 
       const output: string[] = [];
       if (restored.length > 0) {

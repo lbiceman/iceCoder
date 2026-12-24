@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -40,6 +41,26 @@ ${assigns}
 `;
 }
 
+// 旧版页面测试直接向 VM / Playwright 注入经典脚本。只编译被引用的独立 TS 模块，
+// 各模块保留自己的作用域，共享页面的 i18n 实例，避免在测试里重写业务逻辑。
+const moduleCache = new Map<string, string>();
+const moduleImport = /^import\s*\{([^}]+)\}\s*from\s*['"]\.\/(models|views)\/([\w-]+)\.ts['"];?\r?$/gm;
+
+function inlineModule(_: string, bindings: string, dir: string, name: string): string {
+  const file = path.join(path.dirname(I18N_PATH), dir, name + '.ts');
+  let body = moduleCache.get(file);
+  if (body == null) {
+    const ts = createRequire(import.meta.url)('typescript') as typeof import('typescript');
+    const js = ts.transpileModule(readFileSync(file, 'utf-8'), {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+    }).outputText;
+    body = stripModuleSyntax(js.replace(/^import\s*\{([^}]+)\}\s*from\s*['"]\.\.\/i18n\.ts['"];?\r?$/m,
+      'const {$1} = __iceI18n;'));
+    moduleCache.set(file, body);
+  }
+  return `var {${bindings}} = (function () {\n${body}\nreturn {${bindings}};\n})();`;
+}
+
 export function classicWindowSource(src: string): string {
   const match = src.match(I18N_IMPORT_RE);
   let body = src;
@@ -51,7 +72,7 @@ export function classicWindowSource(src: string): string {
     });
     body = body.replace(I18N_IMPORT_RE, '');
   }
-  const out = stripModuleSyntax(body);
+  const out = stripModuleSyntax(body).replace(moduleImport, inlineModule);
   if (!names.length) return out;
   return i18nPrelude(names) + out;
 }

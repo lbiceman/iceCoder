@@ -1,18 +1,35 @@
 import { describe, expect, it } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import {
   buildAddedFileUnifiedDiff,
   collectWorkspaceRoots,
   persistToolTraceDiff,
   readToolTraceDiffIndex,
+  removeToolTraceDiffEntries,
   resolveToolDiffForSession,
 } from '../../src/web/session-tool-trace-diffs.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe('session-tool-trace-diffs', () => {
+  it('serializes simultaneous additions and deletes, and preserves a damaged index', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ice-trace-test-'));
+    try {
+      const insert = (id:string) => persistToolTraceDiff(dir,'s',id,'+'+id);
+      await Promise.all([insert('a'),insert('b'),removeToolTraceDiffEntries(dir,'s',['a']),insert('c')]);
+      expect(await readToolTraceDiffIndex(dir,'s')).toEqual({ b:'+b', c:'+c' });
+      const file = path.join(dir,'s.tool-trace-diffs.json');
+      await fs.writeFile(file,'{broken');
+      await expect(insert('d')).rejects.toThrow();
+      expect(await fs.readFile(file,'utf8')).toBe('{broken');
+      await fs.writeFile(file,'{}');
+      await insert('e');
+      expect(await readToolTraceDiffIndex(dir,'s')).toEqual({e:'+e'});
+    } finally { await fs.rm(dir,{force:true,recursive:true}); }
+  });
   it('buildAddedFileUnifiedDiff formats new file diff', () => {
     const diff = buildAddedFileUnifiedDiff('src/a.ts', 'line1\nline2');
     expect(diff).toContain('--- /dev/null');

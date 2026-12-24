@@ -7,6 +7,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { RegisteredTool } from '../types.js';
+import { fileSandboxError } from '../sandbox/policy.js';
 import { formatToolOutputWithDiff } from '../file-change-diff.js';
 import { checkReadBeforeEdit } from '../read-before-edit.js';
 import {
@@ -209,6 +210,8 @@ export function createPatchTool(workDir: string, sessionId = 'default'): Registe
     handler: async (args) => {
       const rawPath = args.path as string;
       const sourcePath = await resolveExistingMemoryToolPath(rawPath, workDir);
+      const error = fileSandboxError(workDir,rawPath,sourcePath);
+      if (error) return {success:false,output:'',error};
       if (resolveMemoryRootForPath(sourcePath)) {
         const guardErr = await assertAgentMemoryWriteAllowed(sourcePath, { sessionId });
         if (guardErr) return { success: false, output: '', error: guardErr };
@@ -248,6 +251,8 @@ export function createPatchTool(workDir: string, sessionId = 'default'): Registe
 
         const newContent = lines.join('\n');
         const destPath = resolveMemoryWritePath(rawPath, workDir, newContent);
+        const denied = fileSandboxError(workDir,destPath);
+        if (denied) return {success:false,output:'',error:denied};
         if (resolveMemoryRootForPath(destPath)) {
           const destGuard = await assertAgentMemoryWriteAllowed(destPath, { content: newContent, sessionId });
           if (destGuard) return { success: false, output: '', error: destGuard };

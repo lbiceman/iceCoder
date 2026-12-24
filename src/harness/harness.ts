@@ -49,8 +49,10 @@ import { RuntimeTelemetry, SUB_AGENT_TELEMETRY_LIMITS } from './runtime-telemetr
 import { CheckpointEngine } from './checkpoint-engine.js';
 import { emitLightweightSnapshotBoundary } from './checkpoint-snapshot.js';
 import { ensureTaskTool, stripTaskTool } from './agents/task-tool.js';
-import { MCP_DIRECT_LIMIT, MCP_SEARCH_NAME, McpDiscoveryExecutor } from '../mcp/tool-discovery.js';
+import { shouldDeferMcp, McpDiscoveryExecutor } from '../mcp/tool-discovery.js';
 import { AgentAwareToolExecutor } from './agents/agent-tool-executors.js';
+import { WriteLeaseRegistry } from '../core/workspace-coordinator.js';
+import { runWithParentLeases, withParentTurnLeases } from './agents/parent-write.js';
 import { outputAllowance } from './tool-result-budget.js';
 import {
   CHECKPOINT_RESUME_FORK_MIN_MESSAGES,
@@ -281,7 +283,8 @@ export class Harness {
         runWithVerificationExemptScope(() =>
           runWithHarnessTimingScope(() =>
             runWithWorkspaceTouchScope(() =>
-              this.runScoped(userMessage, requests.chat, onStep, existingMessages, requests.stream, userContentBlocks),
+              withParentTurnLeases(() =>
+                this.runScoped(userMessage, requests.chat, onStep, existingMessages, requests.stream, userContentBlocks)),
             ),
           ),
         ),
@@ -585,6 +588,12 @@ export class Harness {
         (toolCall, execute) => spawner.runParentTool(workspaceRoot, toolCall, execute),
       );
       phases.tools.agentSpawner = spawner;
+    } else if (!this.config.agentScope && this.config.sessionId) {
+      const leases = new WriteLeaseRegistry(this.config.sessionId);
+      phases.tools.toolExecutor = new AgentAwareToolExecutor(
+        this.toolExecutor, undefined, undefined,
+        (call, execute) => runWithParentLeases(leases, workspaceRoot, call, execute),
+      );
     }
 
     const tools = this.contextAssembler.getTools();
@@ -656,11 +665,10 @@ export class Harness {
       contextEmergencyCompactCount: 0,
     };
 
-    if (tools.filter(t => t.name.startsWith('mcp_')).length > MCP_DIRECT_LIMIT
-      && !tools.some(t => t.name === MCP_SEARCH_NAME)) {
+    if (shouldDeferMcp(tools)) {
       phases.tools.toolExecutor = new McpDiscoveryExecutor(phases.tools.toolExecutor, tools, next => {
         state.tools = next;
-      });
+      }, this.config.loop.maxContextTokens);
     }
 
     if (this.checkpointEngine) {
@@ -724,6 +732,7 @@ export class Harness {
       state.completionReason = projectCheckpoint.completion.reason;
       const continuity = await inspectContinuity(projectCheckpoint, messages);
       recoveryNote = continuity.note;
+      state.interruptedEffects = continuity.interrupted;
       if (continuity.invalidate) {
         state.verificationState = createVerificationRuntimeState();
         syncVerificationWorkspaceMutation(state.verificationState, state.taskState);
@@ -745,7 +754,9 @@ export class Harness {
       onStep?.({
         type: 'memory_event',
         memoryKind: 'session_hydrate',
-        memoryDetail: '已从 V3 checkpoint 恢复执行与完成状态',
+        memoryDetail: continuity.invalidate
+          ? '已恢复检查点，部分记录无法核实，需要重新验证'
+          : '已从检查点恢复执行状态',
       });
     }
 

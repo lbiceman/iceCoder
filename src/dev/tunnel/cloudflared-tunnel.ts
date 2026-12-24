@@ -2,7 +2,7 @@
  * CLI start 时拉起 cloudflared Quick Tunnel。仅本地开发（ICE_TUNNEL_DEV=1）。
  */
 
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { resolveTunnelMetricsListenAddress } from './quicktunnel-url.js';
 import { c, info, warn, error } from '../../cli/utils/terminal-ui.js';
 
@@ -11,8 +11,7 @@ async function findCloudflared(customBin?: string): Promise<string | null> {
 
   for (const bin of candidates) {
     try {
-      const { execSync } = await import('node:child_process');
-      execSync(`${bin} --version`, { stdio: 'ignore', timeout: 5000 });
+      execFileSync(bin, ['--version'], { stdio: 'ignore', timeout: 5000, windowsHide: true });
       return bin;
     } catch {
       // 不可用，继续尝试下一个
@@ -47,7 +46,6 @@ export async function startTunnel(port: number, tunnelBin?: string): Promise<Chi
   const tunnelArgs = ['tunnel', '--url', `http://127.0.0.1:${port}`, '--metrics', resolveTunnelMetricsListenAddress()];
   const child = spawn(bin, tunnelArgs, {
     stdio: ['ignore', 'pipe', 'pipe'],
-    shell: process.platform === 'win32',
     windowsHide: true,
   });
 

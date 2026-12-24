@@ -24,6 +24,7 @@
  * 最近消息保留使用 token 预算（≥10K token, ≥5 条消息, ≤40K token）。
  */
 
+import { buildRecoveryMessage, truncateForRecovery } from './compaction-recovery.js';
 import type { ToolDefinition, ToolResultMeta, UnifiedMessage } from '../llm/types.js';
 import { userRequestText, splitDynamicContextUserMessage, isRuntimeRecoveryMessage } from './harness-message-utils.js';
 import { finalizeMessagesForApi } from './context-assembler.js';
@@ -340,24 +341,6 @@ const MAX_REINJECT_FILES_CAP = 64;
 const MIN_RUNTIME_RECOVERY_TOKENS = 400;
 const MAX_RUNTIME_RECOVERY_TOKENS = 8000;
 
-interface RuntimeRecoveryCaps {
-  goalChars: number;
-  changedFiles: number;
-  readFiles: number;
-  commands: number;
-  testCommands: number;
-  diagnostics: number;
-}
-
-const DEFAULT_RUNTIME_RECOVERY_CAPS: RuntimeRecoveryCaps = {
-  goalChars: 1200,
-  changedFiles: 40,
-  readFiles: 24,
-  commands: 8,
-  testCommands: 5,
-  diagnostics: 5,
-};
-
 function clampRuntimeRecoveryTokens(value: number | undefined): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     return DEFAULT_CONFIG.maxRuntimeRecoveryTokens;
@@ -366,81 +349,6 @@ function clampRuntimeRecoveryTokens(value: number | undefined): number {
     Math.max(Math.floor(value), MIN_RUNTIME_RECOVERY_TOKENS),
     MAX_RUNTIME_RECOVERY_TOKENS,
   );
-}
-
-function truncateForRecovery(value: string, maxChars: number): string {
-  const normalized = value.replace(/\s+/g, ' ').trim();
-  if (normalized.length <= maxChars) return normalized;
-  const side = Math.max(1, Math.floor((maxChars - 15) / 2));
-  return normalized.slice(0, side) + '...[truncated]' + normalized.slice(-side);
-}
-
-function uniqueInOrder(values: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of values) {
-    const value = raw.trim();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    out.push(value);
-  }
-  return out;
-}
-
-function uniqueLatest(values: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (let i = values.length - 1; i >= 0; i--) {
-    const value = values[i]?.trim();
-    if (!value || seen.has(value)) continue;
-    seen.add(value);
-    out.unshift(value);
-  }
-  return out;
-}
-
-function formatRecoveryList(
-  title: string,
-  values: string[],
-  cap: number,
-  itemMaxChars = 180,
-): string[] {
-  const total = values.length;
-  const shown = cap > 0 ? values.slice(Math.max(0, total - cap)) : [];
-  const omitted = total - shown.length;
-  const lines = [`## ${title} (${total})`];
-  if (shown.length === 0) {
-    lines.push(total === 0 ? '- none' : `- omitted ${omitted} item(s) due to recovery budget`);
-    return lines;
-  }
-  for (const item of shown) {
-    lines.push(`- ${truncateForRecovery(item, itemMaxChars)}`);
-  }
-  if (omitted > 0) {
-    lines.push(`- ... ${omitted} earlier item(s) omitted due to recovery budget`);
-  }
-  return lines;
-}
-
-function nextRecoveryAction(
-  taskState: TaskStateSnapshot,
-  repoContext: RepoContextSnapshot,
-  facts: CompletionFactsView,
-): string {
-  const verification = facts.verificationSignal();
-  if (verification.status === 'failed' || repoContext.recentDiagnostics.length > 0) {
-    return 'Fix the latest failure or diagnostic, then rerun the relevant verification command.';
-  }
-  if (verification.status === 'pending') {
-    return 'Run focused verification for the changed files before finalizing.';
-  }
-  if (verification.status === 'passed') {
-    return 'Continue from the latest user instruction; if implementation is complete, summarize the verified result.';
-  }
-  if (taskState.phase === 'editing') {
-    return 'Continue editing from the changed files and recent commands.';
-  }
-  return 'Continue from the latest user instruction using this state as the compacted task anchor.';
 }
 
 /**
@@ -735,126 +643,11 @@ export class ContextCompactor {
     taskState: TaskStateSnapshot,
     repoContext: RepoContextSnapshot,
     completionFacts = CompletionFactsView.fromTaskSnapshot(taskState),
+    interruptedEffects?: readonly string[],
   ): UnifiedMessage {
-    const buildWithCaps = (caps: RuntimeRecoveryCaps): UnifiedMessage => {
-      const changedFiles = uniqueInOrder([
-        ...taskState.filesChanged,
-        ...repoContext.filesChanged,
-      ]);
-      const changedSet = new Set(changedFiles);
-      const readFiles = uniqueInOrder([
-        ...taskState.filesRead,
-        ...repoContext.filesRead,
-      ]).filter(path => !changedSet.has(path));
-      const commands = uniqueLatest([
-        ...taskState.commandsRun,
-        ...repoContext.commandsRun,
-      ]);
-      const testCommands = uniqueLatest(repoContext.testCommands);
-      const verification = completionFacts.verificationSignal();
-      const requiredBlockers = completionFacts.requiredBlockers();
-
-      const content = [
-        '<runtime-recovery-context>',
-        'Structured state survived hard compaction. Treat this as the authoritative current-task anchor unless newer user messages override it.',
-        '',
-        '## Critical Task State',
-        `- goal: ${truncateForRecovery(taskState.goal, caps.goalChars)}`,
-        `- intent: ${taskState.intent}`,
-        `- phase: ${taskState.phase}`,
-        `- verificationSignal: ${verification.status}`,
-        `- requiredCompletionBlockers: ${requiredBlockers.length}`,
-        `- pendingOperation: ${completionFacts.hasPendingOperation()}`,
-        `- nextAction: ${nextRecoveryAction(taskState, repoContext, completionFacts)}`,
-        '',
-        ...formatRecoveryList('Changed Files', changedFiles, caps.changedFiles),
-        '',
-        ...formatRecoveryList('Recent Test Commands', testCommands, caps.testCommands, 220),
-        '',
-        ...formatRecoveryList('Recent Commands', commands, caps.commands, 220),
-        '',
-        ...formatRecoveryList('Recent Diagnostics', repoContext.recentDiagnostics, caps.diagnostics, 260),
-        '',
-        ...formatRecoveryList('Read Files', readFiles, caps.readFiles),
-        '</runtime-recovery-context>',
-      ].join('\n');
-
-      return { role: 'user', content, preserveOnCompaction: true };
-    };
-
-    const caps: RuntimeRecoveryCaps = { ...DEFAULT_RUNTIME_RECOVERY_CAPS };
-    let message = buildWithCaps(caps);
     const targetTokens = Math.min(this.config.maxRuntimeRecoveryTokens,
       Math.max(MIN_RUNTIME_RECOVERY_TOKENS, Math.floor(readCompactionContextWindowTokens() * 0.08)));
-    const shrinkSteps: Array<() => boolean> = [
-      () => {
-        if (caps.readFiles <= 0) return false;
-        caps.readFiles = Math.max(0, Math.floor(caps.readFiles / 2));
-        return true;
-      },
-      () => {
-        if (caps.commands <= 3) return false;
-        caps.commands = Math.max(3, Math.floor(caps.commands / 2));
-        return true;
-      },
-      () => {
-        if (caps.diagnostics <= 2) return false;
-        caps.diagnostics = Math.max(2, Math.floor(caps.diagnostics / 2));
-        return true;
-      },
-      () => {
-        if (caps.goalChars <= 300) return false;
-        caps.goalChars = Math.max(300, Math.floor(caps.goalChars / 2));
-        return true;
-      },
-      () => {
-        if (caps.changedFiles <= 8) return false;
-        caps.changedFiles = Math.max(8, Math.floor(caps.changedFiles / 2));
-        return true;
-      },
-      () => {
-        if (caps.testCommands <= 1) return false;
-        caps.testCommands = 1;
-        return true;
-      },
-      () => {
-        if (caps.commands <= 0 && caps.diagnostics <= 0 && caps.readFiles <= 0) {
-          return false;
-        }
-        caps.commands = 0;
-        caps.diagnostics = 0;
-        caps.readFiles = 0;
-        return true;
-      },
-      () => {
-        if (caps.goalChars <= 160) return false;
-        caps.goalChars = 160;
-        return true;
-      },
-      () => {
-        if (caps.changedFiles <= 3) return false;
-        caps.changedFiles = 3;
-        return true;
-      },
-    ];
-
-    let stepIndex = 0;
-    while (estimateTokens([message]) > targetTokens && stepIndex < shrinkSteps.length) {
-      if (shrinkSteps[stepIndex]()) {
-        message = buildWithCaps(caps);
-      } else {
-        stepIndex++;
-      }
-    }
-
-    return {
-      ...message,
-      content: [
-        `<runtime-recovery-context budgetTokens="${targetTokens}" estimatedTokens="${estimateTokens([message])}">`,
-        String(message.content).replace(/^<runtime-recovery-context>\n?/, '').replace(/\n?<\/runtime-recovery-context>$/, ''),
-        '</runtime-recovery-context>',
-      ].join('\n'),
-    };
+    return buildRecoveryMessage(taskState, repoContext, completionFacts, targetTokens, interruptedEffects);
   }
 
   /**

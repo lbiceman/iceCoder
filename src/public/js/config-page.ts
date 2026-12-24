@@ -263,30 +263,18 @@ export const SettingsPage = (() => {
               '</div>' +
             '</div>' +
           '</div>' +
-          '<div class="settings-card settings-blacklist-card" id="settings-blacklist-card" hidden>' +
-            '<div class="settings-card-header">' +
+          '<div class="settings-card" id="settings-sandbox-card" hidden>' +
+            '<div class="settings-card-row">' +
               '<div class="settings-card-info">' +
-                '<div class="settings-card-title-row">' +
-                  '<span class="settings-card-title">' + t('settings.rules.label') + '</span>' +
-                  '<span class="config-badge is-starting" id="settings-blacklist-count">' + t('settings.rules.count', { n: 0 }) + '</span>' +
-                '</div>' +
-                '<p class="settings-card-desc">' + t('settings.rules.desc') + '</p>' +
-                '<div class="settings-shell-rules-panel">' +
-                  '<ul class="settings-shell-rules-list">' +
-                    '<li>' + t('settings.rules.itemMatch') + '</li>' +
-                    '<li>' + t('settings.rules.itemSkip') + '</li>' +
-                    '<li>' + t('settings.rules.itemOther') + '</li>' +
-                  '</ul>' +
-                '</div>' +
-                '<p class="settings-card-desc settings-card-desc--footnote">' + t('settings.rules.footnote') + '</p>' +
+                '<label for="settings-sandbox-input" class="settings-card-title">' + t('settings.sandbox.label') + '</label>' +
+                '<p id="settings-sandbox-desc" class="settings-card-desc">' + t('settings.sandbox.desc') + '</p>' +
               '</div>' +
-            '</div>' +
-            '<div class="settings-blacklist-editor">' +
-              '<textarea class="settings-blacklist-textarea" id="settings-blacklist-textarea" spellcheck="false" placeholder="rm\\s+-rf&#10;git\\s+reset\\s+--hard"></textarea>' +
-            '</div>' +
-            '<div class="settings-card-footer">' +
-              '<button type="button" class="btn btn-secondary" id="settings-blacklist-reset">' + t('settings.data.reset') + '</button>' +
-              '<button type="button" class="btn btn-primary" id="settings-blacklist-save">' + t('settings.rules.save') + '</button>' +
+              '<div class="settings-card-control">' +
+                '<label class="config-default-switch settings-card-switch">' +
+                  '<input type="checkbox" role="switch" id="settings-sandbox-input" aria-describedby="settings-sandbox-desc" disabled />' +
+                  '<span class="config-default-switch-track" aria-hidden="true"></span>' +
+                '</label>' +
+              '</div>' +
             '</div>' +
           '</div>' +
           '</div>' +
@@ -652,20 +640,6 @@ export const SettingsPage = (() => {
     }
   }
 
-  function parseBlacklistText(text) {
-    return String(text || '')
-      .split('\n')
-      .map((line) =>  line.trim())
-      .filter((line) =>  line.length > 0);
-  }
-
-  function updateBlacklistCount(parentEl, patterns) {
-    const countEl = parentEl.querySelector('#settings-blacklist-count');
-    if (!countEl) return;
-    const n = patterns ? patterns.length : 0;
-    countEl.textContent = t('settings.rules.count', { n });
-  }
-
   function syncSkipPermissionUi(parentEl, enabled) {
     const input = parentEl.querySelector('#settings-skip-permission-input');
     const badge = parentEl.querySelector('#settings-skip-risk-badge');
@@ -684,12 +658,12 @@ export const SettingsPage = (() => {
 
         const loading = parentEl.querySelector('#settings-security-loading');
         const skipCard = parentEl.querySelector('#settings-skip-permission-card');
-        const blacklistCard = parentEl.querySelector('#settings-blacklist-card');
+        const sandboxCard = parentEl.querySelector('#settings-sandbox-card');
         const subAgentCard = parentEl.querySelector('#settings-sub-agents-card');
         const windowsCard = parentEl.querySelector('#settings-use-windows-card');
         if (loading) loading.hidden = true;
         if (skipCard) skipCard.hidden = false;
-        if (blacklistCard) blacklistCard.hidden = false;
+        if (sandboxCard) sandboxCard.hidden = false;
         if (subAgentCard) subAgentCard.hidden = false;
         if (windowsCard) windowsCard.hidden = false;
 
@@ -699,20 +673,18 @@ export const SettingsPage = (() => {
         if (subAgentInput) subAgentInput.checked = !data || data.enableSubAgents !== false;
         syncUseWindowsUi(parentEl, data);
 
-        const patterns = (data && Array.isArray(data.shellBlacklist)) ? data.shellBlacklist : [];
-        const textarea = parentEl.querySelector('#settings-blacklist-textarea');
-        if (textarea) {
-          textarea.value = patterns.join('\n');
-          textarea.dataset.savedValue = textarea.value;
+        const sandbox = parentEl.querySelector('#settings-sandbox-input');
+        if (sandbox) {
+          sandbox.checked = data.sandboxEnabled === true;
+          sandbox.disabled = false;
         }
-        updateBlacklistCount(parentEl, patterns);
 
         bindGeneralSecurityEvents(parentEl);
       })
       .catch(() => {
         const loading = parentEl.querySelector('#settings-security-loading');
         const skipCard = parentEl.querySelector('#settings-skip-permission-card');
-        const blacklistCard = parentEl.querySelector('#settings-blacklist-card');
+        const sandboxCard = parentEl.querySelector('#settings-sandbox-card');
         const subAgentCard = parentEl.querySelector('#settings-sub-agents-card');
         const windowsCard = parentEl.querySelector('#settings-use-windows-card');
         if (loading) {
@@ -720,7 +692,7 @@ export const SettingsPage = (() => {
           loading.classList.add('is-error');
         }
         if (skipCard) skipCard.hidden = false;
-        if (blacklistCard) blacklistCard.hidden = false;
+        if (sandboxCard) sandboxCard.hidden = false;
         if (subAgentCard) subAgentCard.hidden = false;
         if (windowsCard) windowsCard.hidden = false;
         bindGeneralSecurityEvents(parentEl);
@@ -862,63 +834,23 @@ export const SettingsPage = (() => {
       });
     }
 
-    const textarea = parentEl.querySelector('#settings-blacklist-textarea');
-    if (textarea) {
-      textarea.addEventListener('input', () => {
-        updateBlacklistCount(parentEl, parseBlacklistText(textarea.value));
-      });
-    }
-
-    const saveBtn = parentEl.querySelector('#settings-blacklist-save');
-    if (saveBtn) {
-      saveBtn.addEventListener('click', () => {
-        if (!textarea) return;
-        const patterns = parseBlacklistText(textarea.value);
-        saveBtn.disabled = true;
-        fetch('/api/config/shell-blacklist', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ shellBlacklist: patterns }),
-        })
-          .then((res) => { return res.json().then((body) =>  ({ ok: res.ok, body })); })
-          .then((result) => {
-            if (result.ok && result.body.success) {
-              const saved = result.body.shellBlacklist || [];
-              textarea.value = saved.join('\n');
-              textarea.dataset.savedValue = textarea.value;
-              updateBlacklistCount(parentEl, saved);
-              if (window.Notification) window.Notification.success(t('settings.rules.saved'));
-            } else if (window.Notification) {
-              window.Notification.error((result.body && result.body.error) || t('common.saveFailed'));
-            }
-          })
-          .catch(() => {
-            if (window.Notification) window.Notification.error(t('common.saveFailed'));
-          })
-          .finally(() => { saveBtn.disabled = false; });
-      });
-    }
-
-    const resetBtn = parentEl.querySelector('#settings-blacklist-reset');
-    if (resetBtn) {
-      resetBtn.addEventListener('click', () => {
-        resetBtn.disabled = true;
-        fetch('/api/config/shell-blacklist-defaults')
-          .then((res) =>  res.json())
-          .then((data) => {
-            const defaults = (data && Array.isArray(data.shellBlacklist)) ? data.shellBlacklist : [];
-            if (textarea) {
-              textarea.value = defaults.join('\n');
-              updateBlacklistCount(parentEl, defaults);
-            }
-            if (window.Notification) window.Notification.info(t('settings.rules.filled'));
-          })
-          .catch(() => {
-            if (window.Notification) window.Notification.error(t('settings.rules.defaultsFailed'));
-          })
-          .finally(() => { resetBtn.disabled = false; });
-      });
-    }
+    const sandbox = parentEl.querySelector('#settings-sandbox-input');
+    sandbox?.addEventListener('change', async () => {
+      const enabled = sandbox.checked;
+      sandbox.disabled = true;
+      try {
+        const res = await fetch('/api/config/sandbox', {
+          method: 'PATCH', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({sandboxEnabled:enabled}),
+        });
+        const body = await res.json();
+        if (!res.ok || !body.success || body.sandboxEnabled !== enabled) throw Error();
+        window.Notification?.success?.(t(enabled ? 'settings.sandbox.on' : 'settings.sandbox.off'));
+      } catch {
+        sandbox.checked = !enabled;
+        window.Notification?.error?.(t('common.updateFailed'));
+      } finally { sandbox.disabled = false; }
+    });
   }
 
   function syncThemeOptions(panelEl) {

@@ -5,7 +5,7 @@
  * 可选：npm run dev -- --api | --web | --no-tunnel | --help
  *
  * CLI 子命令（run / tools / start 等）请安装 tgz 后用全局 iceCoder，
- * 或开发期：npx tsx src/cli/index.ts <子命令>
+ * 或开发期：npm run dev:cli -- <子命令>
  */
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
@@ -14,7 +14,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(__dirname, '..');
 
-const flags = new Set(process.argv.slice(2).filter((a) => a.startsWith('--')));
+const flags = new Set(process.argv.slice(2));
 const has = (f) => flags.has(f);
 
 const HELP = `
@@ -42,21 +42,18 @@ function run(cmd, extraEnv = {}) {
     env: {
       ...process.env,
       PORT: process.env.PORT?.trim() || '1024',
+      ICE_TUNNEL_METRICS_PORT: process.env.ICE_TUNNEL_METRICS_PORT?.trim() || '20341',
       ...extraEnv,
     },
   });
   process.exit(result.status ?? 1);
 }
 
-spawnSync('node', ['scripts/tunnel-dev-entry.cjs'], {
-  cwd: root,
-  stdio: 'inherit',
-  shell: true,
-});
-
 const port = process.env.PORT?.trim() || '1024';
 const tunnelDev = 'cross-env ICE_TUNNEL_DEV=1';
-const apiCmd = `${tunnelDev} ICE_TUNNEL_METRICS_PORT=20341 tsx src/index.ts`;
+const apiCmd = has('--no-tunnel')
+  ? 'cross-env ICE_TUNNEL_DEV=0 tsx src/index.ts'
+  : `${tunnelDev} tsx src/dev/tunnel/start.ts`;
 const webCmd = 'tsx scripts/wait-then-vite.ts';
 const tunnelCmd = `${tunnelDev} node scripts/run-dev-cloudflared.mjs`;
 

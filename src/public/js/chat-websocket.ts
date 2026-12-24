@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * WebSocket 通信模块
  * 负责：连接管理、消息路由、心跳、重连、状态同步
@@ -7,12 +6,8 @@
 /* exported ChatWebSocket */
 
 import { t } from './i18n.ts';
-import {
-  enqueueOutboundMessage,
-  flushOutboundMessages,
-  planSocketSend,
-  shouldResetProcessingOnSocketClose,
-} from '../../web/ws-outbound-queue.ts';
+import { ChatOutbox, localTabStorage } from './chat-outbox.ts';
+import type { ChatPayload } from '../../contracts/chat-delivery.ts';
 
 export const ChatWebSocket = (() => {
 
@@ -119,7 +114,12 @@ export const ChatWebSocket = (() => {
   let wsConnectTimeout = null;
 
   let remoteToken = null;
-  let outboundQueue = [];
+  const outbox = new ChatOutbox(64,localTabStorage());
+  let receiptTimer = null;
+  let serverId = '';
+  let subscribed = '';
+  let switching = '';
+  let hadSubscription = false;
 
   const handlers = {};
 
@@ -127,8 +127,8 @@ export const ChatWebSocket = (() => {
     handlers[type] = fn;
   }
 
-  function off(type) {
-    delete handlers[type];
+  function off(type, fn) {
+    if (!fn || handlers[type] === fn) delete handlers[type];
   }
 
   function emit(type, data) {
@@ -153,23 +153,23 @@ export const ChatWebSocket = (() => {
       wsUrl += `?token=${encodeURIComponent(remoteToken)}`;
     }
 
-    chatWs = new WebSocket(wsUrl);
+    const viewportId = getViewportSessionId();
+    const preferred = hadSubscription || outbox.count(viewportId) ? viewportId
+      : !remoteToken && window.ChatSessionStore?.getLastLocalSessionId?.();
+    if (preferred) {
+      wsUrl += (remoteToken ? '&' : '?') + 'resume=' + encodeURIComponent(preferred);
+    }
+    const socket = chatWs = new WebSocket(wsUrl);
 
     wsConnectTimeout = setTimeout(() => {
       wsConnectTimeout = null;
-      if (chatWs && chatWs.readyState === WebSocket.CONNECTING) {
+      if (chatWs === socket && !serverId) {
         try { chatWs.close(); } catch (_e) { /* ignore */ }
       }
-    }, 10000);
-
-    chatWs.onopen = () => {
-      if (wsConnectTimeout) { clearTimeout(wsConnectTimeout); wsConnectTimeout = null; }
-      wsReconnectAttempts = 0;
-      flushQueuedMessages();
-      emit('open', {});
-    };
+    }, 20000);
 
     chatWs.onmessage = (e) => {
+      if (chatWs !== socket) return;
       try {
         const data = JSON.parse(e.data);
         handleMessage(data);
@@ -177,11 +177,9 @@ export const ChatWebSocket = (() => {
     };
 
     chatWs.onclose = () => {
+      if (chatWs !== socket) return;
+      clearSubscription();
       if (wsConnectTimeout) { clearTimeout(wsConnectTimeout); wsConnectTimeout = null; }
-      if (shouldResetProcessingOnSocketClose()) {
-        processingBySession = {};
-        userStoppedBySession = {};
-      }
       emit('close', {});
       scheduleReconnect();
     };
@@ -189,7 +187,7 @@ export const ChatWebSocket = (() => {
     chatWs.onerror = () => { /* onclose handles it */ };
 
     wsHeartbeatTimer = setInterval(() => {
-      if (chatWs && chatWs.readyState === WebSocket.OPEN) {
+      if (isConnected()) {
         chatWs.send(JSON.stringify({ type: 'ping' }));
       }
     }, 15000);
@@ -205,6 +203,16 @@ export const ChatWebSocket = (() => {
   }
 
   function handleMessage(data) {
+    if (data.type === 'delivery_ack') {
+      if (outbox.acknowledge(data)) {
+        if (data.state === 'session_changed' && !switching) {
+          chatWs?.close();
+        } else {
+          flushQueuedMessages(data.state === 'accepted');
+        }
+      }
+      return;
+    }
     if (data.type === 'session_run_state') {
       applySessionRunState(data);
       return;
@@ -221,10 +229,23 @@ export const ChatWebSocket = (() => {
     const stopped = !!userStoppedBySession[sid || viewportSid];
     switch (data.type) {
       case 'connected':
+        clearTimeout(wsConnectTimeout);
+        wsConnectTimeout = null;
+        wsReconnectAttempts = 0;
+        hadSubscription = true;
+        serverId = data.features?.deliveryServerId || 'legacy';
+        subscribed = data.activeSessionId || data.sessionId || 'default';
+        processingBySession[subscribed] = !!data.runningTurn?.isProcessing;
+        outbox.subscribe(subscribed, serverId);
+        emit('open', {});
         if (typeof data.canRestore === 'boolean') harnessCanRestore = data.canRestore;
         applyCheckpointMessageIds(data.checkpointMessageIds);
         if (Array.isArray(data.sessionRunStates)) applySessionRunStates(data.sessionRunStates);
         emit('connected', data || {});
+        if (data.features?.resumeUnavailable) {
+          window.Notification?.show?.(t('qr.unavailable'), 'warning');
+        }
+        flushQueuedMessages();
         break;
       case 'session_updated':
         emit('session_updated', data || {});
@@ -349,7 +370,11 @@ export const ChatWebSocket = (() => {
         });
         break;
       case 'session_switched':
+        if (data.ok && data.sessionId) subscribed = data.sessionId;
+        if (data.ok ? data.sessionId === switching : !data.targetId || data.targetId === switching) switching = '';
+        outbox.subscribe(subscribed, serverId);
         emit('session_switched', data);
+        flushQueuedMessages();
         break;
       case 'shell_collab_entered':
         emit('shell_collab_entered', data || {});
@@ -470,35 +495,65 @@ export const ChatWebSocket = (() => {
     }
   }
 
-  function flushQueuedMessages() {
-    if (!chatWs || chatWs.readyState !== WebSocket.OPEN) return;
-    const batch = flushOutboundMessages(outboundQueue);
-    outboundQueue = batch.rest;
-    for (let i = 0; i < batch.pending.length; i++) {
-      try {
-        chatWs.send(JSON.stringify(batch.pending[i]));
-      } catch (_err) {
-        outboundQueue = batch.pending.slice(i).concat(outboundQueue);
-        break;
+  function clearSubscription() {
+    clearTimeout(receiptTimer);
+    serverId = subscribed = switching = '';
+    outbox.disconnect();
+    emitDelivery();
+  }
+
+  function protectUnsentMessages(event) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
+
+  function emitDelivery(accepted = false) {
+    const state = outbox.snapshot(getViewportSessionId() || 'default');
+    if (state.count || state.elsewhere) window.addEventListener?.('beforeunload', protectUnsentMessages);
+    else window.removeEventListener?.('beforeunload', protectUnsentMessages);
+    emit('delivery', { ...state, accepted });
+  }
+
+  function flushQueuedMessages(accepted = false) {
+    if (isConnected() && !switching && subscribed === (getViewportSessionId() || 'default')) {
+      let packet = outbox.next();
+      while (packet) {
+        try { chatWs.send(JSON.stringify(packet)); }
+        catch { chatWs.close(); break; }
+        if (serverId !== 'legacy') {
+          clearTimeout(receiptTimer);
+          const id = packet.deliveryId;
+          receiptTimer = setTimeout(() => {
+            if (outbox.retry(id)) flushQueuedMessages();
+          }, 15000);
+          break;
+        }
+        // Compatibility with a pre-receipt server. It cannot deduplicate retries.
+        outbox.acknowledge({ ...packet, state: 'accepted' });
+        packet = outbox.next();
       }
     }
+    emitDelivery(accepted);
   }
 
   function send(msg) {
     if (msg && typeof msg === 'object' && msg.type === 'message') {
-      userStoppedBySession[getViewportSessionId()] = false;
-    }
-    const socketOpen = !!(chatWs && chatWs.readyState === WebSocket.OPEN);
-    const plan = planSocketSend(socketOpen, msg && msg.type);
-    if (plan === 'send') {
-      chatWs.send(JSON.stringify(msg));
+      const session = getViewportSessionId() || 'default';
+      if (!outbox.enqueue(session, msg)) return false;
+      userStoppedBySession[session] = false;
+      // Keep the packet scoped to its original session. A reconnect requests
+      // that session by ID, even if the initial switch acknowledgement was lost.
+      if (isConnected() && !switching && subscribed !== session) chatWs.close();
+      else if (!chatWs || chatWs.readyState === WebSocket.CLOSED) connect(remoteToken);
+      flushQueuedMessages();
       return true;
     }
-    if (plan === 'queue') {
-      outboundQueue = enqueueOutboundMessage(outboundQueue, msg);
-      return true;
-    }
-    return false;
+    if (!isConnected()) return false;
+    if (msg.type === 'switch_session') switching = msg.sessionId;
+    else if (switching || subscribed !== (getViewportSessionId() || 'default')) return false;
+    try { chatWs.send(JSON.stringify(msg)); }
+    catch { chatWs.close(); return false; }
+    return true;
   }
 
   function sendRestoreRuntime(messageId) {
@@ -533,7 +588,7 @@ export const ChatWebSocket = (() => {
   }
 
   function sendMessage(text, opts) {
-    const payload = { type: 'message', content: text };
+    const payload: ChatPayload = { type: 'message', content: text };
     opts = opts || {};
     if (opts.messageId) payload.messageId = opts.messageId;
     if (opts.images && opts.images.length > 0) payload.images = opts.images;
@@ -550,15 +605,16 @@ export const ChatWebSocket = (() => {
   }
 
   function sendStop() {
-    const id = getViewportSessionId();
+    const id = getViewportSessionId() || 'default';
+    outbox.pause(id);
+    emitDelivery();
     userStoppedBySession[id] = true;
     processingBySession[id] = false;
-    send({ type: 'stop' });
+    return send({ type: 'stop' });
   }
 
   function sendConfirmReply(approved, confirmId) {
-    const payload = { type: 'confirm_reply', approved };
-    if (confirmId) payload.confirmId = confirmId;
+    const payload = { type: 'confirm_reply', approved, ...(confirmId ? {confirmId} : {}) };
     send(payload);
   }
 
@@ -595,6 +651,8 @@ export const ChatWebSocket = (() => {
   }
 
   function disconnect() {
+    clearSubscription();
+    clearTimeout(wsConnectTimeout);
     stopSyncPolling();
     if (wsHeartbeatTimer) { clearInterval(wsHeartbeatTimer); wsHeartbeatTimer = null; }
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
@@ -605,14 +663,14 @@ export const ChatWebSocket = (() => {
   }
 
   function isConnected() {
-    return !!(chatWs && chatWs.readyState === WebSocket.OPEN);
+    return !!(serverId && chatWs && chatWs.readyState === WebSocket.OPEN);
   }
 
   function setProcessing(v, sessionId) {
     processingBySession[sessionId || getViewportSessionId()] = !!v;
   }
 
-  function isProcessing(sessionId) {
+  function isProcessing(sessionId?: string) {
     return !!processingBySession[sessionId || getViewportSessionId()];
   }
 
@@ -621,6 +679,15 @@ export const ChatWebSocket = (() => {
   }
 
   return {
+    isOutboxFull: () => outbox.full(),
+    deliveryState: () => outbox.snapshot(getViewportSessionId() || 'default'),
+    recoverUncertain() {
+      const sid = getViewportSessionId() || 'default';
+      const item = outbox.takeUncertain(sid);
+      if (item && !outbox.count(sid)) processingBySession[sid] = false;
+      flushQueuedMessages();
+      return item;
+    },
     connect,
     disconnect,
     send,
@@ -634,6 +701,7 @@ export const ChatWebSocket = (() => {
     on,
     off,
     isConnected,
+    isSubscribedTo: (id: string) => isConnected() && !switching && subscribed === id,
     isProcessing,
     setProcessing,
     startSyncPolling,

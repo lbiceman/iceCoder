@@ -96,9 +96,8 @@ export function resolveShellMandatoryConfirm(
     sessionId: string;
     workspaceRoot?: string;
     lockedWorkspaceRoot?: string;
-    /** 为 true 时跳过黑名单确认和工作区外写入确认。硬拦截不受影响。 */
+    /** 为 true 时跳过破坏性操作确认和工作区外写入确认。硬拦截不受影响。 */
     skipPermissionChecks?: boolean;
-    configPath?: string;
   },
 ): ShellMandatoryConfirmDecision {
   const command = extractShellCollabCommandFromToolCall(tc);
@@ -108,8 +107,6 @@ export function resolveShellMandatoryConfirm(
 
   const sandbox = analyzeShellSandbox(command, {
     workDir: options.workspaceRoot,
-    configPath: options.configPath,
-    includeBlacklist: false,
   });
   if (sandbox.blocked) {
     return {
@@ -123,7 +120,7 @@ export function resolveShellMandatoryConfirm(
     return { required: false };
   }
 
-  const risk = classifyShellCollabCommandRisk(command, { configPath: options.configPath })
+  const risk = classifyShellCollabCommandRisk(command)
     ?? outsideWorkspaceWriteRisk(command, options);
   if (!risk) {
     return { required: false };

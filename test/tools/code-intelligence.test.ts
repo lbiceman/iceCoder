@@ -56,6 +56,7 @@ describe('code_intelligence on a real TypeScript project', () => {
       'const c = rpc.createMessageConnection(process.stdin, process.stdout);',
       'c.onRequest("initialize", () => ({ capabilities: {} }));',
       'const range = { start: {line: 2, character: 3} };',
+      'c.onRequest("textDocument/documentSymbol", () => [{name:"Parent",range,children:[{name:"Sum",range},{name:"Other",range}]}]);',
       'c.onNotification("textDocument/didOpen", ({textDocument}) => {',
       ' c.sendNotification("textDocument/publishDiagnostics", {uri:textDocument.uri, diagnostics:[{message:"mismatch",range}]});',
       '});',
@@ -71,6 +72,9 @@ describe('code_intelligence on a real TypeScript project', () => {
       expect((await inspectCode(root, { path: 'sum.py', action: 'definition', line: 1, column: 1 })).rows)
         .toEqual(['sum.py:3:4']);
       expect((await inspectCode(root, { path: 'sum.py', action: 'diagnostics' })).rows).toEqual(['sum.py:3:4 mismatch']);
+      const symbols = await inspectCode(root, { path:'sum.py', action:'symbols', query:'sum' });
+      expect(symbols.rows).toEqual(['sum.py:3:4 Sum']);
+      expect(symbols.project).toContain('document only');
       process.env.ICE_LSP_SERVERS = JSON.stringify({ python: [process.execPath, '-e', 'process.exit(1)'] });
       await expect(inspectCode(root, { path: 'sum.py', action: 'diagnostics' })).rejects.toThrow();
     } finally {

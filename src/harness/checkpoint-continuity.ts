@@ -1,9 +1,7 @@
-import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { UnifiedMessage } from '../llm/types.js';
 import type { ProjectCheckpointV3 } from '../types/runtime-checkpoint.js';
-import { inputDigest, receiptOf, type InputStamp } from './verified-inputs.js';
+import { scanInputs, receiptOf, createFileDigester, type InputStamp } from './verified-inputs.js';
 
 interface Continuity {
   root: string;
@@ -21,25 +19,8 @@ export function continuityOf(project: ProjectCheckpointV3): Continuity | undefin
 }
 
 export function sameWorkspace(project: ProjectCheckpointV3, root: string): boolean {
-  const stored = continuityOf(project);
-  return !stored || !path.relative(stored.root, root);
-}
-
-// Never follow a path out of the workspace or read an unbounded binary file during a save.
-async function digest(root: string, file: string): Promise<string> {
-  const target = path.resolve(root, file);
-  const rel = path.relative(root, target);
-  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return '?';
-  try {
-    const real = await fs.realpath(target);
-    if (path.relative(target, real)) return '?';
-    const stat = await fs.stat(real, { bigint: true });
-    if (!stat.isFile()) return '?';
-    if (stat.size > 512n * 1024n) return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
-    return createHash('sha256').update(await fs.readFile(real)).digest('hex');
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : '?';
-  }
+  const stored = continuityOf(project)?.root || project.workspace?.root;
+  return !stored || !path.relative(stored, root);
 }
 
 export async function bindContinuity(project: ProjectCheckpointV3, root: string, pending: string[], previous?: ProjectCheckpointV3 | null, checkpointPath?:string) {
@@ -49,25 +30,26 @@ export async function bindContinuity(project: ProjectCheckpointV3, root: string,
   project.extensions.continuity = data;
   delete project.extensions.recoveredPrevious;
   const task = project.execution.taskState;
-  const state = project.completion.verificationState;
   const receipt = receiptOf(project);
   if (receipt) {
     // Never rebase an old receipt on a newer working copy just because the chat autosaved.
     const reused = previous && receiptOf(previous) === receipt;
     const checkpoint = checkpointPath ? path.relative(data.root,checkpointPath) : undefined;
-    data.inputs = { receipt, checkpoint, digest: reused
-      ? (old?.inputs?.receipt === receipt ? old.inputs.digest : null)
-      : await inputDigest(data.root,checkpoint) };
+    data.inputs = reused
+      ? (old?.inputs?.receipt === receipt ? old.inputs : { receipt, checkpoint, digest:null, reason:'missing baseline' })
+      : { receipt, checkpoint, ...await scanInputs(data.root,checkpoint) };
   }
-  if (!state?.lastResult && !state?.commandProgress?.length && !task.filesChanged.length) return;
+  if (!task.filesRead.length && !task.filesChanged.length) return;
+  const digest = createFileDigester(data.root);
   const files = [...new Set([...task.filesChanged, ...task.filesRead])];
   const selected = files.slice(0, 64);
   data.incomplete = files.length > selected.length;
   data.files = [];
   for (let i = 0; i < selected.length; i += 8) {
     data.files.push(...await Promise.all(selected.slice(i, i + 8).map(async file =>
-      [file, await digest(data.root, file)] as [string, string])));
+      [file, await digest(file)] as [string, string])));
   }
+  if (data.files.some(([, hash]) => hash === '?')) data.incomplete = true;
 }
 
 /** Return a bounded recovery note for the next model call. Never re-submit saved calls. */
@@ -77,23 +59,31 @@ export async function inspectContinuity(project: ProjectCheckpointV3, messages: 
   if (project.extensions.recoveredPrevious === true) {
     lines.push('Recovered the previous checkpoint after corruption. Inspect newer workspace changes before continuing.');
   }
-  if (data?.pending.length) {
-    lines.push('Interrupted before durable results for: ' + data.pending.slice(0, 20).join(', ')
+  const interrupted = (data?.pending ?? []).slice(0, 20).map(name => name.slice(0, 100).replace(/[^a-zA-Z0-9_.:-]/g, '_'));
+  if (interrupted.length) {
+    lines.push('Interrupted before durable results for: ' + interrupted.join(', ')
       + '. Effects unknown. Check files, processes and external receipts before retrying. Never automatically repeat a side effect.');
   }
   if (data?.incomplete) lines.push('The workspace snapshot was partial. Verify current changes again.');
   const receipt = receiptOf(project);
-  if (receipt && (!data?.inputs?.digest || data.inputs.receipt !== receipt
-    || data.inputs.digest !== await inputDigest(data.root,data.inputs.checkpoint))) {
+  if (receipt && (!data?.inputs?.digest || data.inputs.receipt !== receipt)) {
     lines.push('Verification inputs changed or coverage is incomplete. Re-run verification before relying on previous results.');
+    if (typeof data?.inputs?.reason === 'string') lines.push('Incomplete baseline: ' + data.inputs.reason.slice(0,80));
+  } else if (receipt && data?.inputs) {
+    const current = await scanInputs(data.root,data.inputs.checkpoint);
+    if (current.digest !== data.inputs.digest) {
+      lines.push('Verification inputs changed or coverage is incomplete. Re-run verification before relying on previous results.');
+      lines.push(current.reason ? 'Coverage: ' + current.reason : 'Workspace content or Git state changed.');
+    }
   }
   if (data?.files) {
+    const digest = createFileDigester(data.root);
     const files = Array.isArray(data.files) ? data.files.slice(0, 64) : [];
     const stale = [];
     for (const row of files) {
       if (!Array.isArray(row) || typeof row[0] !== 'string' || typeof row[1] !== 'string') {
         stale.push('unknown');
-      } else if (row[1] === '?' || await digest(data.root, row[0]) !== row[1]) stale.push(row[0]);
+      } else if (row[1] === '?' || await digest(row[0]) !== row[1]) stale.push(row[0]);
     }
     if (stale.length) lines.push('Changed or unverifiable since checkpoint. Re-read and verify: ' + stale.slice(0, 12).join(', ').slice(0, 1000));
   }
@@ -111,5 +101,5 @@ export async function inspectContinuity(project: ProjectCheckpointV3, messages: 
       }));
     }
   }
-  return { invalidate, note: lines.join('\n').replaceAll('<', '&lt;').replaceAll('>', '&gt;') };
+  return { invalidate, interrupted, note: lines.join('\n').replaceAll('<', '&lt;').replaceAll('>', '&gt;') };
 }

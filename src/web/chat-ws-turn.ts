@@ -280,7 +280,9 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   };
 
   await rebindBgTaskPusher(runSessionId);
-  const llmAdapter = orchestrator.getLLMAdapter();
+  const liveAdapter = orchestrator.getLLMAdapter();
+  const llmAdapter = liveAdapter.snapshotForTurn?.() ?? liveAdapter;
+  const pinnedModel = llmAdapter.getTurnModel?.();
   let toolDefs = toolRegistry.getDefinitions();
 
   const { text: resolvedMessage, filePaths, imageUrls } = resolveFileReferences(message);
@@ -293,7 +295,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   }
   harnessMessageText = skillRegistry.applyCreationGuideIfNeeded(harnessMessageText, resolvedMessage);
 
-  const supportsVision = await resolveDefaultSupportsVision(MAIN_CONFIG_PATH);
+  const supportsVision = pinnedModel?.supportsVision ?? await resolveDefaultSupportsVision(MAIN_CONFIG_PATH);
 
   const apiImageUrls = inlineImages.filter(isSessionImageApiUrl);
   const rawDataUrls = inlineImages.filter((img) => !isSessionImageApiUrl(img));
@@ -475,7 +477,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   const skipPermissionChecks = await readSkipPermissionChecksFromMainConfig(MAIN_CONFIG_PATH);
   const enableSubAgents = await readEnableSubAgentsFromMainConfig(MAIN_CONFIG_PATH);
   const verificationExemptDirs = await readVerificationExemptDirsFromMainConfig(MAIN_CONFIG_PATH);
-  const modelMeta = await resolveDefaultChatModelMeta(MAIN_CONFIG_PATH);
+  const modelMeta = pinnedModel ?? await resolveDefaultChatModelMeta(MAIN_CONFIG_PATH);
   const usedModel = typeof modelMeta?.modelName === 'string' ? modelMeta.modelName.trim() : '';
 
   const workspaceMessage = stripReferencePathLinesForWorkspaceLock(message, explicitReferencePaths);
@@ -611,7 +613,8 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
         ? undefined
         : await loadMemoryPrompt(
             { memoryDir: MEMORY_DIR },
-            { readOnly: runtimeToolsDisabled },
+            { readOnly: runtimeToolsDisabled, workspaceRoot: effectiveWorkspace,
+              canRemember: toolDefs.some(t => t.name === 'remember_project') },
           ) ?? undefined,
       ...harnessDynamic,
       ...(Object.keys(mergedSystemContext).length > 0 ? { systemContext: mergedSystemContext } : {}),

@@ -1,6 +1,10 @@
+import { withStoreClaim } from '../../core/process-claims.js';
+import { beginWorkspaceOperation } from '../../core/workspace-coordinator.js';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
 import { reviewOrigin, reviewStatus } from './git-review.js';
 import type { Delivery } from '../../types/github-delivery.js';
 
@@ -55,6 +59,40 @@ export function githubApi(signal?:AbortSignal):GitHubApi {
   };
 }
 
+/** Pin every page to the same commit. A moving or duplicated page must never
+ * turn a partially observed build green. Bound latency and data volume. */
+async function checkPages(api: GitHubApi, url: string, key: 'check_runs' | 'statuses', head: string) {
+  const first = obj(await api(url));
+  const rows = items(first[key]);
+  const total = typeof first.total_count === 'number' ? first.total_count : -1;
+  const identity = (r: Fields) => key === 'check_runs'
+    ? (r.id == null ? '' : String(r.id)) : str(r.context).trim().toLowerCase();
+  const seen = new Set(rows.map(identity));
+  const partial = () => ({...first, total_count: -1, [key]: rows});
+  if (seen.size !== rows.length || !Number.isSafeInteger(total) || total < rows.length) return partial();
+  if (total === rows.length) return first;
+  if (seen.has('')) return partial();
+  const firstPage = JSON.stringify(rows.map(r => [identity(r),r.head_sha,r.status,r.state,r.conclusion]));
+  for (let page = 2; page <= 10 && rows.length < total; page++) {
+    const part = obj(await api(url + '&page=' + page));
+    if (part.total_count !== total || (key === 'statuses' && part.sha !== head)) return partial();
+    const batch = items(part[key]);
+    if (!batch.length) return partial();
+    for (const row of batch) {
+      const id = identity(row);
+      if (!id || seen.has(id)) return partial();
+      seen.add(id);
+      rows.push(row);
+    }
+  }
+  if (total !== rows.length) return partial();
+  // Check that the front of a paginated result did not move as jobs completed.
+  const again = obj(await api(url));
+  if (again.total_count !== total || (key === 'statuses' && again.sha !== head) ||
+      firstPage !== JSON.stringify(items(again[key]).map(r => [identity(r),r.head_sha,r.status,r.state,r.conclusion]))) return partial();
+  return {...first, [key]:rows};
+}
+
 export function summarizeChecks(runs:unknown, statuses:unknown, head:string) {
   const checks=obj(runs), legacy=obj(statuses);
   const list=items(checks.check_runs);
@@ -66,11 +104,68 @@ export function summarizeChecks(runs:unknown, statuses:unknown, head:string) {
       summary:str(obj(r.output).title).slice(0,220)})),
     ...contexts.map(r=>({name:str(r.context),state:str(r.state),summary:str(r.description).slice(0,220)})),
   ];
-  const failed=details.some(row=>['failure','error','cancelled','timed_out','action_required','startup_failure','stale'].includes(row.state));
+  const failed=legacy.state==='failure' || legacy.state==='error'
+    || details.some(row=>['failure','error','cancelled','timed_out','action_required','startup_failure','stale'].includes(row.state));
   const good=details.every(row=>['success','neutral','skipped'].includes(row.state));
+  // A pending aggregate with no status contexts is common for Checks-only
+  // repositories. With contexts it blocks success even if one page is stale.
+  const aggregate = contexts.length ? legacy.state : undefined;
   const state=failed?'failure':!complete||!details.length?'unknown'
+    : aggregate==='pending' ? 'pending'
+    : aggregate!=null && aggregate!=='success' ? 'unknown'
     : good ? details.some(row=>row.state==='success')?'success':'unknown' : 'pending';
   return {state,complete,details};
+}
+
+/** Reviews are a movable list. Keep the newest entries and flag a shifted or truncated page. */
+async function reviewPages(api: GitHubApi, url: string, head: string) {
+  const seen = new Set<string>();
+  const comments: Delivery['comments'] = [];
+  let commentsPartial = false;
+  for (let page = 1; page <= 5; page++) {
+    let batch: Fields[];
+    try {
+      batch = items(await api(url + '?sort=created&direction=desc&per_page=100&page=' + page));
+    } catch {
+      commentsPartial = true;
+      break;
+    }
+    for (const row of batch) {
+      const id = String(row.id ?? '');
+      if (id && seen.has(id)) { commentsPartial = true; continue; }
+      if (id) seen.add(id);
+      comments.push({ path: str(row.path).slice(0, 500), line: Number(row.line) || null,
+        text: str(row.body).slice(0, 600), current: row.commit_id === head });
+    }
+    if (batch.length < 100) break;
+    if (page === 5) commentsPartial = true;
+  }
+  return { comments, commentsPartial };
+}
+
+/** Diagnostic excerpts are optional, untrusted and never count toward a CI pass. */
+async function failedAnnotations(api: GitHubApi, repoPath: string, runs: unknown, head: string) {
+  const failed = items(obj(runs).check_runs).filter(row => row.head_sha === head &&
+    row.status === 'completed' && !['success','skipped','neutral'].includes(str(row.conclusion)) &&
+    Number(obj(row.output).annotations_count) > 0);
+  let annotationsPartial = failed.length > 4;
+  const groups = await Promise.all(failed.slice(0, 4).map(async row => {
+    try {
+      if (!Number.isSafeInteger(row.id) || Number(row.id) < 1) throw Error('invalid check id');
+      const batch = items(await api(repoPath + '/check-runs/' + row.id + '/annotations?per_page=50'));
+      const failures = batch.filter(a => a.annotation_level === 'failure');
+      const selected = (failures.length ? failures : batch).slice(0, 5);
+      if (Number(obj(row.output).annotations_count) > selected.length) annotationsPartial = true;
+      return selected.map(a => ({
+        check: str(row.name).slice(0, 100), path: str(a.path).slice(0, 400),
+        line: Number(a.start_line) || null, message: str(a.message).slice(0, 420),
+      }));
+    } catch {
+      annotationsPartial = true;
+      return [];
+    }
+  }));
+  return { annotations: groups.flat(), annotationsPartial };
 }
 
 export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promise<Delivery> {
@@ -101,42 +196,75 @@ export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promis
     error('PR 正在更新，请刷新后重试。');
   }
   const [runs,statuses,feedback] = await Promise.all([
-    api(path+'/commits/'+pushed+'/check-runs?per_page=100'),
-    api(path+'/commits/'+pushed+'/status?per_page=100'),
-    current?api(path+'/pulls/'+number+'/comments?sort=created&direction=desc&per_page=20'):[],
+    checkPages(api,path+'/commits/'+pushed+'/check-runs?per_page=100','check_runs',pushed),
+    checkPages(api,path+'/commits/'+pushed+'/status?per_page=100','statuses',pushed),
+    current ? reviewPages(api, path+'/pulls/'+number+'/comments', pushed) : { comments: [] },
   ]);
   const ci=summarizeChecks(runs,statuses,pushed);
-  const comments=items(feedback).map(r=>({path:str(r.path),line:Number(r.line)||null,
-    text:str(r.body).slice(0,600),current:r.commit_id===pushed}));
-  const [latest,origin,tip] = await Promise.all([reviewStatus(root),reviewOrigin(root),branchInfo(branch)]);
-  if (latest.revision!==status.revision || origin!==repo || obj(tip.commit).sha!==pushed) {
+  const diagnostics = ci.state === 'failure' ? await failedAnnotations(api, path, runs, pushed) : {};
+  const [latest,origin,tip,baseTip] = await Promise.all([reviewStatus(root),reviewOrigin(root),branchInfo(branch),branchInfo(base)]);
+  if (latest.revision!==status.revision || origin!==repo || obj(tip.commit).sha!==pushed || obj(baseTip.commit).sha!==baseHead) {
     error('检查期间分支已更新，请刷新。');
   }
   const pr=current?{number:Number(number),title:str(current.title),url:'https://github.com/'+repo+'/pull/'+number,
     draft:current.draft===true}:null;
   const version=createHash('sha256').update(JSON.stringify([status.revision,repo,base,baseHead,pushed,number])).digest('hex');
-  return {version,repo,head,branch,pushed,base,baseHead,pr,ci,comments,dirty:latest.files.length>0,
+  return {version,repo,head,branch,pushed,base,baseHead,pr,ci,...feedback,...diagnostics,dirty:latest.files.length>0,
     matchesHead:head===pushed, verified:head===pushed && !latest.files.length && ci.state==='success'};
 }
 
-const creating=new Set<string>();
-export async function createDraft(root:string, request:{version:string;title:string;body:string}, api:GitHubApi=githubApi()) {
+export async function createDraft(root:string, request:{version:string;title:string;body:string}, api:GitHubApi=githubApi(), sessionId?:string) {
   if (typeof request.title!=='string' || !request.title.trim() || request.title.length>200
       || typeof request.body!=='string' || request.body.length>30000) error('请填写合适的 PR 标题和说明。');
-  if (creating.has(root)) error('已在创建 PR。');
-  creating.add(root);
+  const release = beginWorkspaceOperation(root, '创建草稿 PR', sessionId);
   try {
     const view=await readDelivery(root,api);
     if (view.version!==request.version || view.pr || !view.matchesHead || view.dirty || view.head===view.baseHead) {
       error('请确认改动已提交并推送，且没有现有 PR，然后刷新。');
     }
+    // Survive a lost receipt or service restart. Never store PR text, credentials
+    // or the repository path. All worktrees targeting this same PR share a key.
+    const key = createHash('sha256').update(JSON.stringify([homedir(),view.repo.toLowerCase(),
+      view.branch,view.head,view.base])).digest('hex');
+    const marker = path.join(tmpdir(),'icecoder-pr-' + key + '.pending');
+    await withStoreClaim(marker, async () => {
+      const pending = await fs.lstat(marker).catch((err: NodeJS.ErrnoException) => {
+        if (err.code !== 'ENOENT') throw err;
+        return undefined;
+      });
+      if (pending) {
+        if (!pending.isFile() || Date.now() - pending.mtimeMs < 120000) {
+          error('近期已提交同一草稿请求，请先在 GitHub 核实，等待两分钟后再刷新。');
+        }
+        await fs.unlink(marker);
+      }
+      await fs.writeFile(marker, '', {flag:'wx',mode:0o600});
+    });
     let result:Fields;
     try {
       result=obj(await api('/repos/'+view.repo+'/pulls',{title:request.title.trim(),body:request.body,head:view.branch,base:view.base,draft:true}));
-    } catch { throw new Error('未确认创建结果。请先刷新并检查 GitHub，避免重复创建。'); }
-    if (!Number.isSafeInteger(result.number) || obj(result.head).sha!==view.head || obj(result.base).ref!==view.base) {
-      error('请到 GitHub 核实已创建的 PR 和提交，不要重复提交。');
+      const src=obj(result.head), dst=obj(result.base);
+      if (!Number.isSafeInteger(result.number) || Number(result.number)<1 ||
+          src.sha!==view.head || src.ref!==view.branch || !same(obj(src.repo).full_name,view.repo) ||
+          dst.ref!==view.base || (dst.sha!=null && dst.sha!==view.baseHead) ||
+          (dst.repo!=null && !same(obj(dst.repo).full_name,view.repo)) || result.draft===false ||
+          result.state==='closed') throw Error('Incomplete PR receipt');
+    } catch {
+      // A timeout can arrive after GitHub has accepted the write. Reconcile
+      // with one read, never replay the POST or trust a same-title PR alone.
+      const query=new URLSearchParams({head:view.repo.split('/')[0]+':'+view.branch,state:'open',per_page:'100'});
+      const matches=await api('/repos/'+view.repo+'/pulls?'+query).then(items).catch(()=>[]);
+      const pr=matches.length===1 ? matches[0] : undefined;
+      if (pr && pr.draft===true && (pr.state==null || pr.state==='open')
+          && Number.isSafeInteger(pr.number) && Number(pr.number)>0 &&
+          pr.title===request.title.trim() && (pr.body??'')===request.body &&
+          obj(pr.head).sha===view.head && obj(pr.head).ref===view.branch &&
+          same(obj(obj(pr.head).repo).full_name,view.repo) && obj(pr.base).ref===view.base &&
+          obj(pr.base).sha===view.baseHead && same(obj(obj(pr.base).repo).full_name,view.repo)) {
+        return {number:Number(pr.number),head:view.head,reconciled:true};
+      }
+      throw new Error('未确认创建结果。请先刷新并检查 GitHub，避免重复创建。');
     }
     return {number:Number(result.number),head:view.head};
-  } finally { creating.delete(root); }
+  } finally { release(); }
 }

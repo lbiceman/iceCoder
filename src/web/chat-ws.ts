@@ -14,6 +14,8 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'http';
 import { URL } from 'url';
+import { loadSessionIndex } from './session-index-store.js';
+import { isSafeSessionId } from './session-id-guard.js';
 import { getSession, markSessionConnected } from './routes/remote.js';
 import { readFirstSessionIdFromIndex, registerSessionListLiveSync } from './routes/sessions.js';
 import type { Orchestrator } from '../core/orchestrator.js';
@@ -48,6 +50,7 @@ import {
 import { detachBgTaskPusher, rebindBgTaskPusher, unwireBgTasksDiskSync, buildBgTasksForSession } from './chat-ws-bg-tasks.js';
 import { clearAllConfirms, purgeSessionConfirms, replayPendingConfirmsToWs } from './chat-ws-confirm.js';
 import { createInboundMessageHandler } from './chat-ws-inbound.js';
+import { deliveryServerId } from './chat-delivery.js';
 import { notifyTaskQueueUpdated } from './chat-ws-loop.js';
 import {
   buildConnectedPayloadExtras,
@@ -183,93 +186,109 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
   });
 
   wss.on('connection', async (ws: WebSocket, request) => {
-    await ensureActiveSessionBootstrapped();
-
-    let isRemote = false;
+    // Older clients may send during bootstrap. Apply stream backpressure until
+    // the subscription and inbound listener exist instead of dropping frames.
+    ws.pause();
+    ws.on('error', err => console.debug('[chat-ws] WebSocket 连接错误:', err.message));
     try {
-      const reqUrl = new URL(request.url || '', 'http://localhost');
-      isRemote = Boolean(reqUrl.searchParams.get('token'));
-    } catch (err) {
-      console.warn('[chat-ws] remote session detect skipped:', err);
-    }
+      await ensureActiveSessionBootstrapped();
 
-    // 扫码连接只订阅列表第一项，不改进程级聚焦，避免打断 PC 正在看的会话流式。
-    const subscribeSid = isRemote
-      ? await readFirstSessionIdFromIndex()
-      : getActiveSessionId();
+      let isRemote = false;
+      let resume: string | null = null;
+      try {
+        const reqUrl = new URL(request.url || '', 'http://localhost');
+        const token = reqUrl.searchParams.get('token');
+        isRemote = Boolean(token);
+        const remote = token ? getSession(token) : undefined;
+        if (token && !remote) { ws.close(1008, 'Remote link expired'); return; }
+        resume = reqUrl.searchParams.get('resume') || remote?.chatSessionId || null;
+      } catch (err) {
+        console.warn('[chat-ws] remote session detect skipped:', err);
+      }
 
-    addChatClient(ws);
-    subscribeWsToSession(ws, subscribeSid);
-    void rebindBgTaskPusher(subscribeSid).catch(() => {});
-    startChatRuntimePrewarm();
-    ws.once('close', () => {
-      removeChatClient(ws);
-      unsubscribeWsFromAll(ws);
-    });
+      // 手机只订阅目标会话，不改变桌面聚焦。旧链接仍可回退至列表第一项。
+      const canResume = resume && isSafeSessionId(resume) && !isSessionTombstoned(resume)
+        && (await loadSessionIndex()).some(s => s.id === resume);
+      const subscribeSid = canResume && resume ? resume : isRemote
+        ? await readFirstSessionIdFromIndex()
+        : getActiveSessionId();
 
-    const features = { executionPlan: true };
-    const sid = getSubscribedSessionId(ws) || subscribeSid;
-    const runningTurn = snapshotRunningTurn(sid);
-    const runtimeExtras = await buildConnectedPayloadExtras(sid);
-    const bgTasks = await buildBgTasksForSession(sid);
-    const [shellCollabExtras, agentModeExtras] = await Promise.all([
-      buildShellCollabWsExtras(sid),
-      buildAgentModeWsExtras(sid),
-    ]);
-    const mcpReadySnapshot = getMcpReadySnapshot();
-    const tunnelReadySnapshot = getTunnelReadySnapshot();
-    const sessionRunStates = buildSessionRunStatesSnapshot();
-    try {
-      const [meta, workspace] = await Promise.all([
-        resolveDefaultChatModelMeta(),
-        resolveSessionWorkspacePayload(sid),
+      if (ws.readyState !== WebSocket.OPEN) return;
+      addChatClient(ws);
+      subscribeWsToSession(ws, subscribeSid);
+      void rebindBgTaskPusher(subscribeSid).catch(() => {});
+      startChatRuntimePrewarm();
+      ws.once('close', () => {
+        removeChatClient(ws);
+        unsubscribeWsFromAll(ws);
+      });
+
+      const features = { executionPlan: true, deliveryServerId,
+        ...(resume && !canResume ? { resumeUnavailable:true } : {}) };
+      const sid = getSubscribedSessionId(ws) || subscribeSid;
+      const runningTurn = snapshotRunningTurn(sid);
+      const runtimeExtras = await buildConnectedPayloadExtras(sid);
+      const bgTasks = await buildBgTasksForSession(sid);
+      const [shellCollabExtras, agentModeExtras] = await Promise.all([
+        buildShellCollabWsExtras(sid),
+        buildAgentModeWsExtras(sid),
       ]);
-      sendJSON(ws, {
-        type: 'connected',
-        message: '连接成功',
-        features,
-        activeSessionId: sid,
-        sessionRunStates,
-        ...(meta ? { modelContext: meta } : {}),
-        ...workspace,
-        ...shellCollabExtras,
-        ...agentModeExtras,
-        ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
-        ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
-        ...(runningTurn ? { runningTurn } : {}),
-        bgTasks,
-        ...runtimeExtras,
-      });
-    } catch {
-      sendJSON(ws, {
-        type: 'connected',
-        message: '连接成功',
-        features,
-        activeSessionId: sid,
-        sessionRunStates,
-        workspaceRoot: DEFAULT_WORK_DIR,
-        defaultWorkDir: DEFAULT_WORK_DIR,
-        ...shellCollabExtras,
-        ...agentModeExtras,
-        ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
-        ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
-        ...(runningTurn ? { runningTurn } : {}),
-        bgTasks,
-        ...runtimeExtras,
-      });
-    }
-    if (runningTurn?.isProcessing) {
-      sendJSON(ws, { type: 'status', status: 'processing', sessionId: sid });
-    }
-    replayPendingConfirmsToWs(ws, sid);
+      const mcpReadySnapshot = getMcpReadySnapshot();
+      const tunnelReadySnapshot = getTunnelReadySnapshot();
+      const sessionRunStates = buildSessionRunStatesSnapshot();
+      try {
+        const [meta, workspace] = await Promise.all([
+          resolveDefaultChatModelMeta(),
+          resolveSessionWorkspacePayload(sid),
+        ]);
+        sendJSON(ws, {
+          type: 'connected',
+          message: '连接成功',
+          features,
+          activeSessionId: sid,
+          sessionRunStates,
+          ...(meta ? { modelContext: meta } : {}),
+          ...workspace,
+          ...shellCollabExtras,
+          ...agentModeExtras,
+          ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
+          ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
+          ...(runningTurn ? { runningTurn } : {}),
+          bgTasks,
+          ...runtimeExtras,
+        });
+      } catch {
+        sendJSON(ws, {
+          type: 'connected',
+          message: '连接成功',
+          features,
+          activeSessionId: sid,
+          sessionRunStates,
+          workspaceRoot: DEFAULT_WORK_DIR,
+          defaultWorkDir: DEFAULT_WORK_DIR,
+          ...shellCollabExtras,
+          ...agentModeExtras,
+          ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
+          ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
+          ...(runningTurn ? { runningTurn } : {}),
+          bgTasks,
+          ...runtimeExtras,
+        });
+      }
+      if (runningTurn?.isProcessing) {
+        sendJSON(ws, { type: 'status', status: 'processing', sessionId: sid });
+      }
+      replayPendingConfirmsToWs(ws, sid);
 
-    ws.on('message', (data) => {
-      void inbound(ws, data);
-    });
-
-    ws.on('error', (err) => {
-      console.debug('[chat-ws] WebSocket 连接错误:', err instanceof Error ? err.message : err);
-    });
+      ws.on('message', (data) => {
+        void inbound(ws, data);
+      });
+    } catch (error) {
+      console.warn('[chat-ws] 会话初始化失败', error);
+      ws.close(1011, 'Initialization failed');
+    } finally {
+      ws.resume();
+    }
   });
 }
 

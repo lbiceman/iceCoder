@@ -344,6 +344,8 @@ function formatReport(report: {
     `- compaction_recovery_success_rate: ${roundMetric(report.metrics.compaction_recovery_success_rate)}`,
     `- prompt_cache_hit_rate: ${roundMetric(report.metrics.prompt_cache_hit_rate)}`,
     '',
+    'LLM calls and tokens include child agents. Rounds and tool counts refer to the parent.',
+    '',
     '| case | result | rounds | LLM calls | tools | failed | blocked | writes | max same-file writes | run_command | tokens | seconds | stop |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |',
     ...report.results.map(result => {

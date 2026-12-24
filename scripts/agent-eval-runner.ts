@@ -16,6 +16,7 @@ import { runtimeTelemetryFile, type RuntimeTelemetryEvent } from '../src/harness
 import { initializeToolSystem } from '../src/tools/index.js';
 import type { LLMResponse } from '../src/llm/types.js';
 import type { AgentEvalCase, AgentEvalScriptedTurn } from './agent-eval-cases.js';
+import { createEvalUsageMeter, type EvalUsage } from './agent-eval-usage.js';
 
 export interface EvalMetrics {
   task_success_rate: number;
@@ -35,14 +36,17 @@ export interface EvalMetrics {
 /** 单个 case 的行为读数：轮次、工具、写同一文件次数、跑命令次数、token、耗时。 */
 export interface CaseStats {
   rounds: number;
+  /** 包括主循环、旁路和子 Agent。轮次与工具行为仍只统计主 Agent。 */
   llmCalls: number;
+  childLlmCalls?: number;
+  childTokens?: number;
   toolCalls: number;
   failedToolResults: number;
   policyBlocks: number;
   writeCalls: number;
   maxSameFileWrites: number;
   runCommands: number;
-  /** loopState 累计：输入 + 输出（含 stop 验证等主循环之外不再调用模型的部分） */
+  /** 所有模型响应的输入与输出之和，已包括 childTokens。 */
   totalTokens: number;
   inputTokens?: number;
   outputTokens?: number;
@@ -112,6 +116,7 @@ export async function runAgentEvalCase(
   const memoryDir = path.join(workspace, '.icecoder', 'memory-files');
   const initialFiles = new Map<string, string>();
   const events: HarnessStepEvent[] = [];
+  const meter = createEvalUsageMeter();
 
   try {
     await fs.mkdir(workspace, { recursive: true });
@@ -187,7 +192,7 @@ export async function runAgentEvalCase(
         messageId: `eval-${testCase.id}`,
         harnessFactory: (config, childExecutor) => new Harness(config, childExecutor),
         createLlm: () => ({
-          chat: parentChat ?? createChildScriptedChat(scripts),
+          chat: meter.wrap(parentChat ?? createChildScriptedChat(scripts), 'child'),
         }),
       });
     }
@@ -206,7 +211,7 @@ export async function runAgentEvalCase(
     const startedAt = Date.now();
     const result = await harness.run(
       buildPrompt(testCase),
-      chatFn,
+      meter.wrap(chatFn, 'parent'),
       event => events.push(event),
     );
     const durationMs = Date.now() - startedAt;
@@ -223,6 +228,7 @@ export async function runAgentEvalCase(
       judgeResults,
       sessionDir,
       scriptedParent: !options.chatFn,
+      usage: meter.snapshot(),
       durationMs,
     });
 
@@ -461,6 +467,7 @@ async function scoreCase(args: {
   judgeResults: JudgeCommandResult[];
   sessionDir: string;
   scriptedParent: boolean;
+  usage: EvalUsage;
   durationMs: number;
 }): Promise<CaseResult> {
   const { testCase, workspace, initialFiles, result, events, telemetry, judgeResults, sessionDir, scriptedParent } = args;
@@ -682,11 +689,11 @@ async function scoreCase(args: {
     repeat_failure_rate: repeatFailureRate(toolEvents),
     memory_interference_rate: memoryInterference,
     tokens_per_successful_task: taskSucceeded
-      ? result.loopState.totalInputTokens + result.loopState.totalOutputTokens
+      ? args.usage.totalTokens
       : summary?.tokensPerSuccessfulTask ?? 0,
     compaction_saved_tokens: compactionSavedTokens || summary?.compactionSavedTokens || 0,
     compaction_recovery_success_rate: compactionRecoverySucceeded ? 1 : 0,
-    prompt_cache_hit_rate: cacheHitRateFromResult(result),
+    prompt_cache_hit_rate: args.usage.inputTokens > 0 ? args.usage.cacheReadTokens / args.usage.inputTokens : 0,
   };
 
   return {
@@ -695,7 +702,7 @@ async function scoreCase(args: {
     passed: failures.length === 0,
     metrics,
     failures,
-    stats: { ...collectCaseStats(result, events, args.durationMs), toolResults },
+    stats: { ...collectCaseStats(result, events, args.durationMs, args.usage), toolResults },
     ...(testCase.subAgents ? {
       taskCallCount,
       agents: agentMetas.map(meta => ({
@@ -939,16 +946,12 @@ function collectToolResultStats(telemetry: RuntimeTelemetryEvent[]): ToolResultC
   return stats;
 }
 
-function collectCaseStats(result: HarnessResult, events: HarnessStepEvent[], durationMs: number): CaseStats {
+function collectCaseStats(result: HarnessResult, events: HarnessStepEvent[], durationMs: number, usage: EvalUsage): CaseStats {
   const mainToolResults = events.filter(event => event.type === 'tool_result' && !event.agentId);
   const writes = successfulWritesByPath(events);
-  const responseUsages = result.log
-    .filter(entry => entry.event === 'llm_response')
-    .map(entry => entry.data?.usage as { inputTokens?: number; cacheReadTokens?: number } | undefined)
-    .filter((usage): usage is { inputTokens?: number; cacheReadTokens?: number } => !!usage);
   return {
     rounds: result.loopState.currentRound,
-    llmCalls: result.log.filter(entry => entry.event === 'llm_call').length,
+    ...usage,
     toolCalls: result.loopState.totalToolCalls,
     failedToolResults: mainToolResults.filter(event => event.toolSuccess === false).length,
     policyBlocks: mainToolResults.filter(event => event.toolOutcome === 'policy_block').length,
@@ -957,11 +960,6 @@ function collectCaseStats(result: HarnessResult, events: HarnessStepEvent[], dur
     runCommands: events.filter(event =>
       event.type === 'tool_call' && event.toolName === 'run_command' && !event.agentId,
     ).length,
-    totalTokens: result.loopState.totalInputTokens + result.loopState.totalOutputTokens,
-    inputTokens: result.loopState.totalInputTokens,
-    outputTokens: result.loopState.totalOutputTokens,
-    cacheReadTokens: responseUsages.reduce((sum, usage) => sum + (usage.cacheReadTokens ?? 0), 0),
-    peakPromptTokens: Math.max(0, ...responseUsages.map(usage => usage.inputTokens ?? 0)),
     durationMs,
     stopReason: result.loopState.stopReason,
     completionStatus: result.completionStatus,
@@ -1061,14 +1059,4 @@ export function zeroMetrics(): EvalMetrics {
     compaction_recovery_success_rate: 0,
     prompt_cache_hit_rate: 0,
   };
-}
-
-function cacheHitRateFromResult(result: HarnessResult): number {
-  const usages = result.log
-    .filter(entry => entry.event === 'llm_response')
-    .map(entry => entry.data?.usage as { inputTokens?: number; cacheReadTokens?: number } | undefined)
-    .filter((usage): usage is { inputTokens?: number; cacheReadTokens?: number } => !!usage);
-  const input = usages.reduce((sum, usage) => sum + (usage.inputTokens ?? 0), 0);
-  const cache = usages.reduce((sum, usage) => sum + (usage.cacheReadTokens ?? 0), 0);
-  return input > 0 ? cache / input : 0;
 }

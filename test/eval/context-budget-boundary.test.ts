@@ -3,6 +3,9 @@
  * 不超过「窗口 − 输出预留」。脚本驱动 LLM，不打真实 API。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 
 import { Harness } from '../../src/harness/harness.js';
 import type { ChatFunction, HarnessConfig } from '../../src/harness/types.js';
@@ -16,6 +19,14 @@ import { queueAlsoNote, resetPendingNotesForTests } from '../../src/session/pend
 const WINDOW = 40_000;
 const MAX_OUTPUT = 8_000;
 const LIMIT = WINDOW - MAX_OUTPUT;
+
+// The synthetic commands have no project inputs. Keep command snapshots and memory
+// independent of the developer's repository and its current size.
+let workspaceRoot: string;
+beforeEach(async () => { workspaceRoot = await mkdtemp(path.join(tmpdir(), 'ice-context-budget-')); });
+afterEach(async () => {
+  if (workspaceRoot) await rm(workspaceRoot, {recursive:true, force:true, maxRetries:5});
+});
 
 function makeTool(name: string): ToolDefinition {
   return { name, description: `eval ${name}`, parameters: { type: 'object', properties: {} } };
@@ -36,7 +47,8 @@ function config(tools: ToolDefinition[], maxRounds = 20): HarnessConfig {
     loop: { maxRounds, maxOutputTokens: MAX_OUTPUT },
     compactionThreshold: 9999,
     compactionTokenThreshold: 999_999,
-    memoryDir: '__test_nonexistent_memory_dir__',
+    workspaceRoot,
+    memoryDir: path.join(workspaceRoot, 'memory'),
     skipPermissionChecks: true,
   };
 }

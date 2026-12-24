@@ -218,6 +218,8 @@ export interface RetryConfig {
  * LLM 适配器统一接口，所有智能体通过此接口与 LLM 交互。
  */
 export interface LLMAdapterInterface {
+  snapshotForTurn?(): LLMAdapterInterface;
+  getTurnModel?(): import('../config/chat-model-meta.js').TurnModel | undefined;
   chat(messages: UnifiedMessage[], options?: LLMOptions): Promise<LLMResponse>;
   stream(messages: UnifiedMessage[], callback: StreamCallback, options?: LLMOptions): Promise<LLMResponse>;
   countTokens(text: string): Promise<number>;

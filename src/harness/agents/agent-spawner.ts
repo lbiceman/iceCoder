@@ -11,6 +11,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { runWithParentLeases } from './parent-write.js';
 
 import type { ToolCall, UnifiedMessage } from '../../llm/types.js';
 import { ToolExecutor } from '../../tools/tool-executor.js';
@@ -133,7 +134,7 @@ export interface AgentSpawnerOptions {
   allowBackground?: boolean;
   maxConcurrent?: number;
   maxPerRun?: number;
-  /** 缺省为本 spawner 独有的租约表（会话级，不跨会话共享）。 */
+  /** 各 spawner 独立释放自己的租约。同一进程内，指向同一物理文件的写入会互斥。 */
   leaseRegistry?: WriteLeaseRegistry;
   /** 卡片进度推送节流（毫秒） */
   updateThrottleMs?: number;
@@ -376,7 +377,7 @@ export class AgentSpawner {
   constructor(private options: AgentSpawnerOptions) {
     this.semaphore = new Semaphore(Math.max(1, options.maxConcurrent ?? agentConfig.maxConcurrent));
     this.maxPerRun = Math.max(1, options.maxPerRun ?? agentConfig.maxPerRun);
-    this.leases = options.leaseRegistry ?? new WriteLeaseRegistry();
+    this.leases = options.leaseRegistry ?? new WriteLeaseRegistry(options.parentSessionId);
     this.backgroundHub = options.backgroundHub ?? sessionAgentBackgroundHub;
   }
 
@@ -661,20 +662,7 @@ export class AgentSpawner {
 
   /** Background writers may still hold a file when the parent starts its next tool batch. */
   async runParentTool(root: string, call: ToolCall, execute: () => Promise<ToolResult>): Promise<ToolResult> {
-    const paths = collectSessionTouchedPaths(call.name, call.arguments);
-    if (!paths.length && call.name !== 'run_command') return execute();
-    const agentId = 'parent-' + randomUUID();
-    try {
-      for (const target of paths) {
-        const lease = this.leases.acquire(root, target, { agentId, description: 'Parent agent' });
-        if (!lease.ok) return {
-          success: false, output: '', error: `File ${target} is held by ${lease.holder.agentId}. Wait for its report and re-read the file before editing.`,
-        };
-      }
-      const result = await execute();
-      if (result.success) this.writeSeq++;
-      return result;
-    } finally { this.leases.releaseAgent(agentId); }
+    return runWithParentLeases(this.leases, root, call, execute, () => this.writeSeq++);
   }
 
   async runTask(toolCall: ToolCall, parent: AgentParentContext): Promise<ToolResult> {
@@ -1032,6 +1020,10 @@ export class AgentSpawner {
         if (run.worktree && toolCall.name === 'run_command' && (toolCall.arguments.background || toolCall.arguments.run_in_background)) {
           return { reason: 'sub_agent_write_scope', message: 'Only foreground commands are available in an isolated worktree.' };
         }
+        if (toolCall.name === 'run_command' || toolCall.name === 'shell_exec') {
+          const busy = this.leases.trackCommand(run.workspaceRoot, run.agentId);
+          if (busy) return { reason: 'sub_agent_write_scope', message: busy };
+        }
         if (targets.length === 0) return null;
         const now = this.now();
         const taken: string[] = [];
@@ -1117,7 +1109,7 @@ export class AgentSpawner {
         if (toolCall.name === 'run_command' || toolCall.name === 'shell_exec') {
           const args = toolCall.arguments ?? {};
           const foreignLeases = await Promise.all(
-            this.leases.leasesHeldByOthers(run.agentId).map(async ({ absPath }) => ({
+            this.leases.leasesHeldByOthers(run.agentId, run.workspaceRoot).map(async ({ absPath }) => ({
               absPath,
               content: await readFileOrNull(absPath),
             })),

@@ -16,6 +16,8 @@ import path from 'node:path';
 import { analyzeShellSandbox } from './shell-sandbox.js';
 import { classifyShellCollabCommandRisk } from './shell-collab-command-risk.js';
 import { buildShellChildEnv } from './shell-host-guard.js';
+import { prepareShellLaunch } from './sandbox/launch.js';
+import { sandboxEnabled, sandboxRoot } from './sandbox/policy.js';
 import { resolveShellExecutable } from './shell-spawn-env.js';
 import { killWindowsProcessTree } from './shell-process-kill.js';
 import {
@@ -47,6 +49,7 @@ export type InteractiveShellStatus = 'running' | 'completed' | 'killed';
 
 /** 活跃 PTY 任务（进程内持有 pty 引用） */
 export interface InteractiveShellTask {
+  sandboxRoot?: string;
   taskId: string;
   sessionId: string;
   pty: IPty | null;
@@ -254,6 +257,13 @@ export class InteractiveShellManager {
     return this.workDir;
   }
 
+  private launchChanged(task: InteractiveShellTask): string | undefined {
+    try {
+      const root = sandboxEnabled() ? sandboxRoot(this.workDir) : undefined;
+      if (root !== task.sandboxRoot) return '沙箱设置或工作区已变化，请先关闭原终端再新建终端。';
+    } catch (err) { return '[Sandbox] '+(err as Error).message; }
+  }
+
   setWorkDir(workDir: string): void {
     this.workDir = path.resolve(workDir);
   }
@@ -327,6 +337,8 @@ export class InteractiveShellManager {
   writeInput(taskId: string, input: string): { ok: boolean; error?: string } {
     const task = this.tasks.get(taskId);
     if (!task) return { ok: false, error: '任务不存在' };
+    const policyError = this.launchChanged(task);
+    if (policyError) return {ok:false,error:policyError};
     if (task.status !== 'running' || !task.pty) {
       return { ok: false, error: 'PTY 未运行' };
     }
@@ -368,11 +380,13 @@ export class InteractiveShellManager {
   }
 
   /**
-   * 向 PTY 写入原始字节（控制键等；不经 sandbox / 命令分类）。
+   * 向 PTY 写入原始字节（控制键等）。检查终端的隔离状态，不进行命令分类。
    */
   writeRaw(taskId: string, data: string): { ok: boolean; error?: string; cursor?: number } {
     const task = this.tasks.get(taskId);
     if (!task) return { ok: false, error: '任务不存在' };
+    const policyError = this.launchChanged(task);
+    if (policyError) return {ok:false,error:policyError};
     if (task.status !== 'running' || !task.pty) {
       return { ok: false, error: 'PTY 未运行' };
     }
@@ -387,6 +401,8 @@ export class InteractiveShellManager {
   writeCommand(taskId: string, command: string): { ok: boolean; error?: string; since?: number } {
     const task = this.tasks.get(taskId);
     if (!task) return { ok: false, error: '任务不存在' };
+    const policyError = this.launchChanged(task);
+    if (policyError) return {ok:false,error:policyError};
     if (task.status !== 'running' || !task.pty) {
       return { ok: false, error: 'PTY 未运行' };
     }
@@ -402,7 +418,6 @@ export class InteractiveShellManager {
 
     const sandbox = analyzeShellSandbox(trimmed, {
       workDir: this.workDir,
-      includeBlacklist: false,
     });
     if (sandbox.blocked) {
       return { ok: false, error: sandbox.message ?? '[Sandbox / Blocked]' };
@@ -509,11 +524,13 @@ export class InteractiveShellManager {
    *
    * - 若已有 running task：复用同一 taskId（T5 / §3.1）
    * - 可选 initial command 先走不可配置的 hard block / 宿主保护；
-   *   可配置规则由 shellMandatoryConfirm 层处理
+   *   破坏性操作由 shellMandatoryConfirm 层处理
    */
   start(options: { command?: string; label?: string } = {}): InteractiveShellStartResult {
     const active = this.getActiveTask();
     if (active) {
+      const error = this.launchChanged(active);
+      if (error) return {taskId:'',status:'started',shell:active.shell,cwd:this.workDir,error};
       return {
         taskId: active.taskId,
         status: 'reused',
@@ -527,7 +544,6 @@ export class InteractiveShellManager {
     if (command) {
       const sandbox = analyzeShellSandbox(command, {
         workDir: this.workDir,
-        includeBlacklist: false,
       });
       if (sandbox.blocked) {
         return {
@@ -543,15 +559,19 @@ export class InteractiveShellManager {
     const { file, args } = resolveInteractivePtySpawn();
     const cwd = this.workDir;
     let proc: IPty;
+    let root: string | undefined;
     try {
-      proc = pty.spawn(file, args, {
+      const launch = prepareShellLaunch({file,args,cwd,env:buildShellChildEnv(this.sessionId)},cwd,true);
+      root = launch.sandboxed ? sandboxRoot(cwd) : undefined;
+      proc = pty.spawn(launch.file, launch.args, {
         name: 'xterm-color',
         cols: 80,
         rows: 24,
-        cwd,
-        env: buildShellChildEnv(this.sessionId),
+        cwd: launch.cwd,
+        env: launch.env,
       });
       disableConptyConsoleListAgent(proc);
+      if (launch.cleanup) proc.onExit(launch.cleanup);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       return {
@@ -567,6 +587,7 @@ export class InteractiveShellManager {
     const now = Date.now();
     const { stream: logStream, logPath } = this.openLogStream(taskId);
     const task: InteractiveShellTask = {
+      sandboxRoot: root,
       taskId,
       sessionId: this.sessionId,
       pty: proc,

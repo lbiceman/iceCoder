@@ -82,7 +82,7 @@ export interface ToolExecutorDeps {
   /** 为 true 时跳过 confirm / onConfirm；显式 deny 规则仍生效 */
   skipPermissionChecks?: boolean;
   onConfirm?: (toolName: string, args: Record<string, any>, signal?: AbortSignal) => Promise<boolean>;
-  /** Shell 黑名单或工作区外写入确认。skipPermissionChecks 为 true 时不会调用。 */
+  /** 破坏性命令或工作区外写入确认。skipPermissionChecks 为 true 时不会调用。 */
   onShellMandatoryConfirm?: (
     request: import('./harness-permission-runtime.js').ShellMandatoryConfirmRequest,
     signal?: AbortSignal,

@@ -14,7 +14,7 @@
  */
 
 import type { ToolDefinition } from '../llm/types.js';
-import { looksLikeFileAnalysisIntent } from '../web/file-browser-direct.js';
+import { looksLikeFileAnalysisIntent } from '../core/file-intent.js';
 import { SHELL_COLLAB_TOOL_NAMES } from './shell-collab-tools.js';
 
 /** Tier-1 按需携带的文档/媒体工具 */

@@ -1,5 +1,14 @@
 // @ts-nocheck
 import { getLocale, t } from './i18n.ts';
+import { createCheckpointTimeline } from './models/checkpoint-timeline.ts';
+import { createSnapshotFilesView } from './views/snapshot-files.ts';
+import { createChapterScene } from './views/chapter-scene.ts';
+import { countFinished, hasSafePlanShape, isPlanComplete, pickActiveStep, hasRunningStep } from './models/plan-progress.ts';
+import { pad2, formatClock, formatElapsedHuman, formatStepDuration, formatToolDuration, formatThousands, formatCompactCount } from './models/plan-format.ts';
+import {
+  actionObjectText, clamp40, extractToolTarget, formatToolArgsPreview, groupedRoundTools, humanizeToolName,
+  inferToolIntent, isWriteTool, roundToolTitle, shortPath, toolStatusClass,
+} from './models/tool-activity.ts';
 /**
  * 执行透明层（ETL）— 右侧停靠侧边栏。
  *
@@ -79,30 +88,28 @@ export const ChatExecutionPlan = (() => {
   let dockSheetKind = '';
   let snapshotRestoreHandler = null;
   let snapshotCanRestoreFn = null;
-  let snapshotFetchGeneration = 0;
-  /** 最近一次 /checkpoints 时间轴上的 messageId，比聊天气泡内存集合更权威。 */
-  let snapshotCheckpointIds = Object.create(null);
-  let snapshotCheckpointEntries = [];
-  let snapshotCursorMessageId = '';
-  let snapshotCursorRestored = false;
-  /** 检查点时间轴下发的会话改动文件（只读 sessionTouchedPaths，不另存）。 */
-  let snapshotChangedFiles = [];
-  let snapshotFilesRefreshTimer = 0;
-  /** 章节现场：相邻检查点哈希现算，不写入会话文件。 */
-  let chapterSceneEl = null;
-  let chapterSceneBoundEl = null;
-  let chapterSceneClickHandler = null;
-  let chapterSceneSummaries = Object.create(null);
-  let sceneDetailCache = Object.create(null);
-  let sceneDiffCache = Object.create(null);
-  let sceneDetailGen = 0;
-  let sceneSummaryGen = 0;
-  let sceneDiffGen = 0;
-  let expandedScenePath = '';
-  let expandedSceneMessageId = '';
-  /** 下边两页：flow 执行流，scene 本章改动。 */
-  let flowTab = 'flow';
-  let flowTabsBoundEl = null;
+  const checkpointTimeline = createCheckpointTimeline({
+    activeSession: getActiveSessionIdForSnapshot,
+    request: (url, init) => fetch(url, init),
+    onChange: renderCheckpointTimeline,
+    onReset: () => scene.resetChapterSceneCache(),
+    onError: safeWarn,
+  });
+  const {
+    hasSnapshotCheckpoint, getSnapshotCheckpointEntries, getSnapshotCursorMessageId,
+    isSnapshotCursorMessage, isSnapshotCursorRestored, isSnapshotRestoreHidden,
+    schedule: scheduleSnapshotTimelineRefresh,
+  } = checkpointTimeline;
+  const paintSnapshotFiles = createSnapshotFilesView({
+    activeSession: getActiveSessionIdForSnapshot,
+    notify: notifySnapshotFileOpen,
+    warn: safeWarn,
+  });
+  const scene = createChapterScene({
+    checkpointTimeline, getSelectedChapter, getActiveSessionIdForSnapshot,
+    isSyntheticLiveId, renderChapterDirectory, safeWarn, isWriteTool,
+  });
+  const { renderChapterScene, fetchChapterScenes, fillChapterSceneLine } = scene;
 
   // 挂载模式与承载容器：桌面 = 右侧停靠 aside；移动 = 顶部条 + 底部 sheet（设计 §6）。
   let mountedMode = null;      // 'desktop' | 'mobile'
@@ -277,153 +284,6 @@ export const ChatExecutionPlan = (() => {
 
   // ── 时间格式化 ──
 
-  function pad2(n) {
-    return n < 10 ? `0${n}` : `${n}`;
-  }
-
-  function formatClock(ms) {
-    if (!isFinite(ms) || ms < 0) ms = 0;
-    const total = Math.floor(ms / 1000);
-    const m = Math.floor(total / 60);
-    const s = total % 60;
-    return `${pad2(m)}:${pad2(s)}`;
-  }
-
-  /** 检查点耗时：带单位，避免 09:09 被看成钟点。 */
-  function formatElapsedHuman(ms) {
-    if (!isFinite(ms) || ms < 0) ms = 0;
-    const total = Math.floor(ms / 1000);
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (h > 0) return t('time.hms', { h, m, s });
-    if (m > 0) {
-      if (s === 0) return t('time.m', { m });
-      return t('time.ms', { m, s });
-    }
-    return t('time.s', { s });
-  }
-
-  function formatStepDuration(step) {
-    if (!step || typeof step.startedAt !== 'number') return '';
-    const end = typeof step.endedAt === 'number' ? step.endedAt : Date.now();
-    let ms = end - step.startedAt;
-    if (ms < 0) ms = 0;
-    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-    return formatClock(ms);
-  }
-
-  function formatThousands(n) {
-    try {
-      return Number(n).toLocaleString('en-US');
-    } catch (_e) {
-      return `${n}`;
-    }
-  }
-
-  /** 底栏上下文：小于 1K 原样，1K–1M 用 K，更大用 M。 */
-  function formatCompactCount(n) {
-    const num = Number(n);
-    if (!isFinite(num) || num < 0) return '0';
-    if (num < 1000) return String(Math.round(num));
-    function oneDecimal(x) {
-      return String(Math.round(x * 10) / 10);
-    }
-    if (num < 1000000) {
-      return (num < 10000 ? oneDecimal(num / 1000) : String(Math.round(num / 1000))) + 'K';
-    }
-    return `${oneDecimal(num / 1000000)}M`;
-  }
-
-  // ── 计划状态工具 ──
-
-  function countFinished(steps) {
-    let n = 0;
-    for (let i = 0; i < steps.length; i++) {
-      const s = steps[i].status;
-      if (s === 'done' || s === 'failed' || s === 'skipped') n++;
-    }
-    return n;
-  }
-
-  function hasSafePlanShape(plan) {
-    if (!plan || typeof plan !== 'object' || !Array.isArray(plan.steps)) return false;
-    for (let i = 0; i < plan.steps.length; i++) {
-      if (!plan.steps[i] || typeof plan.steps[i] !== 'object') return false;
-    }
-    return true;
-  }
-
-  /** 计划是否已全部结束（进度 100 或所有步骤进入终态） */
-  function isPlanComplete(plan) {
-    if (!plan) return true;
-    if (typeof plan.progress === 'number' && plan.progress >= 100) return true;
-    if (!plan.steps || !plan.steps.length) return false;
-    for (let i = 0; i < plan.steps.length; i++) {
-      const s = plan.steps[i].status;
-      if (s !== 'done' && s !== 'failed' && s !== 'skipped') return false;
-    }
-    return true;
-  }
-
-  function pickActiveStep(plan) {
-    if (!plan || !plan.steps) return null;
-    if (plan.activeStepId) {
-      for (let i = 0; i < plan.steps.length; i++) {
-        if (plan.steps[i].id === plan.activeStepId) return plan.steps[i];
-      }
-    }
-    for (let j = 0; j < plan.steps.length; j++) {
-      if (plan.steps[j].status === 'running') return plan.steps[j];
-    }
-    for (let k = 0; k < plan.steps.length; k++) {
-      if (plan.steps[k].status === 'pending') return plan.steps[k];
-    }
-    return plan.steps[plan.steps.length - 1] || null;
-  }
-
-  function hasRunningStep() {
-    if (!currentPlan || !currentPlan.steps) return false;
-    for (let i = 0; i < currentPlan.steps.length; i++) {
-      const st = currentPlan.steps[i];
-      if (st.status === 'running' && typeof st.startedAt === 'number' && typeof st.endedAt !== 'number') {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function clamp40(s) {
-    if (!s) return '';
-    const str = String(s);
-    return str.length > 40 ? `${str.slice(0, 39)}…` : str;
-  }
-
-  function clamp24(s) {
-    if (!s) return '';
-    const str = String(s);
-    return str.length > 24 ? `${str.slice(0, 23)}…` : str;
-  }
-
-  /** 路径过长时只留文件名，短路径原样保留。 */
-  function shortPath(raw) {
-    const s = String(raw || '').replace(/\\/g, '/').trim();
-    if (!s) return '';
-    if (s.length <= 32) return s;
-    const base = s.slice(s.lastIndexOf('/') + 1);
-    return base || clamp24(s);
-  }
-
-  function displayTarget(tool) {
-    const raw = String((tool && (tool.target || tool.detail)) || '').trim();
-    if (!raw) return '';
-    const name = (tool && tool.toolName) || '';
-    if (name === 'run_command' || name === 'grep' || name === 'glob' || name === 'web_search' || name === 'fetch_url' || name === 'task') {
-      return clamp40(raw);
-    }
-    return shortPath(raw);
-  }
-
   // ── 挂载 ──
 
   function minimizeIconHtml() {
@@ -457,11 +317,8 @@ export const ChatExecutionPlan = (() => {
     taskOverviewEl = host.querySelector('#etl-task-overview');
     roundTimelineEl = host.querySelector('#etl-round-timeline');
     chapterTimelineEl = host.querySelector('#etl-chapter-timeline');
-    chapterSceneEl = host.querySelector('#etl-chapter-scene');
     snapshotFilesEl = host.querySelector('#etl-snapshot-files');
-    bindChapterSceneEvents();
-    bindFlowTabs();
-    applyFlowTab();
+    scene.mount(host);
     bindRoundTimelineEvents();
     bindChapterTimelineEvents();
     bindFilesSheetControls();
@@ -626,6 +483,7 @@ export const ChatExecutionPlan = (() => {
     roundTimelineEl = null;
     chapterTimelineEl = null;
     snapshotFilesEl = null;
+    scene.detach();
     unbindRoundTimelineEvents();
     unbindChapterTimelineEvents();
     unbindFilesSheetControls();
@@ -900,7 +758,7 @@ export const ChatExecutionPlan = (() => {
           return;
         }
         updateLiveTimes();
-        if (isPlanComplete(currentPlan) && !hasRunningStep() && turnEndedAt !== null) {
+        if (isPlanComplete(currentPlan) && !hasRunningStep(currentPlan) && turnEndedAt !== null) {
           stopTick();
         }
       } catch (e) {
@@ -1243,7 +1101,7 @@ export const ChatExecutionPlan = (() => {
     const tokenItem = footerEl.querySelector('.etl-foot-token');
     if (tokenItem) safeSetTitle(tokenItem, tokenDetail && tokenDetail !== '—' ? t('etl.contextDetail', { detail: tokenDetail }) : '');
     if (toolEl) toolEl.textContent = toolTxt;
-    const fileCount = snapshotChangedFiles.length;
+    const fileCount = checkpointTimeline.state().files.length;
     if (fileEl) fileEl.textContent = String(fileCount);
     const fileBtn = footerEl.querySelector('#etl-foot-files');
     if (fileBtn) {
@@ -1418,227 +1276,6 @@ export const ChatExecutionPlan = (() => {
 
   // ── 工具执行辅助（供执行流轮次时间轴与 Footer/时间轴消费）──
 
-  function toolStatusClass(status) {
-    if (status === 'done' || status === 'success') return 'done';
-    if (status === 'failed' || status === 'error') return 'failed';
-    if (status === 'warn') return 'warn';
-    return 'running';
-  }
-
-  function formatToolDuration(record) {
-    if (!record || typeof record.callTs !== 'number') return '';
-    const end = typeof record.resultTs === 'number' ? record.resultTs : Date.now();
-    const ms = Math.max(0, end - record.callTs);
-    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-    return formatClock(ms);
-  }
-
-  function formatSearchToolPreview(toolName, args) {
-    if (!args || typeof args !== 'object') return '';
-    const pattern = args.pattern || args.glob || args.query || '';
-    const scope = args.path || args.directory || '';
-    if (pattern && scope) return clamp40(`${String(pattern)} · ${String(scope)}`);
-    return clamp40(String(pattern || scope || ''));
-  }
-
-  function formatToolArgsPreview(toolName, args) {
-    try {
-      if (toolName === 'glob' || toolName === 'grep') {
-        const searchPreview = formatSearchToolPreview(toolName, args);
-        if (searchPreview) return searchPreview;
-      }
-      if (window.ToolTraceFormat
-        && typeof window.ToolTraceFormat.formatToolArgsDetailPreview === 'function') {
-        const formatted = window.ToolTraceFormat.formatToolArgsDetailPreview(toolName, args);
-        if (formatted) return clamp40(formatted);
-      }
-      if (!args || typeof args !== 'object') return '';
-      const common = args.path || args.file || args.command || args.query
-        || args.pattern || args.url || args.description;
-      if (common) return clamp40(common);
-      return clamp40(JSON.stringify(args));
-    } catch (_e) {
-      return '';
-    }
-  }
-
-  // 工具名 → 归类；供执行流轮次推导「本轮做了什么/为什么」。
-  const CONTEXT_READ_TOOLS = {
-    read_file: true, file_info: true, notebook_read: true,
-    parse_document: true, parse_pptx_deep: true, parse_doc_legacy: true,
-    parse_xmind_deep: true, parse_xlsx_deep: true, open_file: true,
-    read_image: true, image_read: true, xmind_parse: true, xlsx_parse: true,
-    browse_directory: true, list_drives: true, diff_files: true,
-  };
-  const CONTEXT_WRITE_TOOLS = {
-    write_file: true, append_file: true, edit_file: true,
-    patch_file: true, batch_edit_file: true, fs_operation: true,
-    apply_patch: true, undo_edit: true, create_file: true, multi_edit: true,
-  };
-  const CONTEXT_SEARCH_TOOLS = { glob: true, grep: true };
-
-  function extractToolTarget(toolName, args) {
-    try {
-      if (!args || typeof args !== 'object') return '';
-      if (toolName === 'run_command') return String(args.command || '');
-      if (CONTEXT_SEARCH_TOOLS[toolName]) {
-        const pattern = args.pattern || args.glob || args.query || '';
-        const scope = args.path || args.directory || '';
-        if (pattern && scope) return `${String(pattern)} · ${String(scope)}`;
-        return String(pattern || scope || '');
-      }
-      const pathVal = args.path || args.file || args.filePath || args.filename;
-      if (pathVal) return String(pathVal);
-      return '';
-    } catch (_e) {
-      return '';
-    }
-  }
-
-  function targetHint(tool) {
-    const shown = tool.target || tool.detail || '';
-    return shown ? t('etl.targetHint', { text: clamp24(shown) }) : '';
-  }
-
-  function inferCommandIntent(tool) {
-    const detail = tool.detail || tool.target || '';
-    if (!detail) return t('etl.verifyCommand');
-    const cmd = String(detail).trim();
-    if (cmd.startsWith('check ')) {
-      return t('etl.checkBg') + (cmd.length > 6 ? ` ${clamp24(cmd.slice(6))}` : '');
-    }
-    if (cmd.startsWith('stop ')) return t('etl.stopBg');
-    if (cmd === 'list background tasks') return t('etl.listBg');
-    return t('etl.runCommandDetail', { cmd: clamp24(cmd) });
-  }
-
-  function inferFsOperationIntent(tool) {
-    const detail = String(tool.detail || tool.target || '').toLowerCase();
-    const hint = targetHint(tool);
-    if (/\bdelete\b/.test(detail)) return t('etl.deletePath', { hint });
-    if (/\b(mkdir|create_dir)\b/.test(detail)) return t('etl.mkdir', { hint });
-    if (/\b(move|rename)\b/.test(detail)) return t('etl.move', { hint });
-    if (/\bcopy\b/.test(detail)) return t('etl.copy', { hint });
-    return t('etl.fsOp', { hint });
-  }
-
-  function inferMcpToolIntent(toolName) {
-    if (!toolName.startsWith('mcp_')) return '';
-    const parts = toolName.slice(4).split('_');
-    if (parts.length >= 2) {
-      return t('etl.callMcp', { name: parts[0] + '/' + parts.slice(1).join('_') });
-    }
-    return t('etl.callMcpExt');
-  }
-
-  function inferToolIntent(tool) {
-    const name = tool.toolName || '';
-    const target = displayTarget(tool);
-    if (name === 'read_file' || name === 'open_file' || name === 'notebook_read' || name === 'file_info') {
-      return target ? t('etl.readTarget', { target }) : t('etl.readFile');
-    }
-    if (name === 'read_image' || name === 'image_read') return target ? t('etl.readTarget', { target }) : t('etl.readImage');
-    if (name === 'parse_document' || name === 'parse_doc_legacy' || name === 'parse_pptx_deep' || name === 'parse_xmind_deep' || name === 'xmind_parse' || name === 'parse_xlsx_deep' || name === 'xlsx_parse') {
-      return target ? t('etl.parseTarget', { target }) : t('etl.parseFile');
-    }
-    if (name === 'diff_files') return target ? t('etl.diffTarget', { target }) : t('etl.diffFile');
-    if (name === 'browse_directory' || name === 'list_drives') return target ? t('etl.browseTarget', { target }) : t('etl.browseDir');
-    if (name === 'grep') return target ? t('etl.searchTarget', { target }) : t('etl.search');
-    if (name === 'glob') return target ? t('etl.findTarget', { target }) : t('etl.findFiles');
-    if (name === 'write_file' || name === 'create_file' || name === 'append_file') {
-      return target ? t('etl.writeTarget', { target }) : t('etl.writeFile');
-    }
-    if (name === 'edit_file' || name === 'patch_file' || name === 'apply_patch' || name === 'batch_edit_file' || name === 'multi_edit') {
-      return target ? t('etl.editTarget', { target }) : t('etl.editFile');
-    }
-    if (name === 'fs_operation') return inferFsOperationIntent(tool);
-    if (name === 'undo_edit') return t('etl.undo');
-    if (name === 'run_command') return target || t('etl.runCommand');
-    if (name === 'fetch_url' || name === 'web_search') return target ? t('etl.queryTarget', { target }) : t('etl.queryWeb');
-    if (name === 'git') return target ? `git ${target}` : 'git';
-    if (name === 'task') return target ? t('etl.delegateTarget', { target }) : t('etl.delegate');
-    if (name === 'env_info') return t('etl.env');
-    const mcpIntent = inferMcpToolIntent(name);
-    if (mcpIntent) return target ? `${mcpIntent} ${target}` : mcpIntent;
-    if (CONTEXT_READ_TOOLS[name]) return target ? t('etl.readTarget', { target }) : t('etl.readFile');
-    if (CONTEXT_SEARCH_TOOLS[name]) return target ? t('etl.searchTarget', { target }) : t('etl.search');
-    if (CONTEXT_WRITE_TOOLS[name]) return target ? t('etl.editTarget', { target }) : t('etl.editFile');
-    return target ? `${humanizeToolName(name)} ${target}` : (name ? humanizeToolName(name) : t('etl.callTool'));
-  }
-
-  /** 工具行副标题：仅在 intent 未覆盖时展示路径/命令等细节。 */
-  function toolActionDetailLine(tool) {
-    const detail = tool.detail || tool.target || '';
-    if (!detail) return '';
-    const intent = inferToolIntent(tool);
-    const short = clamp24(detail);
-    if (short && intent.includes(short)) return '';
-    return detail;
-  }
-
-  function findFirstToolBy(tools, predicate) {
-    for (let i = 0; i < tools.length; i++) {
-      if (predicate(tools[i])) return tools[i];
-    }
-    return null;
-  }
-
-  function summarizeToolIntents(tools) {
-    const counts = { read: 0, search: 0, write: 0, command: 0, other: 0 };
-    for (let i = 0; i < tools.length; i++) {
-      const name = tools[i].toolName;
-      if (CONTEXT_READ_TOOLS[name]) counts.read++;
-      else if (CONTEXT_SEARCH_TOOLS[name]) counts.search++;
-      else if (CONTEXT_WRITE_TOOLS[name]) counts.write++;
-      else if (name === 'run_command') counts.command++;
-      else counts.other++;
-    }
-    const parts = [];
-    if (counts.write) {
-      parts.push(counts.write === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => CONTEXT_WRITE_TOOLS[tool.toolName]))
-        : t('etl.writes', { n: counts.write }));
-    }
-    if (counts.command) {
-      parts.push(counts.command === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => tool.toolName === 'run_command'))
-        : t('etl.commands', { n: counts.command }));
-    }
-    if (counts.read) {
-      parts.push(counts.read === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => CONTEXT_READ_TOOLS[tool.toolName]))
-        : t('etl.reads', { n: counts.read }));
-    }
-    if (counts.search) {
-      parts.push(counts.search === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => CONTEXT_SEARCH_TOOLS[tool.toolName]))
-        : t('etl.searches', { n: counts.search }));
-    }
-    if (counts.other) parts.push(t('etl.otherTools'));
-    return parts;
-  }
-
-  function deriveRoundToolIntents(tools) {
-    if (!tools.length) return [t('etl.planNext')];
-    const agentTasks = tools.filter((tool) => tool.toolName === 'task');
-    if (agentTasks.length > 0) {
-      const rest = tools.filter((tool) => tool.toolName !== 'task');
-      const head = t('etl.delegateAgents', { n: agentTasks.length });
-      return rest.length ? [head].concat(deriveRoundToolIntents(rest)) : [head];
-    }
-    if (tools.length > 3) return summarizeToolIntents(tools);
-    const intents = [];
-    const seen = Object.create(null);
-    for (let i = 0; i < tools.length; i++) {
-      const intent = inferToolIntent(tools[i]);
-      if (intent && !seen[intent]) {
-        seen[intent] = true;
-        intents.push(intent);
-      }
-    }
-    return intents.length ? intents : [t('etl.understand')];
-  }
-
   // ── 编年史：章节目录 ──
 
   function chronicleApi() {
@@ -1654,12 +1291,13 @@ export const ChatExecutionPlan = (() => {
     if (status === 'failed') return t('etl.status.failed');
     if (status === 'paused') return t('etl.status.paused');
     if (status === 'stopped') return t('etl.status.stopped');
+    if (status === 'interrupted') return t('etl.status.interrupted');
     return t('etl.status.done');
   }
 
   function chapterRunPhase(status) {
     if (status === 'running') return 'running';
-    if (status === 'failed') return 'error';
+    if (status === 'failed' || status === 'interrupted') return 'error';
     return 'done';
   }
 
@@ -1958,7 +1596,7 @@ export const ChatExecutionPlan = (() => {
     let n = 0;
     for (let i = 0; i < toolRecords.length; i++) {
       const tool = toolRecords[i];
-      if (!tool || !CONTEXT_WRITE_TOOLS[tool.toolName]) continue;
+      if (!tool || !isWriteTool(tool.toolName)) continue;
       if (tool.status === 'failed' || tool.status === 'error') continue;
       const pathVal = tool.target || tool.detail || '';
       if (!pathVal || seen[pathVal]) continue;
@@ -1994,6 +1632,7 @@ export const ChatExecutionPlan = (() => {
   }
 
   function chapterElapsedLabel(chapter) {
+    if (chapter?.status === 'interrupted' && !chapter.durationMs) return '—';
     if (chapter && (chapter.live || (chapterMatchesLive(chapter) && isTurnInFlight()))) {
       return formatTurnElapsed();
     }
@@ -2054,22 +1693,37 @@ export const ChatExecutionPlan = (() => {
     return !id || String(id).startsWith('live-');
   }
 
+  function reconcileHistoricalChapters(list) {
+    if (!list.length) return list;
+    // Older saved panels sealed every previous turn as done. A bare checkpoint
+    // and the following prompt are not evidence of a successful reply.
+    const unanswered = new Set<string>();
+    let pending = '';
+    const traces = window.ChatSession?.getToolTraces?.() || {};
+    const messages = window.ChatSession?.getMessages?.() || [];
+    for (const msg of messages) {
+      if (msg?.role === 'user' && !msg.alsoNote) {
+        if (pending && !traces[pending]?.length) unanswered.add(pending);
+        pending = msg.id ? String(msg.id) : '';
+      } else if (msg?.role === 'tool_trace' || msg?.role === 'assistant' || msg?.role === 'agent') {
+        pending = '';
+      }
+    }
+    return list.map(ch => unanswered.has(ch.messageId) && (ch.status === 'done' || ch.status === 'running')
+      ? { ...ch, status: 'interrupted', rounds: [], roundCount: 0, toolCount: 0, filesChangedCount: 0, testVerdict: 'none' }
+      : ch);
+  }
+
   function allChapterViews() {
     bindLiveChapterIdentity();
-    const list = sealedChapters.slice();
+    const list = sealedChapters.length ? sealedChapters.slice() : reconcileHistoricalChapters(checkpointFallbackChapters());
     const live = liveChapterViewModel();
-    if (!list.length && snapshotCheckpointEntries.length) {
-      const fallbacks = checkpointFallbackChapters();
-      return live ? mergeLiveIntoChapterList(fallbacks, live) : fallbacks;
-    }
-    if (live) return mergeLiveIntoChapterList(list, live);
-    return list;
+    return live ? mergeLiveIntoChapterList(list, live) : list;
   }
 
   function checkpointFallbackChapters() {
     const out = [];
-    for (let i = 0; i < snapshotCheckpointEntries.length; i++) {
-      const e = snapshotCheckpointEntries[i];
+    for (const e of checkpointTimeline.state().entries) {
       if (!e || !e.messageId) continue;
       let ts = typeof e.userMessageTime === 'number' ? e.userMessageTime : 0;
       if (!ts && e.createdAt) ts = Date.parse(e.createdAt) || 0;
@@ -2298,7 +1952,7 @@ export const ChatExecutionPlan = (() => {
     }
     const icon = document.createElement('span');
     icon.className = 'etl-round-action-icon';
-    icon.textContent = status === 'failed' ? '×' : '✓';
+    icon.textContent = status === 'interrupted' ? '?' : status === 'failed' ? '×' : '✓';
     const body = document.createElement('div');
     body.className = 'etl-round-action-body';
     const name = document.createElement('div');
@@ -2319,374 +1973,6 @@ export const ChatExecutionPlan = (() => {
     row.appendChild(body);
     row.appendChild(dur);
     return row;
-  }
-
-  function chapterSceneSummaryFor(chapter) {
-    const live = !!(chapter && (chapter.live || chapter.status === 'running'));
-    const remote = !live && chapter && chapter.messageId ? chapterSceneSummaries[chapter.messageId] : null;
-    const count = remote && typeof remote.fileCount === 'number'
-      ? remote.fileCount
-      : (chapter && typeof chapter.filesChangedCount === 'number' ? chapter.filesChangedCount : 0);
-    const test = remote && remote.test ? remote.test : ((chapter && chapter.testVerdict) || 'none');
-    return { count, test };
-  }
-
-  function sceneOpLabel(op) {
-    if (op === 'added') return t('etl.fileOp.add');
-    if (op === 'deleted') return t('etl.fileOp.delete');
-    if (op === 'command') return t('etl.scene.op.command');
-    return t('etl.fileOp.edit');
-  }
-
-  function sceneOpBadgeClass(op) {
-    if (op === 'added') return 'is-add';
-    if (op === 'deleted') return 'is-del';
-    if (op === 'command') return 'is-command';
-    return 'is-edit';
-  }
-
-  function fillChapterSceneLine(line, chapter) {
-    if (!line) return;
-    const summary = chapterSceneSummaryFor(chapter);
-    line.textContent = '';
-    const files = document.createElement('span');
-    files.className = 'etl-chapter-scene-count';
-    files.textContent = summary.count > 0
-      ? t('etl.scene.files', { n: summary.count })
-      : t('etl.scene.noFiles');
-    line.appendChild(files);
-    line.classList.remove('is-passed', 'is-failed', 'is-running');
-    if (summary.test !== 'passed' && summary.test !== 'failed' && summary.test !== 'running') return;
-    const pill = document.createElement('span');
-    pill.className = 'etl-chapter-scene-pill is-' + summary.test;
-    pill.textContent = summary.test === 'passed'
-      ? t('etl.scene.testPassed')
-      : summary.test === 'failed'
-        ? t('etl.scene.testFailed')
-        : t('etl.scene.testRunning');
-    line.appendChild(pill);
-    line.classList.add('is-' + summary.test);
-  }
-
-  function sceneFilesFromChapter(chapter) {
-    const seen = Object.create(null);
-    const out = [];
-    const rounds = chapter && chapter.rounds ? chapter.rounds : [];
-    for (let i = 0; i < rounds.length; i++) {
-      const tools = rounds[i] && rounds[i].tools ? rounds[i].tools : [];
-      for (let j = 0; j < tools.length; j++) {
-        const tool = tools[j];
-        if (!tool || !CONTEXT_WRITE_TOOLS[tool.toolName]) continue;
-        if (tool.status === 'failed') continue;
-        const path = String(tool.target || '').replace(/\\/g, '/').replace(/^\.\//, '').trim();
-        if (!path || path === '.' || path === '..' || path.indexOf('..') >= 0) continue;
-        const key = path.toLowerCase();
-        if (seen[key]) continue;
-        seen[key] = true;
-        let op = 'modified';
-        if (tool.toolName === 'write_file' || tool.toolName === 'create_file') op = 'added';
-        else if (tool.toolName === 'undo_edit') op = 'deleted';
-        out.push({ path, op, toolCallId: tool.toolCallId || '' });
-      }
-    }
-    return out;
-  }
-
-  function sceneDiffKey(messageId, path) {
-    return String(messageId || '') + '\n' + String(path || '');
-  }
-
-  function dropSceneDiffs(messageId) {
-    const prefix = String(messageId || '') + '\n';
-    const keys = Object.keys(sceneDiffCache);
-    for (let i = 0; i < keys.length; i++) {
-      if (keys[i].indexOf(prefix) === 0) delete sceneDiffCache[keys[i]];
-    }
-  }
-
-  function makeSceneDiffBlock(diff) {
-    const block = document.createElement('div');
-    block.className = 'etl-chapter-scene-diff';
-    if (!diff) {
-      const note = document.createElement('div');
-      note.className = 'etl-chapter-scene-diff-note';
-      note.textContent = t('etl.scene.loading');
-      block.appendChild(note);
-      return block;
-    }
-    if (diff.binary) {
-      block.textContent = t('etl.scene.binary');
-      return block;
-    }
-    if (diff.pending || !diff.diff) {
-      block.textContent = t('etl.scene.noDiff');
-      return block;
-    }
-    const lines = String(diff.diff).split('\n');
-    const body = document.createElement('div');
-    body.className = 'etl-chapter-scene-diff-body';
-    for (let i = 0; i < lines.length; i++) {
-      const text = lines[i];
-      const row = document.createElement('div');
-      const mark = text.charAt(0);
-      row.className = 'etl-chapter-scene-diff-line'
-        + (mark === '+' ? ' is-add' : mark === '-' ? ' is-del' : mark === '@' ? ' is-hunk' : '');
-      const cell = document.createElement('span');
-      cell.textContent = text;
-      row.appendChild(cell);
-      body.appendChild(row);
-    }
-    block.appendChild(body);
-    if (diff.truncated) {
-      const note = document.createElement('div');
-      note.className = 'etl-chapter-scene-diff-note';
-      note.textContent = t('etl.scene.truncated', { n: lines.length });
-      block.appendChild(note);
-    }
-    return block;
-  }
-
-  function makeSceneFileRow(chapter, file) {
-    const li = document.createElement('li');
-    li.className = 'etl-snapshot-file etl-chapter-scene-file';
-    const messageId = chapter && chapter.messageId ? chapter.messageId : '';
-    const open = expandedScenePath === file.path && expandedSceneMessageId === messageId;
-    if (open) li.classList.add('is-open');
-    li.setAttribute('data-path', file.path);
-    const row = document.createElement('div');
-    row.className = 'etl-chapter-scene-file-row';
-    row.setAttribute('role', 'button');
-    row.tabIndex = 0;
-    const badge = document.createElement('span');
-    badge.className = 'etl-chapter-scene-badge ' + sceneOpBadgeClass(file.op);
-    badge.textContent = sceneOpLabel(file.op);
-    const name = document.createElement('span');
-    name.className = 'etl-chapter-scene-path';
-    name.textContent = file.path.replace(/\\/g, '/').split('/').slice(-2).join('/');
-    name.title = file.path;
-    row.appendChild(badge);
-    row.appendChild(name);
-    const diff = sceneDiffCache[sceneDiffKey(messageId, file.path)];
-    if (diff && !diff.pending && !diff.binary) {
-      const stat = document.createElement('span');
-      stat.className = 'etl-chapter-scene-stat';
-      const added = document.createElement('span');
-      added.className = 'etl-chapter-scene-stat-add';
-      added.textContent = '+' + (diff.additions || 0);
-      const removed = document.createElement('span');
-      removed.className = 'etl-chapter-scene-stat-del';
-      removed.textContent = '-' + (diff.deletions || 0);
-      stat.appendChild(added);
-      stat.appendChild(removed);
-      row.appendChild(stat);
-    }
-    li.appendChild(row);
-    if (open) li.appendChild(makeSceneDiffBlock(diff));
-    return li;
-  }
-
-  function syncSceneTabCount(chapter) {
-    const el = hostEl && hostEl.querySelector('#etl-scene-tab-count');
-    if (!el) return;
-    const summary = chapter ? chapterSceneSummaryFor(chapter) : { count: 0 };
-    el.textContent = summary.count > 0 ? String(summary.count) : '';
-  }
-
-  function applyFlowTab() {
-    const root = hostEl && hostEl.querySelector('#etl-panel-flow');
-    if (!root) return;
-    const showingScene = flowTab === 'scene';
-    root.classList.toggle('is-showing-flow', !showingScene);
-    root.classList.toggle('is-showing-scene', showingScene);
-    const tabs = root.querySelectorAll('.etl-flow-tab');
-    const pages = root.querySelectorAll('.etl-flow-page');
-    for (let i = 0; i < tabs.length; i++) {
-      const on = tabs[i].getAttribute('data-flow-tab') === flowTab;
-      tabs[i].classList.toggle('is-active', on);
-      tabs[i].setAttribute('aria-selected', on ? 'true' : 'false');
-    }
-    for (let i = 0; i < pages.length; i++) {
-      pages[i].classList.toggle('is-active', pages[i].getAttribute('data-flow-page') === flowTab);
-    }
-  }
-
-  function bindFlowTabs() {
-    const root = hostEl && hostEl.querySelector('#etl-panel-flow');
-    if (!root || flowTabsBoundEl === root) return;
-    root.addEventListener('click', (event) => {
-      const tab = event.target && event.target.closest && event.target.closest('.etl-flow-tab');
-      if (!tab || !root.contains(tab)) return;
-      const next = tab.getAttribute('data-flow-tab') || 'flow';
-      if (next === flowTab) return;
-      flowTab = next;
-      applyFlowTab();
-    });
-    flowTabsBoundEl = root;
-  }
-
-  function paintChapterScene() {
-    const el = chapterSceneEl;
-    if (!el) return;
-    const chapter = getSelectedChapter();
-    syncSceneTabCount(chapter);
-    if (!chapter) {
-      el.textContent = '';
-      const empty = document.createElement('div');
-      empty.className = 'etl-chapter-scene-empty';
-      empty.textContent = t('etl.scene.empty');
-      el.appendChild(empty);
-      return;
-    }
-    const live = !!(chapter.live || chapter.status === 'running');
-    const cached = !live && chapter.messageId ? sceneDetailCache[chapter.messageId] : null;
-    const files = cached && Array.isArray(cached.files) ? cached.files : sceneFilesFromChapter(chapter);
-    el.textContent = '';
-    if (cached) {
-      chapterSceneSummaries[chapter.messageId] = {
-        messageId: chapter.messageId,
-        fileCount: cached.fileCount,
-        test: cached.test || 'none',
-        sealed: !!cached.sealed,
-      };
-      syncSceneTabCount(cached);
-    }
-    if (!files.length) {
-      const summary = chapterSceneSummaryFor(chapter);
-      const empty = document.createElement('div');
-      empty.className = 'etl-chapter-scene-empty';
-      empty.textContent = summary.count > 0 && !cached
-        ? t('etl.scene.loading')
-        : t('etl.scene.empty');
-      el.appendChild(empty);
-      return;
-    }
-    const list = document.createElement('ol');
-    list.className = 'etl-chapter-scene-files';
-    const limit = Math.min(files.length, 40);
-    for (let i = 0; i < limit; i++) list.appendChild(makeSceneFileRow(chapter, files[i]));
-    el.appendChild(list);
-  }
-
-  function requestSceneDiff(chapter, path) {
-    const messageId = chapter && chapter.messageId ? chapter.messageId : '';
-    const key = sceneDiffKey(messageId, path);
-    if (!messageId || isSyntheticLiveId(messageId)) {
-      sceneDiffCache[key] = { pending: true, diff: '', binary: false };
-      paintChapterScene();
-      return;
-    }
-    const gen = ++sceneDiffGen;
-    const sid = getActiveSessionIdForSnapshot();
-    const url = '/api/sessions/' + encodeURIComponent(sid)
-      + '/chapters/' + encodeURIComponent(messageId)
-      + '/scene/diff?path=' + encodeURIComponent(path);
-    fetch(url, { credentials: 'same-origin', cache: 'no-store' })
-      .then((res) => (res && res.ok ? res.json() : null))
-      .catch(() => null)
-      .then((data) => {
-        if (gen !== sceneDiffGen) return;
-        sceneDiffCache[key] = data || { pending: true, diff: '', binary: false };
-        if (expandedScenePath === path && expandedSceneMessageId === messageId) paintChapterScene();
-      });
-  }
-
-  function renderChapterScene() {
-    try {
-      paintChapterScene();
-      const chapter = getSelectedChapter();
-      if (!chapter || !chapter.messageId || isSyntheticLiveId(chapter.messageId)) return;
-      if (chapter.live || chapter.status === 'running') return;
-      if (sceneDetailCache[chapter.messageId]) return;
-      const messageId = chapter.messageId;
-      const gen = ++sceneDetailGen;
-      const sid = getActiveSessionIdForSnapshot();
-      fetch('/api/sessions/' + encodeURIComponent(sid) + '/chapters/' + encodeURIComponent(messageId) + '/scene', {
-        credentials: 'same-origin',
-        cache: 'no-store',
-      }).then((res) => (res && res.ok ? res.json() : null)).catch(() => null).then((data) => {
-        if (gen !== sceneDetailGen || !data || data.messageId !== messageId) return;
-        sceneDetailCache[messageId] = data;
-        chapterSceneSummaries[messageId] = {
-          messageId,
-          fileCount: typeof data.fileCount === 'number' ? data.fileCount : (data.files || []).length,
-          test: data.test || 'none',
-          sealed: !!data.sealed,
-        };
-        const selected = getSelectedChapter();
-        if (selected && selected.messageId === messageId) {
-          paintChapterScene();
-          const node = chapterTimelineEl && chapterTimelineEl.querySelector(
-            '.etl-chapter-node[data-message-id="' + messageId.replace(/"/g, '\\"') + '"] .etl-chapter-scene-line',
-          );
-          if (node) fillChapterSceneLine(node, selected);
-        }
-      });
-    } catch (e) {
-      safeWarn('renderChapterScene', e);
-    }
-  }
-
-  function handleChapterSceneClick(event) {
-    try {
-      const target = event.target;
-      if (!target || !target.closest) return;
-      if (target.closest('.etl-chapter-scene-diff')) return;
-      const row = target.closest('.etl-chapter-scene-file');
-      if (!row) return;
-      event.preventDefault();
-      const path = row.getAttribute('data-path') || '';
-      const chapter = getSelectedChapter();
-      if (!chapter || !path) return;
-      const messageId = chapter.messageId || '';
-      if (expandedScenePath === path && expandedSceneMessageId === messageId) {
-        expandedScenePath = '';
-        expandedSceneMessageId = '';
-        paintChapterScene();
-        return;
-      }
-      expandedScenePath = path;
-      expandedSceneMessageId = messageId;
-      paintChapterScene();
-      if (!sceneDiffCache[sceneDiffKey(messageId, path)]) requestSceneDiff(chapter, path);
-    } catch (e) {
-      safeWarn('chapterSceneClick', e);
-    }
-  }
-
-  function bindChapterSceneEvents() {
-    if (!chapterSceneEl) return;
-    if (chapterSceneBoundEl === chapterSceneEl) return;
-    if (chapterSceneBoundEl && chapterSceneClickHandler) {
-      chapterSceneBoundEl.removeEventListener('click', chapterSceneClickHandler);
-    }
-    chapterSceneClickHandler = handleChapterSceneClick;
-    chapterSceneEl.addEventListener('click', chapterSceneClickHandler);
-    chapterSceneBoundEl = chapterSceneEl;
-  }
-
-  function fetchChapterScenes(sessionId) {
-    const sid = sessionId || getActiveSessionIdForSnapshot();
-    const gen = ++sceneSummaryGen;
-    fetch('/api/sessions/' + encodeURIComponent(sid) + '/chapter-scenes', {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    }).then((res) => (res && res.ok ? res.json() : null)).catch(() => null).then((data) => {
-      if (gen !== sceneSummaryGen || !data || !Array.isArray(data.chapters)) return;
-      const list = data.chapters;
-      const next = Object.create(null);
-      for (let i = 0; i < list.length; i++) {
-        const item = list[i];
-        if (!item || !item.messageId) continue;
-        next[item.messageId] = item;
-        const prev = sceneDetailCache[item.messageId];
-        if (prev && prev.fileCount !== item.fileCount) {
-          delete sceneDetailCache[item.messageId];
-          dropSceneDiffs(item.messageId);
-        }
-      }
-      chapterSceneSummaries = next;
-      renderChapterDirectory();
-    });
   }
 
   function makeChapterNode(chapter, index, isCurrent) {
@@ -2728,6 +2014,27 @@ export const ChatExecutionPlan = (() => {
     clockRow.className = 'etl-chapter-clock-row';
     clockRow.appendChild(timeEl);
     clockRow.appendChild(makeChapterRunDot(chapter.status));
+    if (chapter.status === 'interrupted') {
+      const sid = getActiveSessionIdForSnapshot();
+      const review = document.createElement('button');
+      review.type = 'button';
+      review.className = 'etl-interrupted-review';
+      review.textContent = getLocale() === 'en' ? 'Review interruption' : '核对中断任务';
+      review.addEventListener('click', event => {
+        event.stopPropagation();
+        const input = document.querySelector('#chat-input');
+        if (!input || sid !== getActiveSessionIdForSnapshot()) return;
+        const title = String(chapter.preview || '').slice(0, 160);
+        const prompt = getLocale() === 'en'
+          ? 'Read-only review of interrupted task ' + JSON.stringify(title) + '. Check files, Git changes and receipts. Report completed, uncertain and remaining steps. Do not replay actions or write files.'
+          : '只读核对中断的任务' + JSON.stringify(title) + '。请检查文件、Git 差异和已有回执，分别列出已完成、结果未知和待执行的步骤。不要重放操作或写入文件。';
+        if (document.documentElement.dataset.shell === 'mobile') window.ChatExecutionPlan?.minimize?.();
+        input.value += (input.value ? '\n' : '') + prompt;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.focus();
+      });
+      clockRow.appendChild(review);
+    }
 
     const titleRow = document.createElement('div');
     titleRow.className = 'etl-chapter-title-row';
@@ -2824,7 +2131,7 @@ export const ChatExecutionPlan = (() => {
     }
     const statusEl = node.querySelector('.chat-sidebar-item-run-dot');
     if (statusEl) applyChapterRunDot(statusEl, live.status);
-    node.classList.remove('status-running', 'status-done', 'status-failed', 'status-paused', 'status-stopped');
+    node.classList.remove('status-running', 'status-done', 'status-failed', 'status-paused', 'status-stopped', 'status-interrupted');
     node.classList.add('status-' + (live.status || 'done'));
     const clock = node.querySelector('.etl-chapter-clock');
     if (clock) {
@@ -2884,7 +2191,7 @@ export const ChatExecutionPlan = (() => {
     try {
       const target = event.target;
       if (!target || !target.closest) return;
-      if (target.closest('.etl-snapshot-restore-btn')) return;
+      if (target.closest('.etl-snapshot-restore-btn, .etl-interrupted-review')) return;
       const loadMore = target.closest('#etl-chapter-load-more');
       if (loadMore) {
         chapterVisibleLimit += 8;
@@ -2981,7 +2288,7 @@ export const ChatExecutionPlan = (() => {
         return false;
       }
       ensureLiveChapter();
-      let status = opts.status || liveChapterStatus();
+      let status = liveChapterMeta?.status === 'interrupted' ? 'interrupted' : opts.status || liveChapterStatus();
       if (status === 'running') status = 'done';
       const api = chronicleApi();
       let chapter = null;
@@ -3025,6 +2332,22 @@ export const ChatExecutionPlan = (() => {
       safeWarn('sealLiveChapter', e);
       return false;
     }
+  }
+
+  /** Old cached snapshots can outlive their worker. Keep completed tools and file evidence. */
+  function reconcileRestoredTools() {
+    if (!liveChapterMeta || window.ChatWebSocket?.isProcessing?.() !== false) return;
+    const unsettled = toolRecords.filter(tool => ['pending','running','interrupted'].includes(tool.status));
+    if (!unsettled.length) return;
+    for (const tool of unsettled) tool.status = 'interrupted';
+    for (const round of roundRecords) {
+      if (!getRoundTools(round).some(tool => tool.status === 'interrupted')) continue;
+      round.status = 'interrupted';
+      round.isFinal = false;
+    }
+    liveChapterMeta.status = 'interrupted';
+    lastTool.pending = false;
+    if (turnEndedAt == null) turnEndedAt = Math.max(turnStartedAt || 0, ...unsettled.map(t => t.callTs || 0));
   }
 
   function loadChapterIntoLive(chapter) {
@@ -3084,7 +2407,8 @@ export const ChatExecutionPlan = (() => {
     } else if (chapter.status && chapter.status !== 'running') {
       turnEndedAt = turnStartedAt ? turnStartedAt + (chapter.durationMs || 0) : Date.now();
     }
-    if (chapter.status === 'running' || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
+    reconcileRestoredTools();
+    if (liveChapterMeta.status === 'running' || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
       startTick();
     } else if (chapter.status && chapter.status !== 'running') {
       stopTick();
@@ -3094,6 +2418,7 @@ export const ChatExecutionPlan = (() => {
   function applyAssembledChapters(chapters, options) {
     options = options || {};
     if (!Array.isArray(chapters)) chapters = [];
+    chapters = reconcileHistoricalChapters(chapters);
     const keepLive = !!options.keepLive && (
       hasLiveProgress()
       || isTurnInFlight()
@@ -3347,6 +2672,7 @@ export const ChatExecutionPlan = (() => {
   }
 
   function roundVisualStatus(record) {
+    if (record.status === 'interrupted') return 'interrupted';
     if (record.isFinal && record.status === 'done') return 'done';
     const tools = getRoundTools(record);
     for (let i = 0; i < tools.length; i++) {
@@ -3357,49 +2683,20 @@ export const ChatExecutionPlan = (() => {
   }
 
   function roundStatusLabel(status) {
+    if (status === 'interrupted') return t('etl.status.interrupted');
     if (status === 'failed') return t('etl.status.failed');
     if (status === 'done') return t('etl.status.done');
     return t('etl.status.running');
   }
 
-  function humanizeToolName(toolName) {
-    if (!toolName) return 'Tool';
-    if (toolName === 'run_command') return 'Run Command';
-    if (toolName === 'read_file') return 'Read File';
-    if (toolName === 'write_file' || toolName === 'edit_file') return 'Edit File';
-    if (toolName === 'grep') return 'Grep';
-    if (toolName === 'glob') return 'Glob';
-    return toolName.replace(/_/g, ' ').replace(/\b\w/g, (c) =>  c.toUpperCase());
-  }
-
   function deriveRoundTitle(record) {
     if (record.isFinal) return t('etl.phase.final');
     const tools = getRoundTools(record);
-    if (!tools.length) {
-      return t('etl.planNext');
+    if (tools.length > 1 && tools.every(tool => tool.toolName === 'task')) {
+      return t('etl.delegateAgents', { n: tools.length });
     }
-    const commands = tools.filter((tool) => tool.toolName === 'run_command');
-    if (commands.length === tools.length) {
-      return commands.length === 1 ? inferToolIntent(commands[0]) : t('etl.runMany', { n: commands.length });
-    }
-    const reads = tools.filter((tool) => CONTEXT_READ_TOOLS[tool.toolName]);
-    if (reads.length === tools.length) {
-      return reads.length === 1 ? inferToolIntent(reads[0]) : t('etl.readMany', { n: reads.length });
-    }
-    const writes = tools.filter((tool) => CONTEXT_WRITE_TOOLS[tool.toolName]);
-    if (writes.length && !reads.length && !commands.length) {
-      return writes.length === 1 ? inferToolIntent(writes[0]) : t('etl.editMany', { n: writes.length });
-    }
-    const searches = tools.filter((tool) => CONTEXT_SEARCH_TOOLS[tool.toolName]);
-    if (searches.length === tools.length) {
-      return searches.length === 1 ? inferToolIntent(searches[0]) : t('etl.searchMany', { n: searches.length });
-    }
-    if (writes.length) return writes.length === 1 ? inferToolIntent(writes[0]) : t('etl.editMany', { n: writes.length });
-    if (commands.length) return inferToolIntent(commands[0]);
-    if (reads.length >= 2) return t('etl.readMany', { n: reads.length });
-    if (reads.length === 1) return inferToolIntent(reads[0]);
-    if (searches.length) return searches.length === 1 ? inferToolIntent(searches[0]) : t('etl.searchMany', { n: searches.length });
-    if (tools.length === 1) return inferToolIntent(tools[0]);
+    const title = roundToolTitle(tools);
+    if (title) return title;
     if (record.activeTitle) return clamp40(record.activeTitle);
     if (record.phase && PHASE_LABELS[record.phase]) return PHASE_LABELS[record.phase];
     return t('etl.roundRun', { n: record.iteration });
@@ -3519,31 +2816,6 @@ export const ChatExecutionPlan = (() => {
     }
   }
 
-  function actionObjectText(tool, count) {
-    const target = displayTarget(tool);
-    const text = target || inferToolIntent(tool);
-    return count > 1 ? `${text} ×${count}` : text;
-  }
-
-  function groupedRoundTools(tools) {
-    const groups = [];
-    const map = Object.create(null);
-    for (let i = 0; i < tools.length; i++) {
-      const tool = tools[i];
-      const key = displayTarget(tool) || inferToolIntent(tool);
-      let group = map[key];
-      if (!group) {
-        group = { tool, count: 0, ids: [] };
-        map[key] = group;
-        groups.push(group);
-      }
-      group.count++;
-      group.tool = tool;
-      if (tool.toolCallId) group.ids.push(tool.toolCallId);
-    }
-    return groups;
-  }
-
   function paintGroupedRoundActions(actions, tools) {
     if (!actions) return;
     const groups = groupedRoundTools(tools || []);
@@ -3565,7 +2837,7 @@ export const ChatExecutionPlan = (() => {
     if (typeof tool.resultTs === 'number') row.dataset.resultTs = String(tool.resultTs);
     const icon = document.createElement('span');
     icon.className = 'etl-round-action-icon etl-round-tool-icon';
-    icon.textContent = status === 'failed' ? '×' : '✓';
+    icon.textContent = status === 'interrupted' ? '?' : status === 'failed' ? '×' : '✓';
     const body = document.createElement('div');
     body.className = 'etl-round-action-body';
     const name = document.createElement('div');
@@ -3707,9 +2979,10 @@ export const ChatExecutionPlan = (() => {
         ) && (hasLiveProgress() || turnInFlight || !!liveChapterMeta);
         const assembled = api.assemble({
           uiMessages: ui,
+          activeTurn: turnInFlight || !!window.ChatWebSocket?.isProcessing?.(),
           structured,
           toolTraces: traces,
-          checkpointEntries: snapshotCheckpointEntries,
+          checkpointEntries: checkpointTimeline.state().entries,
           currentPlan: liveRunning ? currentPlan : null,
         });
         const lastCh = assembled && assembled.chapters && assembled.chapters.length
@@ -3765,7 +3038,7 @@ export const ChatExecutionPlan = (() => {
               callTs: toolTs,
               resultTs: toolTs + 100,
               status: 'done',
-              detail: formatToolArgsPreview(tc.name, tc.arguments),
+              detail: formatToolArgsPreview(tc.name, tc.arguments, window.ToolTraceFormat?.formatToolArgsDetailPreview),
               target: extractToolTarget(tc.name, tc.arguments),
               iteration,
             };
@@ -4137,7 +3410,7 @@ export const ChatExecutionPlan = (() => {
     if (typeof tool.callTs === 'number') row.dataset.callTs = String(tool.callTs);
     if (typeof tool.resultTs === 'number') row.dataset.resultTs = String(tool.resultTs);
     const icon = row.querySelector('.etl-round-action-icon');
-    if (icon) icon.textContent = status === 'failed' ? '×' : '✓';
+    if (icon) icon.textContent = status === 'interrupted' ? '?' : status === 'failed' ? '×' : '✓';
     const dur = row.querySelector('.etl-round-action-dur');
     if (dur) dur.textContent = formatToolDuration(tool);
   }
@@ -4505,7 +3778,7 @@ export const ChatExecutionPlan = (() => {
             callTs,
             resultTs: null,
             status: 'running',
-            detail: formatToolArgsPreview(toolName, step.toolArgs),
+            detail: formatToolArgsPreview(toolName, step.toolArgs, window.ToolTraceFormat?.formatToolArgsDetailPreview),
             target: extractToolTarget(toolName, step.toolArgs),
             iteration: round.iteration,
           };
@@ -4577,7 +3850,7 @@ export const ChatExecutionPlan = (() => {
           renderLlmActivity();
         }
         const resultName = (matched && matched.toolName) || step.toolName || '';
-        if (CONTEXT_WRITE_TOOLS[resultName] && step.toolSuccess !== false) {
+        if (isWriteTool(resultName) && step.toolSuccess !== false) {
           scheduleSnapshotTimelineRefresh();
         }
       }
@@ -4802,7 +4075,7 @@ export const ChatExecutionPlan = (() => {
         visible = !isPanelSuppressed();
         if (typeof turnStartedAt !== 'number' || typeof turnEndedAt === 'number') stopTick();
         applyVisibility();
-      } else if (hasRunningStep() || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
+      } else if (hasRunningStep(currentPlan) || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
         startTick();
       }
       notifyPetFoot();
@@ -4847,15 +4120,7 @@ export const ChatExecutionPlan = (() => {
       pendingRevealMessageId = '';
       setDockSheet('');
       // 文件列表来自 checkpoint；切会话/回滚时清视图，新一轮保留到下次拉取。
-      if (snapshotFilesRefreshTimer) {
-        clearTimeout(snapshotFilesRefreshTimer);
-        snapshotFilesRefreshTimer = 0;
-      }
-      if (opts.resetSessionFiles !== false) snapshotChangedFiles = [];
-      snapshotCheckpointIds = Object.create(null);
-      snapshotCheckpointEntries = [];
-      snapshotCursorMessageId = '';
-      snapshotCursorRestored = false;
+      checkpointTimeline.reset(opts.resetSessionFiles === false);
       try {
         if (window.ChatUI && typeof window.ChatUI.setCursorMessageId === 'function') {
           window.ChatUI.setCursorMessageId('');
@@ -5152,12 +4417,15 @@ export const ChatExecutionPlan = (() => {
       expandedRounds = Object.create(null);
       roundVisibleLimit = 20;
       if (Array.isArray(snapshot.sealedChapters)) {
-        sealedChapters = snapshot.sealedChapters;
+        sealedChapters = reconcileHistoricalChapters(snapshot.sealedChapters);
       }
       if (snapshot.liveChapterMeta && typeof snapshot.liveChapterMeta === 'object') {
         liveChapterMeta = { ...snapshot.liveChapterMeta };
+        reconcileRestoredTools();
       }
-      if (typeof snapshot.sealedToolCount === 'number') {
+      if (Array.isArray(snapshot.sealedChapters)) {
+        sealedToolCount = sealedChapters.reduce((count, ch) => count + (ch.toolCount || 0), 0);
+      } else if (typeof snapshot.sealedToolCount === 'number') {
         sealedToolCount = snapshot.sealedToolCount;
       }
 
@@ -5177,7 +4445,7 @@ export const ChatExecutionPlan = (() => {
         applyVisibility();
       }
       if (typeof turnStartedAt === 'number' && turnEndedAt === null) startTick();
-      else if (hasRunningStep()) startTick();
+      else if (hasRunningStep(currentPlan)) startTick();
       else if (isPlanComplete(currentPlan)) stopTick();
       notifyPetFoot();
       return true;
@@ -5197,55 +4465,6 @@ export const ChatExecutionPlan = (() => {
 
   // ── 检查点数据：回滚按钮挂在章节上；变更文件走底栏弹出层 ──
 
-  function normalizeChangedPath(p) {
-    const text = String(p || '').trim().split(/\r?\n/)[0] || '';
-    return text.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-  }
-
-  function applyCheckpointChangedFiles(files) {
-    snapshotChangedFiles = [];
-    if (!Array.isArray(files)) return;
-    for (let i = 0; i < files.length; i++) {
-      const fe = files[i];
-      if (!fe || typeof fe.path !== 'string') continue;
-      const path = normalizeChangedPath(fe.path);
-      if (!path) continue;
-      snapshotChangedFiles.push({
-        path,
-        op: fe.op || '修改',
-        ts: typeof fe.ts === 'number' ? fe.ts : 0,
-      });
-    }
-  }
-
-  function scheduleSnapshotTimelineRefresh() {
-    if (snapshotFilesRefreshTimer) clearTimeout(snapshotFilesRefreshTimer);
-    snapshotFilesRefreshTimer = setTimeout(() => {
-      snapshotFilesRefreshTimer = 0;
-      refreshSnapshotTimeline();
-    }, 400);
-  }
-
-  function snapshotFileName(p) {
-    const n = normalizeChangedPath(p);
-    const idx = n.lastIndexOf('/');
-    return idx >= 0 ? n.slice(idx + 1) : n;
-  }
-
-  function snapshotFileOpLabel(op) {
-    if (op === '新建') return t('etl.fileOp.add');
-    if (op === '删除') return t('etl.fileOp.delete');
-    if (op === '移动') return t('etl.fileOp.move');
-    return t('etl.fileOp.edit');
-  }
-
-  function snapshotFileBadgeClass(op) {
-    if (op === '新建') return 'etl-snapshot-file-badge--add';
-    if (op === '删除') return 'etl-snapshot-file-badge--del';
-    if (op === '移动') return 'etl-snapshot-file-badge--move';
-    return 'etl-snapshot-file-badge--edit';
-  }
-
   function notifySnapshotFileOpen(message, type) {
     try {
       if (window.Notification && typeof window.Notification.show === 'function') {
@@ -5258,59 +4477,6 @@ export const ChatExecutionPlan = (() => {
         window.ChatPage.notifyUser(message, type || 'info', { duration: 4000 });
       }
     } catch (_e2) { /* ignore */ }
-  }
-
-  const snapshotFileOpenInFlight = Object.create(null);
-
-  function openSnapshotChangedFile(relPath, btn) {
-    const filePath = normalizeChangedPath(relPath);
-    if (!filePath || snapshotFileOpenInFlight[filePath]) return;
-    snapshotFileOpenInFlight[filePath] = true;
-    if (btn) btn.disabled = true;
-    const sid = getActiveSessionIdForSnapshot();
-    fetch(`/api/sessions/${encodeURIComponent(sid)}/open-file`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: filePath }),
-    }).then((res) => {
-      return res.json().then((body) =>  ({ ok: res.ok, body: body || {} })).catch(() =>  ({ ok: false, body: { error: t('etl.locateFileFailed') } }));
-    }).then((result) => {
-      if (result.ok) return;
-      notifySnapshotFileOpen((result.body && result.body.error) || t('etl.locateFileFailed'), 'error');
-    }).catch((e) => {
-      safeWarn('openSnapshotChangedFile', e);
-      notifySnapshotFileOpen(t('etl.locateFileFailed'), 'error');
-    }).then(() => {
-      delete snapshotFileOpenInFlight[filePath];
-      if (btn) btn.disabled = false;
-    });
-  }
-
-  function buildSnapshotFileItem(file) {
-    const li = document.createElement('li');
-    li.className = 'etl-snapshot-file';
-    li.setAttribute('role', 'listitem');
-
-    const badge = document.createElement('span');
-    badge.className = `etl-snapshot-file-badge ${snapshotFileBadgeClass(file.op)}`;
-    badge.textContent = snapshotFileOpLabel(file.op);
-
-    const nameEl = document.createElement('button');
-    nameEl.type = 'button';
-    nameEl.className = 'etl-snapshot-file-name';
-    nameEl.textContent = snapshotFileName(file.path) || file.path;
-    nameEl.title = (file.path || '') + '\n' + t('etl.locateFileTitle');
-    nameEl.setAttribute('aria-label', t('etl.locateFile', { path: file.path || nameEl.textContent }));
-    nameEl.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      openSnapshotChangedFile(file.path, nameEl);
-    });
-
-    li.appendChild(badge);
-    li.appendChild(nameEl);
-    return li;
   }
 
   function collectSessionToolUsage() {
@@ -5413,41 +4579,12 @@ export const ChatExecutionPlan = (() => {
   }
 
   function renderSnapshotFiles() {
-    if (!snapshotFilesEl) return;
-    if (dockSheetKind === 'tools') return;
+    if (!snapshotFilesEl || dockSheetKind === 'tools') return;
     try {
-      const titleEl = snapshotFilesEl.querySelector('.etl-files-sheet-title');
-      const countEl = snapshotFilesEl.querySelector('#etl-snapshot-files-count');
-      const emptyEl = snapshotFilesEl.querySelector('.etl-snapshot-files-empty');
-      const list = snapshotFilesEl.querySelector('#etl-snapshot-files-list');
-      if (!list) return;
-      const files = snapshotChangedFiles.slice(0, 200);
-      if (titleEl) titleEl.textContent = files.length ? t('etl.changedFilesCount', { n: files.length }) : t('etl.changedFiles');
-      if (countEl) countEl.textContent = files.length ? t('etl.filesCount', { n: files.length }) : t('etl.noFiles');
-      if (emptyEl) emptyEl.textContent = t('etl.noChanges');
-      list.innerHTML = '';
-      if (!files.length) {
-        if (emptyEl) emptyEl.classList.remove('hidden');
-        list.classList.add('hidden');
-        renderFooter();
-        return;
-      }
-      if (emptyEl) emptyEl.classList.add('hidden');
-      list.classList.remove('hidden');
-      for (let i = 0; i < files.length; i++) {
-        list.appendChild(buildSnapshotFileItem(files[i]));
-      }
+      paintSnapshotFiles(snapshotFilesEl, checkpointTimeline.state().files);
       renderFooter();
     } catch (e) {
       safeWarn('renderSnapshotFiles', e);
-    }
-  }
-
-  function refreshSnapshotFiles() {
-    try {
-      renderSnapshotFiles();
-    } catch (e) {
-      safeWarn('refreshSnapshotFiles', e);
     }
   }
 
@@ -5472,71 +4609,16 @@ export const ChatExecutionPlan = (() => {
     return snapshotCanRestoreFn ? !!snapshotCanRestoreFn() : true;
   }
 
-  function rememberSnapshotCheckpointIds(entries, cursorMessageId, cursorRestored) {
-    snapshotCheckpointIds = Object.create(null);
-    snapshotCheckpointEntries = [];
-    snapshotCursorMessageId = cursorMessageId || '';
-    snapshotCursorRestored = !!cursorRestored;
-    if (!Array.isArray(entries)) return;
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      const mid = entry && entry.messageId;
-      if (!mid) continue;
-      snapshotCheckpointIds[mid] = true;
-      if (entry.isCursor) snapshotCursorMessageId = mid;
-      if (entry.isRestoredCursor) snapshotCursorRestored = true;
-      snapshotCheckpointEntries.push({
-        messageId: mid,
-        userMessageTime: typeof entry.userMessageTime === 'number' ? entry.userMessageTime : null,
-        createdAt: entry.createdAt || '',
-        preview: entry.preview || '',
-        isCursor: !!entry.isCursor,
-        isRestoredCursor: !!entry.isRestoredCursor,
-      });
-    }
-  }
-
-  function hasSnapshotCheckpoint(messageId) {
-    return !!(messageId && snapshotCheckpointIds[messageId]);
-  }
-
-  function getSnapshotCheckpointEntries() {
-    return snapshotCheckpointEntries.slice();
-  }
-
-  function getSnapshotCursorMessageId() {
-    return snapshotCursorMessageId || '';
-  }
-
-  function isSnapshotCursorMessage(messageId) {
-    return !!(messageId && snapshotCursorMessageId && messageId === snapshotCursorMessageId);
-  }
-
-  function isSnapshotCursorRestored() {
-    return !!snapshotCursorRestored;
-  }
-
-  /** 只有回滚落到该节点后才隐藏回滚；仅「当前位置」不够。 */
-  function isSnapshotRestoreHidden(messageId) {
-    return isSnapshotCursorMessage(messageId) && snapshotCursorRestored;
-  }
-
-  function syncSnapshotCheckpointsToChatUi(entries) {
-    const ids = [];
-    if (Array.isArray(entries)) {
-      for (let i = 0; i < entries.length; i++) {
-        if (entries[i] && entries[i].messageId) ids.push(entries[i].messageId);
-      }
-    }
+  function syncSnapshotCheckpointsToChatUi() {
+    const state = checkpointTimeline.state();
+    const ids = Array.from(state.ids);
     try {
       if (window.ChatUI && typeof window.ChatUI.mergeCheckpointMessageIds === 'function') {
         window.ChatUI.mergeCheckpointMessageIds(ids);
       } else if (window.ChatUI && typeof window.ChatUI.setCheckpointMessageIds === 'function') {
         window.ChatUI.setCheckpointMessageIds(ids);
       }
-      if (window.ChatUI && typeof window.ChatUI.setCursorMessageId === 'function') {
-        window.ChatUI.setCursorMessageId(snapshotCursorMessageId, snapshotCursorRestored);
-      }
+      window.ChatUI?.setCursorMessageId?.(state.cursorMessageId, state.cursorRestored);
     } catch (_e) { /* ignore */ }
   }
 
@@ -5593,41 +4675,18 @@ export const ChatExecutionPlan = (() => {
     return restoreBtn;
   }
 
-  function applyCheckpointPayload(payload) {
-    const entries = payload && Array.isArray(payload.entries) ? payload.entries : [];
-    rememberSnapshotCheckpointIds(entries, payload && payload.cursorMessageId, payload && payload.cursorRestored);
-    syncSnapshotCheckpointsToChatUi(entries);
-    applyCheckpointChangedFiles(payload && payload.changedFiles);
+  function refreshSnapshotTimeline() {
+    void checkpointTimeline.refresh();
+  }
+
+  function renderCheckpointTimeline() {
+    syncSnapshotCheckpointsToChatUi();
     bindLiveChapterIdentity();
     renderDockSheet();
     renderChapterDirectory();
     fetchChapterScenes(getActiveSessionIdForSnapshot());
     renderRoundTimeline(true);
     notifySnapshotRestoreAvailability();
-  }
-
-  function fetchSnapshotTimeline(sessionId, done) {
-    const gen = ++snapshotFetchGeneration;
-    const sid = sessionId || getActiveSessionIdForSnapshot();
-    fetch(`/api/sessions/${encodeURIComponent(sid)}/checkpoints`, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    }).then((res) => {
-      if (!res.ok) return null;
-      return res.json();
-    }).catch(() =>  null).then((data) => {
-      if (gen !== snapshotFetchGeneration) return;
-      applyCheckpointPayload(data || { entries: [] });
-      if (typeof done === 'function') done(data);
-    });
-  }
-
-  function refreshSnapshotTimeline() {
-    try {
-      fetchSnapshotTimeline(getActiveSessionIdForSnapshot());
-    } catch (e) {
-      safeWarn('refreshSnapshotTimeline', e);
-    }
   }
 
   /**
@@ -5644,10 +4703,7 @@ export const ChatExecutionPlan = (() => {
   function notifySnapshotRestoreAvailability() {
     if (!chapterTimelineEl) return;
     const list = chapterTimelineEl.querySelector('.etl-chapter-list');
-    if (!list) {
-      refreshSnapshotTimeline();
-      return;
-    }
+    if (!list) return;
     const btns = list.querySelectorAll('.etl-snapshot-restore-btn');
     Array.prototype.forEach.call(btns, (btn) => {
       applySnapshotRestoreButtonState(btn, btn.getAttribute('data-message-id') || '');

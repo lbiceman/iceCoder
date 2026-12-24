@@ -336,6 +336,14 @@ textarea.skills-detail-content {
   background: var(--bg-input);
 }
 
+.agent-save-error {
+  align-self: center;
+  margin-right: auto;
+  overflow-wrap: anywhere;
+  color: var(--danger, #c43b3b);
+  font-size: 13px;
+}
+
 .skills-editor-foot {
   display: flex;
   justify-content: flex-end;

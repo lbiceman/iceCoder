@@ -150,9 +150,9 @@ export interface HarnessConfig {
   /** 权限规则 */
   permissions?: ToolPermissionRule[];
   /**
-   * 为 true 时跳过 confirm、破坏性操作确认、Shell 黑名单确认、工作区外写入确认，
+   * 为 true 时跳过 confirm、破坏性操作确认、工作区外写入确认，
    * 以及 Shell 协作里的文件工具确认。
-   * 显式 deny、Shell 硬拦截和 HostGuard 仍生效。
+   * 显式 deny、Shell 硬拦截、HostGuard 和已启用的进程沙箱仍生效。
    */
   skipPermissionChecks?: boolean;
   /** 上下文压缩阈值（消息数量，向后兼容） */
@@ -167,7 +167,7 @@ export interface HarnessConfig {
   compactionMaxReinjectFiles?: number;
   /** confirm 权限的回调：返回 true 允许，false 拒绝 */
   onConfirm?: (toolName: string, args: Record<string, any>, signal?: AbortSignal) => Promise<boolean>;
-  /** Shell 黑名单或工作区外写入需要确认时的回调。skipPermissionChecks 为 true 时不会调用。 */
+  /** 破坏性 Shell 操作或工作区外写入需要确认时的回调。skipPermissionChecks 为 true 时不会调用。 */
   onShellMandatoryConfirm?: (
     request: import('./harness-permission-runtime.js').ShellMandatoryConfirmRequest,
     signal?: AbortSignal,

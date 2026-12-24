@@ -1,18 +1,5 @@
-/**
- * Shell 协作模式 — 可配置敏感命令分类与组合/嵌套解析。
- *
- * 命中设置 shellBlacklist 正则 → shellMandatoryConfirm；未命中返回 null。
- * hard block / 宿主保护由 shell-sandbox 独立处理。
- *
- * @see docs/requirement/shell-交互协管-slash-shell.md §8.1.2
- */
-
+/** Confirmation for destructive actions, independent of the OS sandbox. */
 import { createHash } from 'node:crypto';
-import {
-  readShellBlacklistPatternsSync,
-  resetShellBlacklistCache,
-  resolveShellBlacklistPatterns,
-} from './shell-sandbox.js';
 import {
   collectExpandedShellCommands,
   splitShellCommandSegments,
@@ -60,7 +47,7 @@ const CATEGORY_BY_PATTERN_PREFIX: ReadonlyArray<{
   },
 ];
 
-const DEFAULT_CATEGORY = 'Shell 强制确认规则';
+const DEFAULT_CATEGORY = '高风险操作';
 const DEFAULT_IMPACT = '该命令可能产生高风险或不可逆影响，执行前需人工确认';
 
 function inferCategory(matchedPattern: string): { category: string; impact: string } {
@@ -99,7 +86,35 @@ export function collectShellCommandSegments(command: string): string[] {
   return collectExpandedShellCommands(command);
 }
 
-function matchConfigurablePattern(
+const destructiveCommands = [
+  'rm\\s+-rf',
+  'rm\\s+-fr',
+  'rmdir\\s+/s',
+  'rd\\s+/s',
+  'format\\s+[a-z]:',
+  '\\bmkfs\\b',
+  'dd\\s+if=',
+  ':>\\s*/etc/',
+  '\\bshutdown\\b',
+  '\\breboot\\b',
+  '\\bhalt\\b',
+  '\\bpoweroff\\b',
+  'git\\s+push\\s+.*(-f(?![a-z])|--force(?!-with-lease))',
+  'git\\s+reset\\s+--hard',
+  'git\\s+clean\\s+.*-f',
+  '\\bdel\\s+/[fq]',
+  '\\berase\\s+/[fq]',
+  '\\bdiskpart\\b',
+  '\\bfdisk\\b',
+  '\\bdropdb\\b',
+  'DROP\\s+(TABLE|DATABASE)',
+  '\\bfind\\b.*\\s-delete\\b',
+  '\\bshred\\b',
+  '>\\s*/dev/sd',
+  '\\btruncate\\b.*-s\\s*0',
+].map(pattern => new RegExp(pattern,'i'));
+
+function matchDestructiveCommand(
   segment: string,
   patterns: RegExp[],
 ): { matchedPattern: string } | null {
@@ -113,24 +128,23 @@ function matchConfigurablePattern(
 
 /**
  * 对整条命令（含组合/嵌套）做风险分类。
- * 仅当命中配置 shellBlacklist 正则时返回风险对象；否则 null。
+ * 此处仅决定是否询问用户，不能放宽进程权限。
  */
 export function classifyShellCollabCommandRisk(
   command: string,
-  options?: { configPath?: string; patterns?: RegExp[] },
+  options?: { patterns?: RegExp[] },
 ): ShellCollabCommandRisk | null {
   const trimmed = command.trim();
   if (!trimmed) return null;
 
-  const patterns = options?.patterns
-    ?? readShellBlacklistPatternsSync(options?.configPath);
+  const patterns = options?.patterns ?? destructiveCommands;
   if (patterns.length === 0) return null;
 
   const normalized = normalizeShellCommand(trimmed);
   const segments = collectShellCommandSegments(trimmed);
 
   for (const segment of segments) {
-    const hit = matchConfigurablePattern(segment, patterns);
+    const hit = matchDestructiveCommand(segment, patterns);
     if (hit) {
       const { category, impact } = inferCategory(hit.matchedPattern);
       return {
@@ -157,14 +171,4 @@ export function redactShellCommandForDisplay(command: string): string {
       /((?:^|\s)(?:password|passwd|token|secret)\s*=\s*)(\S+)/gi,
       '$1[redacted]',
     );
-}
-
-/** 测试或配置热更新后重置黑名单缓存（转发 shell-sandbox）。 */
-export function resetShellCollabCommandRiskCache(): void {
-  resetShellBlacklistCache();
-}
-
-/** 解析配置中的 shellBlacklist 字符串列表（测试用）。 */
-export function resolveShellCollabConfirmPatterns(value: unknown): string[] {
-  return resolveShellBlacklistPatterns(value);
 }

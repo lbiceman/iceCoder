@@ -113,4 +113,6 @@ export interface HarnessRunState {
   lastSentEstimatedTokens?: number;
   /** 续跑 checkpoint 短摘要（emergency fork 复用） */
   activeCheckpointResumeSummary?: UnifiedMessage;
+  /** Unconfirmed effects from a previous process, distinct from the current tool batch. */
+  interruptedEffects?: string[];
 }

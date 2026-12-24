@@ -225,7 +225,9 @@ export function recordPersistedToolTraceDiff(
   diffSource: string | null | undefined,
 ): void {
   if (!toolCallId || !diffSource || isSessionTombstoned(sessionId)) return;
-  void persistToolTraceDiff(SESSIONS_DIR, sessionId, toolCallId, diffSource);
+  void persistToolTraceDiff(SESSIONS_DIR, sessionId, toolCallId, diffSource).catch(error => {
+    console.warn('[chat-ws] 保存工具差异失败', sessionId, (error as Error).message);
+  });
 }
 
 /** 把一条 step 事件 fold 进运行中快照，便于新订阅者重建 UI */

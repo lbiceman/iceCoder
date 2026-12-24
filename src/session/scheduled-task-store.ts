@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { processExited, withStoreClaim } from '../core/process-claims.js';
 import { promises as fs } from 'node:fs';
 import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
 
@@ -56,6 +57,12 @@ export interface ScheduledTask {
   createdAt: number;
   updatedAt: number;
   lastRunAt: number | null;
+  /** The first scheduled occurrence skipped at the most recent startup. */
+  lastMissedAt?: number;
+  /** Opt-in. Only the most recent occurrence within 24 hours is eligible. */
+  catchUp?: boolean;
+  lastCatchUpAt?: number;
+  runOwnerPid?: number;
   nextRunAt: number | null;
   lastStatus: 'idle' | 'queued' | 'success' | 'error';
   lastError: string | null;
@@ -79,6 +86,7 @@ export type ScheduledTaskCreateInput = {
   weekdays?: number[];
   monthDays?: number[];
   once?: boolean;
+  catchUp?: boolean;
   sessionId: string;
   enabled: boolean;
 };
@@ -98,6 +106,7 @@ export type ScheduledTaskUpdatePatch = Partial<
     | 'weekdays'
     | 'monthDays'
     | 'once'
+    | 'catchUp'
     | 'enabled'
     | 'autoApprove'
   >
@@ -293,6 +302,7 @@ function normalizeLoadedTask(task: ScheduledTask): ScheduledTask {
     weekdays: Array.isArray(task.weekdays) ? task.weekdays : [],
     monthDays: Array.isArray(task.monthDays) ? task.monthDays : [],
     once: task.once === true,
+    catchUp: task.catchUp === true,
   };
   if (legacyImageUrls.length > 0) normalized.legacyImageUrls = legacyImageUrls;
   else delete normalized.legacyImageUrls;
@@ -300,6 +310,7 @@ function normalizeLoadedTask(task: ScheduledTask): ScheduledTask {
 }
 
 function validateCreateInput(input: ScheduledTaskCreateInput): ScheduledTaskSchedule & {
+  catchUp: boolean;
   name: string;
   prompt: string;
   autoApprove?: boolean;
@@ -324,6 +335,7 @@ function validateCreateInput(input: ScheduledTaskCreateInput): ScheduledTaskSche
     files: input.files ?? [],
     ...schedule,
     once: input.once === true,
+    catchUp: input.catchUp === true,
     sessionId,
     enabled: input.enabled,
     autoApprove: input.autoApprove === true,
@@ -341,7 +353,12 @@ export class ScheduledTaskStore {
   ) {}
 
   private runExclusive<T>(op: () => Promise<T>): Promise<T> {
-    const run = this.opTail.then(op, op);
+    const transaction = () => withStoreClaim(this.filePath, async () => {
+      // A different scheduler may have persisted a newer version while we waited.
+      this.tasks = null;
+      return op();
+    });
+    const run = this.opTail.then(transaction, transaction);
     this.opTail = run.then(
       () => undefined,
       () => undefined,
@@ -494,6 +511,7 @@ export class ScheduledTaskStore {
       const updated: ScheduledTask = {
         ...current,
         autoApprove: patch.autoApprove ?? current.autoApprove ?? false,
+        catchUp: patch.catchUp ?? current.catchUp ?? false,
         name,
         prompt,
         skillFilenames,
@@ -555,14 +573,51 @@ export class ScheduledTaskStore {
     });
   }
 
-  async updateRunState(id: string, patch: ScheduledTaskRunStatePatch): Promise<ScheduledTask> {
+  /** Compare and advance one due occurrence in a single cross-process transaction. */
+  async claimDue(expected: ScheduledTask, nextRunAt: number | null, missed = false,
+    reservation?: { startedAt: number; catchUpAt?: number }): Promise<boolean> {
+    return this.runExclusive(async () => {
+      const tasks = await this.ensureLoaded();
+      const i = tasks.findIndex(t => t.id === expected.id);
+      const current = tasks[i];
+      if (!current?.enabled || current.nextRunAt === null ||
+          current.nextRunAt !== expected.nextRunAt || current.updatedAt !== expected.updatedAt ||
+          current.createdAt !== expected.createdAt || current.sessionId !== expected.sessionId ||
+          current.once !== expected.once || current.prompt !== expected.prompt ||
+          current.lastRunAt !== expected.lastRunAt || current.runOwnerPid !== expected.runOwnerPid ||
+          current.catchUp !== expected.catchUp || current.lastStatus !== expected.lastStatus ||
+          current.autoApprove !== expected.autoApprove || !sameSchedule(current, expected)) return false;
+      if (reservation && current.lastStatus === 'queued') return false;
+      const next = tasks.slice();
+      next[i] = { ...current, enabled: nextRunAt !== null, nextRunAt, updatedAt: this.now(),
+        ...(missed ? {lastMissedAt: current.nextRunAt} : {}),
+        ...(reservation ? {lastRunAt:reservation.startedAt, lastError:null, lastStatus:'queued' as const,
+          runOwnerPid:process.pid} : {}),
+        ...(reservation?.catchUpAt != null ? {lastCatchUpAt:reservation.catchUpAt} : {}) };
+      await this.persist(next);
+      return true;
+    });
+  }
+
+  // Called inside the same store transaction as the state transition. A second
+  // server can neither start a duplicate run nor mark the live owner interrupted.
+  async updateRunState(id: string, patch: ScheduledTaskRunStatePatch, interrupted?: ScheduledTask): Promise<ScheduledTask> {
     return this.runExclusive(async () => {
       const tasks = await this.ensureLoaded();
       const index = tasks.findIndex((t) => t.id === id);
       if (index < 0) throw new Error(`定时任务不存在: ${id}`);
       const current = tasks[index]!;
+      const activeOwner = current.lastStatus === 'queued' && Number.isSafeInteger(current.runOwnerPid) &&
+        current.runOwnerPid! > 0 && !processExited(current.runOwnerPid!);
+      if (interrupted && (activeOwner || current.lastStatus !== 'queued' ||
+          interrupted.lastRunAt !== current.lastRunAt || interrupted.runOwnerPid !== current.runOwnerPid)) {
+        return cloneTask(current);
+      }
+      if (activeOwner && patch.lastStatus === 'queued') throw Error('上一次执行尚未结束，请稍后再试');
+      if (activeOwner && current.runOwnerPid !== process.pid) return cloneTask(current);
       const updated: ScheduledTask = {
         ...current,
+        ...(patch.lastStatus === undefined ? {} : {runOwnerPid:patch.lastStatus === 'queued' ? process.pid : undefined}),
         ...(patch.lastRunAt !== undefined ? { lastRunAt: patch.lastRunAt } : {}),
         ...(patch.lastStatus !== undefined ? { lastStatus: patch.lastStatus } : {}),
         ...(patch.lastError !== undefined ? { lastError: patch.lastError } : {}),

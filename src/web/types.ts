@@ -97,12 +97,8 @@ export interface IceCoderConfigFile {
    * 缺失或非 `true` 时不注入。仅 Windows 会真正注册这些工具。
    */
   useWindows?: boolean;
-  /**
-   * Shell 协作强制确认规则（字符串正则，不含首尾 `/`）。
-   * 缺失时使用内置默认；空数组 `[]` 表示仅保留不可配置的 hard block / 宿主保护。
-   * 字段名为兼容既有配置暂保留 shellBlacklist。
-   */
-  shellBlacklist?: string[];
+  /** 在操作系统沙箱中启动新的 Shell 和 PTY，缺失时保持兼容。 */
+  sandboxEnabled?: boolean;
   /**
    * 执行透明层 UI 偏好（Web 配置页可改）。
    * 缺失时使用内置默认。

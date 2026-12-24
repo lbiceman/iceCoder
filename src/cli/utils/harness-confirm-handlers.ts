@@ -39,7 +39,7 @@ export function createCliOnConfirm(spinner?: CliConfirmSpinner) {
   }, signal);
 }
 
-/** 终端版 Shell 确认（黑名单或工作区外写入）。跳过权限确认开启时不会走到这里。 */
+/** 终端版 Shell 确认（破坏性操作或工作区外写入）。跳过权限确认开启时不会走到这里。 */
 export function createCliOnShellMandatoryConfirm(spinner?: CliConfirmSpinner) {
   return async (request: ShellMandatoryConfirmRequest, signal?: AbortSignal): Promise<boolean> => queuedConfirm(async () => {
     spinner?.stop();

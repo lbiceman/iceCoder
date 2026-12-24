@@ -70,10 +70,10 @@ export const AgentsPage = (() => {
   }
 
   function toolGridHtml(selected) {
-    const picked = {};
+    const picked = Object.create(null);
     const list = selected || [];
     for (let i = 0; i < list.length; i++) picked[list[i]] = true;
-    const known = {};
+    const known = Object.create(null);
     let html = '<div class="agent-tool-grid">';
     for (let i = 0; i < toolCatalog.length; i++) {
       const tool = toolCatalog[i];
@@ -120,6 +120,7 @@ export const AgentsPage = (() => {
         toolGridHtml(row.tools) +
       '</div>' +
       '<div class="skills-editor-foot">' +
+        '<span class="agent-save-error" role="alert"></span>' +
         '<button type="button" class="skills-btn" data-action="cancel">' + t('common.cancel') + '</button>' +
         '<button type="submit" class="skills-btn skills-btn-primary">' + t('common.save') + '</button>' +
       '</div></form>';
@@ -211,25 +212,35 @@ export const AgentsPage = (() => {
       .then((res) => res.json())
       .then((data) => {
         toolCatalog = Array.isArray(data && data.tools) ? data.tools : [];
-        if (creating || editingId) paintDetail();
+        if (creating || editingId) {
+          const grid = containerEl?.querySelector('#agents-detail .agent-tool-grid');
+          if (grid) grid.outerHTML = toolGridHtml(selectedToolsFrom(grid));
+          else paintDetail();
+        }
       })
       .catch(() => { toolCatalog = []; });
   }
 
   function save(form) {
     if (busy) return;
+    const error = form.querySelector('.agent-save-error');
+    if (error) error.textContent = '';
+    function showError(message) {
+      if (error) error.textContent = message;
+      window.Notification && window.Notification.error(message);
+    }
     const body = formValues(form);
     const id = form.getAttribute('data-id') || '';
     if (!id && !body.id) {
-      window.Notification && window.Notification.error(t('agents.commandRequired'));
+      showError(t('agents.commandRequired'));
       return;
     }
     if (!body.name) {
-      window.Notification && window.Notification.error(t('agents.nameRequired'));
+      showError(t('agents.nameRequired'));
       return;
     }
     if (!String(body.prompt || '').trim()) {
-      window.Notification && window.Notification.error(t('agents.promptRequired'));
+      showError(t('agents.promptRequired'));
       return;
     }
     busy = true;
@@ -256,7 +267,7 @@ export const AgentsPage = (() => {
       })
       .catch((err) => {
         busy = false;
-        window.Notification && window.Notification.error(err.message || t('agents.createFailed'));
+        showError(err.message || t('agents.createFailed'));
       });
   }
 

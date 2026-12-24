@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { compareReview, reviewStatus, reviewDiff, changeReview, reviewWorktrees } from '../../src/tools/builtin/git-review.js';
+import { compareReview, reviewStatus, reviewDiff, changeReview, reviewWorktrees, reviewOverview } from '../../src/tools/builtin/git-review.js';
 import { createReviewChangesTool } from '../../src/tools/builtin/review-changes.js';
 import { resolveGitExecutable } from '../../src/tools/builtin/git-tool.js';
 import { createDraft, readDelivery, summarizeChecks, type GitHubApi } from '../../src/tools/builtin/github-delivery.js';
@@ -26,6 +26,15 @@ describe('Git review in a disposable repository', () => {
     git('commit', '-qm', 'initial');
   });
   afterEach(async () => { await rm(dir, { force: true, recursive: true, maxRetries: 5 }); });
+
+  it('counts a file only once when it has both staged and unstaged edits', async () => {
+    const branch = git('branch','--show-current').trim();
+    expect(await reviewOverview(root)).toEqual({branch,changed:0});
+    await writeFile(path.join(root,file),'staged');
+    git('add','--',file);
+    await writeFile(path.join(root,file),'pending');
+    expect(await reviewOverview(root)).toEqual({branch,changed:1});
+  });
 
   function fixture(){
     git('remote','add','origin','git@github.com:example/project.git');
@@ -63,6 +72,32 @@ describe('Git review in a disposable repository', () => {
     state.fail=true;
     expect(await readDelivery(root,api)).toMatchObject({pr:{number:42},ci:{state:'failure'},verified:false,comments:[{current:true}]});
   },45000);
+  it.each([true,false])('reconciles an ambiguous POST only for an exact draft match (%s)',async matches=>{
+    const {state,api}=fixture();
+    const {version}=await readDelivery(root,api);
+    const transport:GitHubApi=async(endpoint,payload)=>{
+      if(payload){ await api(endpoint,payload); throw Error('timeout after write'); }
+      if(state.open&&endpoint.includes('/pulls?'))return [{number:42,draft:true,title:'fix',body:matches?'tests':'other',
+        head:{sha:state.head,ref:'feature/one',repo:{full_name:'example/project'}},
+        base:{sha:state.base,ref:'main',repo:{full_name:'example/project'}}}];
+      return api(endpoint);
+    };
+    const result=createDraft(root,{version,title:'fix',body:'tests'},transport);
+    if(matches) await expect(result).resolves.toMatchObject({number:42,reconciled:true});
+    else await expect(result).rejects.toThrow(/未确认/);
+    expect(state.posts).toBe(1);
+  });
+  it.each([true,false])('never marks duplicate or failing check pages green (%s)',async duplicate=>{
+    const {state,api}=fixture();
+    const delivery=await readDelivery(root,async endpoint=>{
+      if(!endpoint.includes('/check-runs?'))return api(endpoint);
+      const second=endpoint.includes('&page=2');
+      return {total_count:2,check_runs:[{id:second&&!duplicate?2:1,head_sha:state.head,name:'ci',status:'completed',
+        conclusion:second?'failure':'success'}]};
+    });
+    expect(delivery.verified).toBe(false);
+    expect(delivery.ci).toMatchObject({state:duplicate?'unknown':'failure',complete:!duplicate});
+  });
   it('rejects dirty, moved base, mismatched commit and unexpected origin without sending',async()=>{
     const {state,api}=fixture();
     const {version}=await readDelivery(root,api);

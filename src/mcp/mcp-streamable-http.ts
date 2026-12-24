@@ -188,7 +188,7 @@ export class StreamableHttpSession {
         headers: this.buildHeaders(),
         body: JSON.stringify(message),
         signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
-        redirect: 'follow',
+        redirect: 'error',
       });
     } catch (err) {
       if (signal?.aborted) throw signal.reason;
@@ -206,6 +206,10 @@ export class StreamableHttpSession {
     signal?: AbortSignal,
   ): Promise<JsonRpcResponse> {
     const response = await this.post(message, timeoutMs, signal);
+    if (!response.ok && Object.keys(this.extraHeaders).some(h => h.toLowerCase() === 'authorization')) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(httpStatusError(this.serverName, response.status));
+    }
     this.captureSessionId(response);
 
     const contentType = mediaType(response.headers.get('content-type'));
@@ -267,8 +271,8 @@ export class StreamableHttpSession {
       }
       return;
     }
-    const text = await response.text().catch(() => '');
-    throw new Error(httpStatusError(this.serverName, response.status, snippet(text)));
+    await response.body?.cancel().catch(() => {});
+    throw new Error(httpStatusError(this.serverName, response.status));
   }
 
   async close(): Promise<void> {
@@ -280,7 +284,7 @@ export class StreamableHttpSession {
         method: 'DELETE',
         headers: this.buildHeaders(),
         signal: AbortSignal.timeout(5_000),
-        redirect: 'follow',
+        redirect: 'error',
       });
     } catch {
       /* 规范允许 405；关闭失败不影响本地状态 */
@@ -294,7 +298,7 @@ function snippet(text: string): string {
 
 function httpStatusError(serverName: string, status: number, detail?: string): string {
   const hint = status === 401 || status === 403
-    ? '（请检查 headers.Authorization）'
+    ? '（请检查 bearerTokenEnv、headers.Authorization 和服务端访问权限）'
     : '';
   const extra = detail ? `: ${detail}` : '';
   return `MCP server ${serverName} HTTP ${status}${hint}${extra}`;

@@ -17,6 +17,7 @@ import { resolveMcpServerLaunch } from './resolve-mcp-command.js';
 import { StreamableHttpSession } from './mcp-streamable-http.js';
 import {
   resolveMcpHttpUrl,
+  mcpHttpHeaders,
   resolveMcpTransportKind,
 } from './mcp-transport.js';
 import type {
@@ -163,7 +164,7 @@ export class MCPClient {
     const url = resolveMcpHttpUrl(this.config);
     this.http = new StreamableHttpSession({
       url,
-      headers: this.config.headers,
+      headers: mcpHttpHeaders(this.config),
       serverName: this.serverName,
     });
     console.log(`[mcp:${this.serverName}] 使用 Streamable HTTP: ${url.origin}${url.pathname}`);

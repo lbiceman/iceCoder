@@ -1,4 +1,4 @@
-// @ts-nocheck
+import { updateProjectOverview } from './views/project-overview.ts';
 import { getLocale, t } from './i18n.ts';
 /**
  * 聊天空状态欢迎页：状态卡片、快速上手与当前上下文。
@@ -84,7 +84,7 @@ export const ChatWelcome = (() => {
     }).join('');
 
     return (
-      `<div class="chat-welcome-inner"><header class="chat-welcome-header"><div class="chat-welcome-brand"><div class="chat-welcome-headings"><h1 class="chat-welcome-title">${t('welcome.ready')}</h1><p class="chat-welcome-lead">${t('welcome.lead')}</p></div></div></header>${actions}<div class="ice-recent" hidden></div><details class="ice-details"><summary>${en ? 'Shortcuts and runtime details' : '快捷指令与运行状态'}</summary><div class="chat-welcome-stats"><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon">${statIconSvg('memory')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">Memory</span><span class="chat-welcome-stat-value" data-welcome-memory>${t('common.loadingPage')}</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-harness" data-welcome-harness-icon>${statIconSvg('harness')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">Harness</span><span class="chat-welcome-stat-value" data-welcome-harness title="${t('welcome.harnessTitle')}">—</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-pipeline" data-welcome-pipeline-icon>${statIconSvg('l2')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">${t('welcome.gate')}</span><span class="chat-welcome-stat-value" data-welcome-pipeline title="${t('welcome.gateTitle')}">—</span></div></div></div><section class="chat-welcome-section"><h2 class="chat-welcome-section-title">${t('welcome.quick')}</h2><div class="chat-welcome-tips">${tipsHtml}</div></section><section class="chat-welcome-section chat-welcome-context"><h2 class="chat-welcome-section-title">${t('welcome.context')}</h2><div class="chat-welcome-context-rows"><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.workspace')}</span><span class="chat-welcome-context-value" data-welcome-workspace title="">—</span></div><div class="chat-welcome-context-row chat-welcome-context-row--tools"><span class="chat-welcome-context-label">${t('welcome.tools')}</span><div class="chat-welcome-tools-inline" data-welcome-tools-inline title="">${t('common.loadingPage')}</div></div><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.contextSize')}</span><span class="chat-welcome-context-value" data-welcome-context-size title="">${t('common.loadingPage')}</span></div></div></section></details></div>`
+      `<div class="chat-welcome-inner"><header class="chat-welcome-header"><div class="chat-welcome-brand"><div class="chat-welcome-headings"><h1 class="chat-welcome-title">${t('welcome.ready')}</h1><p class="chat-welcome-lead">${t('welcome.lead')}</p></div></div></header><button class="ice-current-project" data-review-tab="git" type="button" hidden></button>${actions}<div class="ice-recent" hidden></div><details class="ice-details"><summary>${en ? 'Shortcuts and runtime details' : '快捷指令与运行状态'}</summary><div class="chat-welcome-stats"><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon">${statIconSvg('memory')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">Memory</span><span class="chat-welcome-stat-value" data-welcome-memory>${t('common.loadingPage')}</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-harness" data-welcome-harness-icon>${statIconSvg('harness')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">Harness</span><span class="chat-welcome-stat-value" data-welcome-harness title="${t('welcome.harnessTitle')}">—</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-pipeline" data-welcome-pipeline-icon>${statIconSvg('l2')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">${t('welcome.gate')}</span><span class="chat-welcome-stat-value" data-welcome-pipeline title="${t('welcome.gateTitle')}">—</span></div></div></div><section class="chat-welcome-section"><h2 class="chat-welcome-section-title">${t('welcome.quick')}</h2><div class="chat-welcome-tips">${tipsHtml}</div></section><section class="chat-welcome-section chat-welcome-context"><h2 class="chat-welcome-section-title">${t('welcome.context')}</h2><div class="chat-welcome-context-rows"><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.workspace')}</span><span class="chat-welcome-context-value" data-welcome-workspace title="">—</span></div><div class="chat-welcome-context-row chat-welcome-context-row--tools"><span class="chat-welcome-context-label">${t('welcome.tools')}</span><div class="chat-welcome-tools-inline" data-welcome-tools-inline title="">${t('common.loadingPage')}</div></div><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.contextSize')}</span><span class="chat-welcome-context-value" data-welcome-context-size title="">${t('common.loadingPage')}</span></div></div></section></details></div>`
     );
   }
 
@@ -274,32 +274,12 @@ export const ChatWelcome = (() => {
     if (mobileDash) updateContextLabels(mobileDash);
   }
 
-  function updateContextLabels(root) {
+  function updateContextLabels(root = undefined) {
     const r = resolveRoot(root);
     if (!r) return;
 
-    const recent = r.querySelector('.ice-recent');
     const store = window.ChatSessionStore;
-    if (recent && store?.getSessions) {
-      const sessions = store.getSessions().filter(s => s.id !== store.getActiveSessionId() && s.messageCount)
-        .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 4);
-      recent.hidden = !sessions.length;
-      const label = document.createElement('h2');
-      label.className = 'chat-welcome-section-title';
-      label.textContent = getLocale() === 'en' ? 'Continue working' : '继续上次的工作';
-      recent.replaceChildren(label);
-      for (const session of sessions) {
-        const item = document.createElement('button');
-        item.type = 'button';
-        const name = document.createElement('span');
-        name.textContent = session.title;
-        const project = document.createElement('span');
-        project.textContent = compactPath(store.getSessionWorkspace(session.id));
-        item.append(name, project);
-        item.addEventListener('click', () => window.ChatPage.openSession(session.id));
-        recent.append(item);
-      }
-    }
+    if (store?.getActiveSessionId) updateProjectOverview(r, store, compactPath, id => window.ChatPage.openSession(id));
     const workspaceEl = r.querySelector('[data-welcome-workspace]');
     if (workspaceEl) {
       const Store = window.ChatSessionStore;
@@ -370,7 +350,7 @@ export const ChatWelcome = (() => {
       });
   }
 
-  function updateMemoryLabel(root) {
+  function updateMemoryLabel(root = undefined) {
     const r = resolveRoot(root);
     if (!r) return;
     const el = r.querySelector('[data-welcome-memory]');
@@ -404,7 +384,7 @@ export const ChatWelcome = (() => {
     else if (tone === 'warn') iconEl.classList.add('chat-welcome-stat-icon-warn');
   }
 
-  function updateHarnessLabel(opts, root) {
+  function updateHarnessLabel(opts, root = undefined) {
     const r = resolveRoot(root);
     if (!r) return;
     const el = r.querySelector('[data-welcome-harness]');
@@ -422,7 +402,7 @@ export const ChatWelcome = (() => {
     setStatValue(el, iconEl, t('welcome.readyValue'), 'success');
   }
 
-  function updatePipelineLabel(opts, root) {
+  function updatePipelineLabel(opts, root = undefined) {
     const r = resolveRoot(root);
     if (!r) return;
     const el = r.querySelector('[data-welcome-pipeline]');

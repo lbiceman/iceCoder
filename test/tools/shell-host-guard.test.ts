@@ -173,7 +173,6 @@ describe('shell-host-guard: packaged desktop host (iceCoder.exe)', () => {
 
   it('catches piped kills that segment splitting used to hide', () => {
     const result = analyzeShellSandbox('powershell -Command Get-Process node | Stop-Process', {
-      includeBlacklist: false,
     });
     expect(result.blocked).toBe(true);
     expect(result.reason).toBe('host_kill');

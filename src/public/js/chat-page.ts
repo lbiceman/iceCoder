@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { t } from './i18n.ts';
+import { reuseComposerContent } from './models/composer-content.ts';
 /**
  * 聊天页面主模块（重构后）
  * 职责：DOM 渲染、事件绑定、模块协调
@@ -488,20 +489,7 @@ export const ChatPage = (() => {
 
   // ---- 发送/停止 ----
   function getComposerText() {
-    const lines = [];
-    if (Skills && typeof Skills.getSelectedRefs === 'function') {
-      const skillRefs = Skills.getSelectedRefs();
-      if (skillRefs.length) lines.push(skillRefs.join(' '));
-    }
-    if (FileRef && typeof FileRef.getSelectedRefs === 'function') {
-      const fileRefs = FileRef.getSelectedRefs();
-      for (let fi = 0; fi < fileRefs.length; fi++) {
-        lines.push(fileRefs[fi]);
-      }
-    }
-    const body = (elInput && elInput.value != null ? elInput.value : '').replace(/\u00A0/g, ' ').trim();
-    if (body) lines.push(body);
-    return lines.join('\n');
+    return buildComposerTextWithBody(getComposerBody());
   }
 
   function clearComposerInput() {
@@ -554,6 +542,10 @@ export const ChatPage = (() => {
     const appendUserMessageNow = !busyAtSend;
     const startNewTurnUi = appendUserMessageNow;
 
+    if (WS?.isOutboxFull?.() && (fullText || pendingImages.length || uploadedFiles.length)) {
+      notifyUser(t('delivery.full'), 'warning', { duration: 5000 });
+      return;
+    }
     if (handleAlsoCommand(composerBody)) {
       clearComposerInput();
       syncComposerActionState();
@@ -677,6 +669,7 @@ export const ChatPage = (() => {
         );
       }
       didAppendUserMessage = true;
+      window.MobileWorkPage?.syncChatActivity?.();
       Session.saveMessages();
       syncWelcomeState();
       const titlePrompt = String(taskBody || '').replace(/\s+/g, ' ').trim();
@@ -1334,6 +1327,38 @@ export const ChatPage = (() => {
     WS.startSyncPolling();
   }
 
+  let deliveryNoticeTimer;
+  function renderDelivery(state) {
+    const notice = document.getElementById('chat-delivery');
+    if (!notice || !state) return;
+    clearTimeout(deliveryNoticeTimer);
+    notice.hidden = false;
+    notice.textContent = state.uncertain ? t('delivery.uncertain')
+      : state.count ? t(state.awaiting ? 'delivery.waiting' : 'delivery.queued') + ' · ' + state.count
+      : state.elsewhere ? t('delivery.other') + ' · ' + state.elsewhere
+      : state.accepted ? t('delivery.accepted') : '';
+    notice.hidden = !notice.textContent;
+    if (state.uncertain) {
+      const back = document.createElement('button');
+      back.type = 'button';
+      back.textContent = t('delivery.restore');
+      back.onclick = () => {
+        if (composerHasDraft()) return notifyUser(t('delivery.draft'), 'warning');
+        const item = WS.recoverUncertain();
+        if (!item) return;
+        elInput.value = item.content || '';
+        File?.setComposerSnapshot?.({ pendingImages: (item.images || []).map(dataUrl => ({ dataUrl, file: null })) });
+        FileRef?.setSelectedRefs?.(item.referencePaths || []);
+        Skills?.setSelectedSkills?.(item.skills || []);
+        elInput.dispatchEvent(new Event('input', { bubbles: true }));
+        elInput.focus();
+      };
+      notice.appendChild(back);
+    } else if (!state.count && !state.elsewhere && state.accepted) {
+      deliveryNoticeTimer = setTimeout(() => { notice.hidden = true; }, 1800);
+    }
+  }
+
   function onWsClose() {
     updateNavStatus(false);
     isStreaming = false;
@@ -1667,127 +1692,21 @@ export const ChatPage = (() => {
     return false;
   }
 
-  function toComposerUploadedEntries(files) {
-    const out = [];
-    for (let i = 0; i < (files || []).length; i++) {
-      const f = files[i];
-      if (!f || !f.fileId) continue;
-      const entry = {
-        localId: `reuse-${f.fileId}`,
-        fileId: f.fileId,
-        filename: f.filename || 'file',
-        status: 'ready',
-      };
-      if (typeof f.size === 'number' && isFinite(f.size)) entry.size = f.size;
-      out.push(entry);
-    }
-    return out;
-  }
-
-  function toComposerImageEntries(urls) {
-    const out = [];
-    for (let i = 0; i < (urls || []).length; i++) {
-      if (!urls[i]) continue;
-      out.push({ dataUrl: urls[i], file: null });
-    }
-    return out;
-  }
-
-  function unionSkills(current, incoming) {
-    const out = Array.isArray(current) ? current.slice() : [];
-    const seen = {};
-    for (let i = 0; i < out.length; i++) seen[String(out[i]).replace(/^#/, '').toLowerCase()] = true;
-    for (let j = 0; j < (incoming || []).length; j++) {
-      const name = String(incoming[j] || '').replace(/^#/, '');
-      const key = name.toLowerCase();
-      if (!name || seen[key]) continue;
-      seen[key] = true;
-      out.push(name);
-    }
-    return out;
-  }
-
-  function unionPaths(current, incoming) {
-    const out = Array.isArray(current) ? current.slice() : [];
-    const seen = {};
-    for (let i = 0; i < out.length; i++) {
-      seen[String(out[i]).replace(/\//g, '\\').toLowerCase()] = true;
-    }
-    for (let j = 0; j < (incoming || []).length; j++) {
-      const p = incoming[j];
-      const key = String(p || '').replace(/\//g, '\\').toLowerCase();
-      if (!p || seen[key]) continue;
-      seen[key] = true;
-      out.push(p);
-    }
-    return out;
-  }
-
-  function mergeUploaded(existing, incoming) {
-    const out = Array.isArray(existing) ? existing.slice() : [];
-    const seen = {};
-    for (let i = 0; i < out.length; i++) {
-      if (out[i] && out[i].fileId) seen[out[i].fileId] = true;
-    }
-    const extra = toComposerUploadedEntries(incoming);
-    for (let j = 0; j < extra.length; j++) {
-      if (seen[extra[j].fileId]) continue;
-      seen[extra[j].fileId] = true;
-      out.push(extra[j]);
-    }
-    return out;
-  }
-
-  function mergeImages(existing, incoming) {
-    const out = Array.isArray(existing) ? existing.slice() : [];
-    const seen = {};
-    for (let i = 0; i < out.length; i++) {
-      if (out[i] && out[i].dataUrl) seen[out[i].dataUrl] = true;
-    }
-    const extra = toComposerImageEntries(incoming);
-    for (let j = 0; j < extra.length; j++) {
-      if (seen[extra[j].dataUrl]) continue;
-      seen[extra[j].dataUrl] = true;
-      out.push(extra[j]);
-    }
-    return out;
-  }
-
   function applyComposerReusePayload(payload) {
     refreshComposerModules();
     const merge = composerHasDraft();
-    if (elInput) {
-      const incoming = payload && payload.text ? payload.text : '';
-      if (!merge) {
-        elInput.value = incoming;
-      } else if (incoming) {
-        const trimmed = String(elInput.value || '').replace(/\u00A0/g, ' ').trim();
-        const alreadyThere = trimmed === incoming || trimmed.endsWith(`\n${incoming}`);
-        if (!trimmed) elInput.value = incoming;
-        else if (!alreadyThere) elInput.value = `${trimmed}\n${incoming}`;
-      }
-    }
-    if (Skills && typeof Skills.setSelectedSkills === 'function') {
-      const current = merge && typeof Skills.getSelectedSkills === 'function' ? Skills.getSelectedSkills() : [];
-      Skills.setSelectedSkills(merge ? unionSkills(current, payload.skills || []) : (payload.skills || []).slice());
-    }
-    if (FileRef && typeof FileRef.setSelectedRefs === 'function') {
-      const current = merge && typeof FileRef.getSelectedRefs === 'function' ? FileRef.getSelectedRefs() : [];
-      FileRef.setSelectedRefs(merge ? unionPaths(current, payload.fileRefs || []) : (payload.fileRefs || []).slice());
-    }
-    if (File && typeof File.setComposerSnapshot === 'function') {
-      const snap = merge && typeof File.getComposerSnapshot === 'function'
-        ? File.getComposerSnapshot()
-        : { uploadedFiles: [], pendingImages: [] };
-      File.setComposerSnapshot({
-        uploadedFiles: merge
-          ? mergeUploaded(snap.uploadedFiles, payload.uploadedFiles || [])
-          : toComposerUploadedEntries(payload.uploadedFiles || []),
-        pendingImages: merge
-          ? mergeImages(snap.pendingImages, payload.images || [])
-          : toComposerImageEntries(payload.images || []),
-      });
-    }
+    const files = merge ? File?.getComposerSnapshot?.() : null;
+    const draft = reuseComposerContent(payload, merge ? {
+      text: elInput?.value,
+      skills: Skills?.getSelectedSkills?.(),
+      fileRefs: FileRef?.getSelectedRefs?.(),
+      uploadedFiles: files?.uploadedFiles,
+      pendingImages: files?.pendingImages,
+    } : undefined);
+    if (elInput && elInput.value !== draft.text) elInput.value = draft.text;
+    Skills?.setSelectedSkills?.(draft.skills);
+    FileRef?.setSelectedRefs?.(draft.fileRefs);
+    File?.setComposerSnapshot?.({ uploadedFiles: draft.uploadedFiles, pendingImages: draft.pendingImages });
     closeComposerOverlays();
     if (UI && typeof UI.autoResizeInput === 'function') UI.autoResizeInput();
     if (elInput) {
@@ -2490,12 +2409,8 @@ export const ChatPage = (() => {
     const params = new URLSearchParams(window.location.search);
     remoteToken = params.get('token');
     remoteMode = !!remoteToken;
-    if (remoteMode) {
-      const remoteSid = params.get('sid');
-      if (remoteSid && window.ChatSessionStore && typeof window.ChatSessionStore.setActiveSessionId === 'function') {
-        window.ChatSessionStore.setActiveSessionId(remoteSid);
-      }
-    }
+    // The server selects the QR subscription in the connected frame. Never
+    // preselect a conversation from an unverified URL parameter.
 
     container.innerHTML =
       '<div class="chat-page">' +
@@ -2520,6 +2435,7 @@ export const ChatPage = (() => {
           '<div class="pending-images-preview hidden" id="pending-images-preview"></div>' +
           '<div class="file-upload-status hidden" id="file-status"></div>' +
           '<div class="chat-composer-stack">' +
+          '<div id="chat-delivery" class="chat-delivery" role="status" hidden></div>' +
           '<div class="chat-composer">' +
             '<div class="composer-input">' +
               '<div class="input-wrapper">' +
@@ -2763,6 +2679,8 @@ export const ChatPage = (() => {
     }
     // 绑定 WebSocket 事件
     WS.on('open', onWsOpen);
+    WS.on('delivery', renderDelivery);
+    renderDelivery(WS.deliveryState?.());
     WS.on('close', onWsClose);
     // 流式事件（stream / reasoning_stream / stream_end / response / step / status / error / tool_output）
     // 已拆分至 chat-ws-stream-handlers.js，经 ctx 读写共享状态

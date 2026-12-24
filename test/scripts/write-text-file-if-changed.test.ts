@@ -3,14 +3,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { describe, expect, it, afterEach } from 'vitest';
-import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 const { writeTextFileIfChanged } = require('../../scripts/write-text-file-if-changed.cjs') as {
   writeTextFileIfChanged: (target: string, body: string) => boolean;
 };
-
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 describe('writeTextFileIfChanged', () => {
   const dirs: string[] = [];
@@ -40,16 +37,5 @@ describe('writeTextFileIfChanged', () => {
     const wrote = writeTextFileIfChanged(file, 'new\n');
     expect(wrote).toBe(true);
     expect(readFileSync(file, 'utf8')).toBe('new\n');
-  });
-});
-
-describe('tunnel-pack-entry', () => {
-  it('内容已是 stub 时脚本可重复执行', () => {
-    const script = readFileSync(
-      path.join(__dirname, '../../scripts/tunnel-pack-entry.cjs'),
-      'utf-8',
-    );
-    expect(script).toContain('writeTextFileIfChanged');
-    expect(script).toContain("export * from './tunnel-stubs/quicktunnel-url.js';");
   });
 });

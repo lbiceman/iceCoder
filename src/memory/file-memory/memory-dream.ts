@@ -16,6 +16,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { writeFileAtomic } from './atomic-write.js';
+import { DreamBackupStore } from './memory-dream-backups.js';
 import type { LLMAdapterInterface, LLMOptions, UnifiedMessage } from '../../llm/types.js';
 import { scanMemoryFiles, formatMemoryManifest } from './memory-scanner.js';
 import { validatePath, PathTraversalError } from './memory-security.js';
@@ -46,6 +47,7 @@ import {
 } from './memory-concurrency.js';
 import { getDreamConfig } from './memory-remote-config.js';
 import { getExpiredMemories, getStaleMemories } from './memory-age.js';
+import { memoryPrefix } from './memory-workspace-filter.js';
 import {
   auditMemoryIndexHealth,
   rebuildMemoryIndexFromMemories,
@@ -869,7 +871,10 @@ export class MemoryDream {
     startTime: number,
   ): Promise<DreamResult> {
     // 扫描现有记忆
-    const memories = await scanMemoryFiles(memoryDir, 500);
+    const all = await scanMemoryFiles(memoryDir, 500);
+    // A global consolidation pass has no workspace identity. Never merge local evidence into it.
+    const memories = all.filter(m => !memoryPrefix(m.filename));
+    const hasScoped = all.length !== memories.length;
     if (memories.length === 0) {
       return {
         executed: false,
@@ -918,11 +923,9 @@ export class MemoryDream {
       // 索引不存在（正常情况，首次运行）
     }
 
-    const indexHealth = await auditMemoryIndexHealth(
-      memoryDir,
-      memories.map(m => m.filename),
-    );
-    const indexHealthBlock = formatIndexHealthForDream(indexHealth);
+    if (hasScoped) currentIndex = '';
+    const indexHealth = await auditMemoryIndexHealth(memoryDir, all.map(m => m.filename));
+    const indexHealthBlock = hasScoped ? '' : formatIndexHealthForDream(indexHealth);
 
     const buildMessages = (prefix: UnifiedMessage[] | undefined, content: string): UnifiedMessage[] => {
       if (prefix && prefix.length > 0) return [...prefix, { role: 'user', content }];
@@ -985,6 +988,7 @@ export class MemoryDream {
       });
     }
 
+    if (hasScoped && parsed) parsed.new_index = null;
     const wroteFullIndex = !!(parsed?.new_index && typeof parsed.new_index === 'string');
     let result = await this.executeDreamActions(memoryDir, responseContent, parsed);
 
@@ -1026,7 +1030,7 @@ export class MemoryDream {
       }
     }
 
-    if (!wroteFullIndex && (indexHealth.dead > 0 || indexHealth.orphans > 10)) {
+    if (!wroteFullIndex && (hasScoped || indexHealth.dead > 0 || indexHealth.orphans > 10)) {
       try {
         const repair = await repairDeadLinksInMemoryIndex(memoryDir);
         if (repair.wrote) {
@@ -1420,6 +1424,7 @@ export class MemoryDream {
     if (process.env.ICE_DREAM_ACTIONS_EXEC === 'true' && Array.isArray(parsed.actions)) {
       for (const action of parsed.actions) {
         if (action.type === 'merge' && Array.isArray(action.filenames) && action.filenames.length >= 2) {
+          if (action.filenames.some((n: unknown) => typeof n !== 'string' || memoryPrefix(n))) continue;
           const [keepFile, ...removeFiles] = action.filenames;
           try {
             const keepPath = validatePath(keepFile, memoryDir);
@@ -1458,7 +1463,7 @@ export class MemoryDream {
     const userMemoryDir = path.resolve(process.env.ICE_USER_MEMORY_DIR ?? 'data/user-memory');
     if (Array.isArray(parsed.file_writes)) {
       for (const fw of parsed.file_writes) {
-        if (!fw.filename || !fw.content) continue;
+        if (typeof fw.filename !== 'string' || !fw.filename || !fw.content || memoryPrefix(fw.filename)) continue;
         try {
           // promote_to_user: Dream 确认的用户记忆 → 写入用户级目录
           const writeDir = fw.promote_to_user ? userMemoryDir : memoryDir;
@@ -1505,7 +1510,7 @@ export class MemoryDream {
       const allMemories = await scanMemoryFiles(memoryDir, 500);
       const memMap = new Map(allMemories.map(m => [m.filename, m]));
       for (const filename of parsed.file_deletes) {
-        if (!filename || filename === 'MEMORY.md') continue;
+        if (typeof filename !== 'string' || !filename || filename === 'MEMORY.md' || memoryPrefix(filename)) continue;
         const header = memMap.get(filename);
         if (header && isProtectedFromAutoDelete(header)) {
           console.log(`[MemoryDream] Safety gate: blocked auto-delete of "${filename}" (protected: type=${header.type}, confidence=${header.confidence}, recallCount=${header.recallCount})`);
@@ -1600,7 +1605,7 @@ export class MemoryDream {
     const groups = new Map<string, MemoryHeader[]>();
 
     for (const mem of memories) {
-      if (!isPreferenceLikeMemory(mem)) continue;
+      if (memoryPrefix(mem.filename) || !isPreferenceLikeMemory(mem)) continue;
       const topic = preferenceTopicKey(mem);
       if (!topic) continue;
       const group = groups.get(topic) ?? [];
@@ -1675,200 +1680,23 @@ export class MemoryDream {
     return filesModified;
   }
 
-  // ─── Dream 备份 ───
-
-  /**
-   * 在 Dream 执行写入/删除操作之前，备份所有将被影响的文件。
-   * 滚动保留 maxBackups 份备份。
-   */
-  async backupBeforeDream(memoryDir: string, parsed: any): Promise<string | null> {
-    if (!this.config.enableBackup) return null;
-
-    const backupDir = this.config.backupDir;
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-    const backupPath = path.join(backupDir, `backup-${timestamp}`);
-
-    // 收集需要备份的文件
-    const filesToBackup = new Set<string>();
-
-    // file_writes 中将被覆盖的文件
-    if (Array.isArray(parsed.file_writes)) {
-      for (const fw of parsed.file_writes) {
-        if (fw.filename) filesToBackup.add(fw.filename);
-      }
-    }
-
-    // file_deletes 中将被删除的文件
-    if (Array.isArray(parsed.file_deletes)) {
-      for (const filename of parsed.file_deletes) {
-        if (filename) filesToBackup.add(filename);
-      }
-    }
-
-    // new_index 存在时备份 MEMORY.md
-    if (parsed.new_index) {
-      filesToBackup.add('MEMORY.md');
-    }
-
-    if (filesToBackup.size === 0) return null;
-
-    // 创建备份目录
-    await fs.mkdir(backupPath, { recursive: true });
-
-    // 复制文件
-    const backedUp: Array<{ filename: string; reason: string }> = [];
-    for (const filename of filesToBackup) {
-      const srcPath = path.join(memoryDir, filename);
-      try {
-        const content = await fs.readFile(srcPath, 'utf-8');
-        const destPath = path.join(backupPath, filename);
-        await fs.mkdir(path.dirname(destPath), { recursive: true });
-        await writeFileAtomic(destPath, content, 'utf-8');
-
-        const reason = Array.isArray(parsed.file_deletes) && parsed.file_deletes.includes(filename)
-          ? 'will_be_deleted'
-          : filename === 'MEMORY.md'
-            ? 'index_update'
-            : 'will_be_overwritten';
-        backedUp.push({ filename, reason });
-      } catch {
-        // 文件不存在（新建而非覆盖），跳过
-      }
-    }
-
-    if (backedUp.length === 0) {
-      // 没有实际备份任何文件，清理空目录
-      await fs.rm(backupPath, { recursive: true, force: true }).catch((e) => console.debug('[memory-dream] 清理备份目录失败:', e instanceof Error ? e.message : e));
-      return null;
-    }
-
-    // 写入 manifest
-    const manifest = {
-      timestamp: new Date().toISOString(),
-      backedUpFiles: backedUp,
-      dreamSummary: parsed.summary || '',
-      dreamActions: parsed.actions || [],
-    };
-    await writeFileAtomic(
-      path.join(backupPath, 'manifest.json'),
-      JSON.stringify(manifest, null, 2),
-      'utf-8',
-    );
-
-    // 清理旧备份
-    await this.pruneOldBackups();
-
-    console.log(`[MemoryDream] Backup created: ${path.basename(backupPath)} (${backedUp.length} files)`);
-    return backupPath;
+  private get backups(): DreamBackupStore {
+    return new DreamBackupStore(this.config);
   }
 
-  /**
-   * 清理旧备份，保留最新的 maxBackups 份。
-   */
-  private async pruneOldBackups(): Promise<void> {
-    try {
-      const backupDir = this.config.backupDir;
-      const entries = await fs.readdir(backupDir, { withFileTypes: true });
-      const backupDirs = entries
-        .filter(e => e.isDirectory() && e.name.startsWith('backup-'))
-        .map(e => e.name)
-        .sort(); // ISO 时间戳排序 = 时间顺序
-
-      if (backupDirs.length <= this.config.maxBackups) return;
-
-      const toDelete = backupDirs.slice(0, backupDirs.length - this.config.maxBackups);
-      for (const dir of toDelete) {
-        await fs.rm(path.join(this.config.backupDir, dir), { recursive: true, force: true });
-      }
-    } catch {
-      // 目录不存在等，静默处理
-    }
+  /** 在执行整合计划前备份即将改写的记忆文件。 */
+  backupBeforeDream(memoryDir: string, parsed: unknown): Promise<string | null> {
+    return this.backups.create(memoryDir, parsed);
   }
 
-  /**
-   * 从备份恢复记忆文件。
-   *
-   * @param memoryDir - 记忆目录
-   * @param backupName - 备份目录名（如 "backup-2026-04-29T08-30-00"），不指定则用最新
-   * @returns 恢复的文件数
-   */
   async restoreFromBackup(memoryDir: string, backupName?: string): Promise<number> {
-    const backupDir = this.config.backupDir;
-
-    let targetBackup: string;
-    if (backupName) {
-      targetBackup = path.join(backupDir, backupName);
-    } else {
-      // 找最新的备份
-      const entries = await fs.readdir(backupDir, { withFileTypes: true });
-      const backupDirs = entries
-        .filter(e => e.isDirectory() && e.name.startsWith('backup-'))
-        .map(e => e.name)
-        .sort();
-      if (backupDirs.length === 0) {
-        console.log('[MemoryDream] No backups found');
-        return 0;
-      }
-      targetBackup = path.join(backupDir, backupDirs[backupDirs.length - 1]);
-    }
-
-    // 读取 manifest
-    let manifest: any;
-    try {
-      const raw = await fs.readFile(path.join(targetBackup, 'manifest.json'), 'utf-8');
-      manifest = JSON.parse(raw);
-    } catch {
-      console.error('[MemoryDream] Failed to read backup manifest');
-      return 0;
-    }
-
-    // 恢复文件
-    let restored = 0;
-    for (const entry of manifest.backedUpFiles || []) {
-      try {
-        const srcPath = path.join(targetBackup, entry.filename);
-        const destPath = path.join(memoryDir, entry.filename);
-        const content = await fs.readFile(srcPath, 'utf-8');
-        await fs.mkdir(path.dirname(destPath), { recursive: true });
-        await writeFileAtomic(destPath, content, 'utf-8');
-        restored++;
-      } catch {
-        console.debug(`[MemoryDream] Failed to restore ${entry.filename}`);
-      }
-    }
-
-    console.log(`[MemoryDream] Restored ${restored} files from ${path.basename(targetBackup)}`);
+    const restored = await this.backups.restore(memoryDir, backupName);
+    if (restored > 0) getScannerCache().invalidate(memoryDir);
     return restored;
   }
 
-  /**
-   * 列出可用的备份。
-   */
-  async listBackups(): Promise<Array<{ name: string; timestamp: string; fileCount: number }>> {
-    try {
-      const entries = await fs.readdir(this.config.backupDir, { withFileTypes: true });
-      const backups: Array<{ name: string; timestamp: string; fileCount: number }> = [];
-
-      for (const e of entries) {
-        if (!e.isDirectory() || !e.name.startsWith('backup-')) continue;
-        try {
-          const manifestPath = path.join(this.config.backupDir, e.name, 'manifest.json');
-          const raw = await fs.readFile(manifestPath, 'utf-8');
-          const manifest = JSON.parse(raw);
-          backups.push({
-            name: e.name,
-            timestamp: manifest.timestamp || '',
-            fileCount: manifest.backedUpFiles?.length || 0,
-          });
-        } catch {
-          backups.push({ name: e.name, timestamp: '', fileCount: 0 });
-        }
-      }
-
-      return backups.sort((a, b) => b.name.localeCompare(a.name));
-    } catch {
-      return [];
-    }
+  listBackups() {
+    return this.backups.list();
   }
 
   /**

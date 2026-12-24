@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
 import { classicWindowSource } from './classic-window-source.ts';
+import { createPageRegistry } from '../../src/public/js/views/page-registry';
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -23,10 +24,6 @@ const CONFIG_CSS_SOURCE = readFileSync(
   path.join(__dirname, '../../src/public/css/config.css'),
   'utf-8',
 );
-const APP_SOURCE = classicWindowSource(readFileSync(
-  path.join(__dirname, '../../src/public/js/app.ts'),
-  'utf-8',
-));
 
 let browser: Browser;
 const openPages = new Set<Page>();
@@ -859,9 +856,23 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
     await page.close();
   });
 
-  it('AppRouter 返回已挂载桌面或移动设置页时恢复 ConfigPage 生命周期', () => {
-    expect(APP_SOURCE).toMatch(/activeSettingsPage\.onActivate\(\)/);
-    expect(APP_SOURCE).toMatch(/window\.ConfigPage\.onActivate\(\)/);
+  it.each(['settings','mConfig'])('AppRouter 返回已挂载 %s 时恢复 ConfigPage 生命周期', page => {
+    const calls: string[] = [];
+    const host = {
+      ConfigPage: {
+        render() { calls.push('desktop'); },
+        onActivate() { calls.push('resume'); },
+        onDeactivate() { calls.push('pause'); },
+      },
+      MobileConfigPage: { render() { calls.push('mobile'); } },
+    };
+    const {mount, leave} = createPageRegistry(host as unknown as Window);
+    const root = {} as HTMLElement;
+    mount(page,root);
+    leave(page, page === 'settings' ? 'chat' : 'work');
+    mount(page,root);
+    expect(calls).toEqual(page === 'settings'
+      ? ['desktop','pause','resume'] : ['mobile','pause','mobile','resume']);
   });
 
   it('桌面面板保留公开契约且仅提供最小化按钮', async () => {

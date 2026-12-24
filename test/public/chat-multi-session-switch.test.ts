@@ -125,10 +125,11 @@ describe('多会话并发切换 · 前端源码约定', () => {
     expect(css).toContain('.mobile-drawer-item-run-dot');
   });
 
-  it('扫码不把 PC 当前会话写入 URL sid；远程首屏取列表第一项', () => {
+  it('扫码通过创建请求指定会话，URL 不带会话 ID，忽略外部 sid 参数', () => {
     const qr = read(publicJs('chat-qr.ts'));
     expect(qr).not.toContain("params += '&sid='");
-    expect(qr).not.toContain('chatSessionId');
+    expect(qr).toMatch(/body: JSON\.stringify\(\{chatSessionId: window\.ChatSessionStore/);
+    expect(read(publicJs('chat-page.ts'))).not.toContain("params.get('sid')");
     const store = read(publicJs('chat-session-store.ts'));
     expect(store).toContain('isRemoteTokenEntry()');
     expect(store).toContain('return sessions[0].id');
@@ -145,7 +146,9 @@ describe('多会话并发切换 · 前端源码约定', () => {
     const persist = read(path.join(__dirname, '../../src/web/chat-ws-persist.ts'));
     expect(persist).not.toContain('ensureGlobalActiveSessionId');
     const remote = read(path.join(__dirname, '../../src/web/routes/remote.ts'));
-    expect(remote).not.toContain('chatSessionId');
+    expect(remote).toContain('isSafeSessionId(chatSessionId)');
+    expect(remote).toContain('buildMobileRemoteUrl(baseUrl, token)');
+    expect(ws).toContain("reqUrl.searchParams.get('resume') || remote?.chatSessionId");
     expect(remote).not.toContain('removeSession');
   });
 });

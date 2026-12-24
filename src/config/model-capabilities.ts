@@ -19,7 +19,7 @@ export function getModelMaxContext(modelName: string): number {
   const name = modelName.toLowerCase();
 
   // DeepSeek 系列
-  if (name.includes('deepseek-v4')) return 1000000;
+  if (name.includes('deepseek-v4') || name === 'deepseek-flash') return 1000000;
   if (name.includes('deepseek')) return 131072;
 
   // Anthropic Claude

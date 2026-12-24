@@ -26,10 +26,9 @@ import type { UnifiedMessage } from '../llm/types.js';
 import type { LLMAdapterInterface } from '../llm/types.js';
 import type { FileMemoryManager } from '../memory/file-memory/file-memory-manager.js';
 import type { MemoryHeader } from '../memory/file-memory/types.js';
-import { scanMemoryFiles, memoryAge } from '../memory/file-memory/index.js';
+import { scanMemoryFiles } from '../memory/file-memory/index.js';
 import { getScannerCache } from '../memory/file-memory/memory-scanner-cache.js';
 import { recallRelevantMemories, filterByContextRelevance, filterByBudget, invalidateRescueCache, scanRecallSources, dedupeConflictingMemories, LLM_RECALL_TIMEOUT_MS } from '../memory/file-memory/memory-recall.js';
-import { getMemoryDecayStatus } from '../memory/file-memory/memory-age.js';
 import { LLMMemoryExtractor } from '../memory/file-memory/memory-llm-extractor.js';
 import { MemoryDream } from '../memory/file-memory/memory-dream.js';
 import { scheduleAutoDream } from '../memory/file-memory/memory-dream-runner.js';
@@ -39,13 +38,16 @@ import {
   EMPTY_RECALL_STREAK_BEFORE_COOLDOWN,
 } from './harness-constants.js';
 import type { MemoryTelemetry, RecallTelemetry } from '../memory/file-memory/memory-telemetry.js';
-import { userRequestText } from './harness-message-utils.js';
 import { estimateMessageTokens, estimateMessagesTokens } from '../llm/token-estimator.js';
-import { tokenize } from '../memory/file-memory/memory-tokenizer.js';
-import { extractBodyFromMarkdown } from '../memory/file-memory/memory-parser.js';
-import { isSyntheticUserBlockContent } from './compaction-strategy.js';
+import {
+  clipMessagesForExtraction, countExtractionConversationMessages, countToolCallsSince, EXTRACTION_CHUNK_SIZE,
+  getLatestUserMessage, hasMemoryWritesSince, hasToolCallsInLastAssistantTurn, hasTopicShifted, selectMemoryText,
+} from './memory-conversation.js';
+import { buildStructuredMemoryItems, filterMemoriesForExecutionIntent, fitMemoryPrompt } from './memory-recall-view.js';
+export { countExtractionConversationMessages, hasTopicShifted, isEligibleLatestUserMessageContent } from './memory-conversation.js';
+export { fitMemoryPrompt } from './memory-recall-view.js';
 export type { StructuredMemoryItem } from './memory-prompt-budget.js';
-import { buildCoNMemoryPrompt, isMemoryPrompt, memoryPromptBudget, refreshMemoryPrompts, parseMemoryPrompt, trimMemoryPrompts, type StructuredMemoryItem } from './memory-prompt-budget.js';
+import { isMemoryPrompt, memoryPromptBudget, refreshMemoryPrompts, parseMemoryPrompt, trimMemoryPrompts, type StructuredMemoryItem } from './memory-prompt-budget.js';
 import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import { evaluateMemoryExtractionGate, type MemoryExtractionGateResult } from './memory-extraction-gate.js';
 import {
@@ -54,10 +56,6 @@ import {
 } from './session-context-write-gate.js';
 import {
   MEMORY_MAX_RELEVANT,
-  STALE_THRESHOLD_DAYS,
-  EXPIRED_THRESHOLD_DAYS,
-  HIGH_CONFIDENCE_THRESHOLD,
-  HIGH_CONFIDENCE_DECAY_MULTIPLIER,
   SESSION_MAX_EXTRACT_WRITES,
   EXTRACTION_MAX_CHUNKS_PER_RUN,
   DEFAULT_LLM_EXTRACTION_CONFIG,
@@ -66,8 +64,6 @@ import {
 import {
   registerAgentMemoryWriteGuard,
   createRememberSignalWriteGuard,
-  isMemoryToolPath,
-  shellCommandTargetsMemoryWrite,
   resolveMessageForRememberWriteGuard,
   getOrCreateSessionLongTermMemoryWriteCap,
   registerLongTermMemoryWriteCap,
@@ -75,9 +71,6 @@ import {
   recordLongTermMemoryWriteSuccess,
   type LongTermMemoryWriteCap,
 } from '../memory/file-memory/memory-write-pipeline.js';
-
-/** 话题切换 Jaccard 阈值 */
-const TOPIC_SHIFT_JACCARD_THRESHOLD = 0.2;
 
 function formatMemoryFilenameListForPet(memories: { filename: string }[], maxNames: number): string {
   if (!memories.length) return '';
@@ -119,10 +112,6 @@ function emitMemoryStep(
     memoryDetail,
   });
 }
-/** 文件粒度内容截断字符数 */
-const HARNESS_FILE_CONTENT_TRUNCATE = 2000;
-/** 提取消息分块大小 */
-const EXTRACTION_CHUNK_SIZE = 20;
 /** 粗召回倍数 */
 const COARSE_RECALL_MULTIPLIER = 6;
 /** 回退召回倍数 */
@@ -147,13 +136,6 @@ const SESSION_MEMORY_RETRY_PREVIEW_CHARS = 8000;
 /** 会话记忆校验失败后指数退避基础/上限（毫秒） */
 const SESSION_MEMORY_BACKOFF_BASE_MS = 20_000;
 const SESSION_MEMORY_BACKOFF_MAX_MS = 300_000;
-/** 单次提取参与 LLM 的最大 user/assistant 条数（含早期首条用户锚定）。ICE_EXTRACTION_MAX_MESSAGES */
-const EXTRACTION_MAX_MESSAGES = (() => {
-  const raw = process.env.ICE_EXTRACTION_MAX_MESSAGES;
-  if (raw === undefined || raw === '') return 80;
-  const n = Number.parseInt(raw, 10);
-  return Number.isFinite(n) && n >= 20 ? n : 80;
-})();
 
 function standardRecallCooldownKey(manifestHash: string, userMsg: string, topicSwitched: boolean): string {
   return `${manifestHash}\n${userMsg}\n${topicSwitched ? '1' : '0'}`;
@@ -238,238 +220,6 @@ export async function raceMemorySideQuery<T>(
   } finally {
     if (timer) clearTimeout(timer);
   }
-}
-
-// ─── 主代理写入检测 ───
-
-/** 提取游标：仅统计 user/assistant（与 _doExtract 切片轴一致，勿用 messages.length） */
-export function countExtractionConversationMessages(messages: UnifiedMessage[]): number {
-  return messages.filter(m => m.role === 'user' || m.role === 'assistant').length;
-}
-
-/**
- * 检测主代理是否在 sinceIndex 之后直接写入了记忆文件（项目级 + 用户级）。
- */
-function extractToolMemoryPath(args: Record<string, unknown> | undefined): string | undefined {
-  if (!args) return undefined;
-  for (const key of ['file_path', 'filePath', 'path']) {
-    const v = args[key];
-    if (typeof v === 'string' && v.trim()) return v;
-  }
-  return undefined;
-}
-
-function toolMemoryWriteAttemptSucceeded(
-  messages: UnifiedMessage[],
-  toolCallId: string,
-): boolean {
-  const toolResult = messages.find(m => m.role === 'tool' && m.toolCallId === toolCallId);
-  if (!toolResult) return false;
-  const content = typeof toolResult.content === 'string' ? toolResult.content : '';
-  if (!content.trim()) return false;
-  if (/工具执行错误|Tool .* failed|policy_block|\[(?:HostGuard|Sandbox)\s\/\sBlocked\]/i.test(content)) {
-    return false;
-  }
-  if (/\b(?:success|成功):\s*false/i.test(content)) return false;
-  return true;
-}
-
-function hasMemoryWritesSince(
-  messages: UnifiedMessage[],
-  sinceIndex: number,
-  workspaceRoot: string,
-): boolean {
-  for (let i = sinceIndex; i < messages.length; i++) {
-    const msg = messages[i];
-    if (msg.role !== 'assistant' || !msg.toolCalls) continue;
-    for (const tc of msg.toolCalls) {
-      if (tc.arguments) {
-        const args = tc.arguments as Record<string, unknown>;
-        if (
-          tc.name === 'write_file' || tc.name === 'edit_file' ||
-          tc.name === 'append_file' || tc.name === 'patch_file' ||
-          tc.name === 'batch_edit_file'
-        ) {
-          const filePath = extractToolMemoryPath(args);
-          if (filePath && isMemoryToolPath(filePath, workspaceRoot)) {
-            if (toolMemoryWriteAttemptSucceeded(messages, tc.id)) return true;
-          }
-        }
-        if (tc.name === 'run_command') {
-          const command = String(args.command ?? args.cmd ?? '');
-          if (command && shellCommandTargetsMemoryWrite(command)) {
-            if (toolMemoryWriteAttemptSucceeded(messages, tc.id)) return true;
-          }
-        }
-      }
-    }
-  }
-  return false;
-}
-
-// ─── 工具调用计数 ───
-
-function countToolCallsSince(messages: UnifiedMessage[], sinceIndex: number): number {
-  let count = 0;
-  for (let i = sinceIndex; i < messages.length; i++) {
-    const msg = messages[i];
-    if (msg.role === 'assistant' && msg.toolCalls) {
-      count += msg.toolCalls.length;
-    }
-  }
-  return count;
-}
-
-function hasToolCallsInLastAssistantTurn(messages: UnifiedMessage[]): boolean {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === 'assistant') {
-      return !!(messages[i].toolCalls && messages[i].toolCalls!.length > 0);
-    }
-  }
-  return false;
-}
-
-// ─── 话题切换检测 ───
-
-/**
- * 检测两条用户消息之间是否发生了话题切换。
- *
- * 使用 token 重叠度（Jaccard 系数）判断：
- * - 重叠度 < 0.2 → 话题切换（几乎没有共同词汇）
- * - 重叠度 >= 0.2 → 同一话题
- *
- * 支持中英文混合：英文按空格分词，中文用 bigram 滑动窗口。
- * 不需要额外 LLM 调用，纯本地计算。
- */
-export function hasTopicShifted(previousMessage: string, currentMessage: string): boolean {
-  if (!previousMessage || !currentMessage) return false;
-
-  // minWordLength: 2 — 中文词通常 2 个字（如"前端"、"组件"）
-  const prevTokens = tokenize(previousMessage, { minWordLength: 2 });
-  const currTokens = tokenize(currentMessage, { minWordLength: 2 });
-
-  // 任一消息 token 太少（< 3），不做判断
-  if (prevTokens.size < 3 || currTokens.size < 3) return false;
-
-  // Jaccard 系数 = |A ∩ B| / |A ∪ B|
-  let intersection = 0;
-  for (const token of currTokens) {
-    if (prevTokens.has(token)) intersection++;
-  }
-  const union = prevTokens.size + currTokens.size - intersection;
-  const jaccard = union > 0 ? intersection / union : 0;
-
-  return jaccard < TOPIC_SHIFT_JACCARD_THRESHOLD;
-}
-
-/**
- * 判断一条 user 消息的 content 是否应视为「真实用户话」（用于召回 query / 话题切换）。
- * 跳过压缩锚点、恢复注入、记忆与会话笔记包装等。
- */
-export function isEligibleLatestUserMessageContent(content: string): boolean {
-  if (content.startsWith('[System')) return false;
-  if (content.startsWith('<session-notes>')) return false;
-  if (isSyntheticUserBlockContent(content)) return false;
-  return true;
-}
-
-/**
- * 从消息历史中提取最近一条用户消息的文本内容。
- * 跳过注入块（记忆、摘要、压缩锚点、文件恢复等）。
- */
-function getLatestUserMessage(messages: UnifiedMessage[]): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (msg.role !== 'user') continue;
-    const content = userRequestText(msg);
-    if (!content.trim() || !isEligibleLatestUserMessageContent(content)) continue;
-    return content;
-  }
-  return '';
-}
-
-function isExecutionIntent(message: string): boolean {
-  const msg = message.toLowerCase();
-  return /修(复|好|改)|修改|解决|处理|排查|优化|重构|实现|落地|执行|运行|测试|检查|创建|新增|删除/i.test(msg)
-    || /\b(fix|debug|investigate|implement|modify|edit|update|refactor|check|create|delete)\b/i.test(msg)
-    || /\b(run|execute)\s+\S+/i.test(msg)
-    || /\b(test|verify)\s+\S+|\S+\s+(tests?|verification)\b/i.test(msg);
-}
-
-function hasStrongMemoryMatch(query: string, memory: MemoryHeader): boolean {
-  const q = tokenize(query, { minWordLength: 2 });
-  if (q.size === 0) return false;
-
-  const text = [
-    memory.filename,
-    memory.description ?? '',
-    memory.tags.join(' '),
-    memory.contentPreview ?? '',
-  ].join(' ');
-  const mt = tokenize(text, { minWordLength: 2 });
-
-  let overlap = 0;
-  for (const token of q) {
-    if (mt.has(token)) overlap++;
-  }
-  return overlap >= 2;
-}
-
-function filterMemoriesForExecutionIntent(query: string, memories: MemoryHeader[]): MemoryHeader[] {
-  if (!isExecutionIntent(query)) return memories;
-
-  const filtered = memories.filter(memory => {
-    if (memory.type === 'project' || memory.type === 'reference') return true;
-    return hasStrongMemoryMatch(query, memory);
-  });
-
-  // 不让门控把所有上下文都清空；召回本身已做相关性判断。
-  return filtered.length > 0 ? filtered : memories;
-}
-
-/**
- * 简化版衰减状态计算（用于 fact 粒度，只有 mtimeMs 和 confidence）。
- */
-function getMemoryDecayStatusFromMs(
-  mtimeMs: number,
-  confidence: number,
-): 'fresh' | 'stale' | 'expired' {
-  const daysSinceActive = Math.max(0, Math.floor((Date.now() - mtimeMs) / 86_400_000));
-  const multiplier = confidence >= HIGH_CONFIDENCE_THRESHOLD ? HIGH_CONFIDENCE_DECAY_MULTIPLIER : 1;
-  if (daysSinceActive >= EXPIRED_THRESHOLD_DAYS * multiplier) return 'expired';
-  if (daysSinceActive >= STALE_THRESHOLD_DAYS * multiplier) return 'stale';
-  return 'fresh';
-}
-
-/** Budget the rendered prompt, including metadata. Only file excerpts may be shortened. */
-export function fitMemoryPrompt(items: StructuredMemoryItem[], method: string, budget: number) {
-  const accepted: StructuredMemoryItem[] = [];
-  const seen = new Set<string>();
-  let prompt = '';
-  const fits = (s: string) => estimateMessageTokens({ role: 'user', content: s }) <= budget;
-  for (const item of items) {
-    const key = (item.fact ?? item.content ?? '').trim().replace(/\s+/g, ' ');
-    if (!key || seen.has(key)) continue;
-    let next = item;
-    let candidate = buildCoNMemoryPrompt([...accepted, next], method);
-    if (!fits(candidate)) {
-      if (!item.content) continue;
-      let lo = 0, hi = item.content.length;
-      while (lo < hi) {
-        const n = Math.ceil((lo + hi) / 2);
-        const excerpt = { ...item, content: item.content.slice(0, n) + '…' };
-        if (fits(buildCoNMemoryPrompt([...accepted, excerpt], method))) lo = n;
-        else hi = n - 1;
-      }
-      if (lo < 80) continue;
-      next = { ...item, content: item.content.slice(0, lo) + '…' };
-      candidate = buildCoNMemoryPrompt([...accepted, next], method);
-    }
-    accepted.push(next);
-    seen.add(key);
-    prompt = candidate;
-  }
-  return { prompt, sources: new Set(accepted.map(item => item.filename)) };
 }
 
 /**
@@ -1119,6 +869,7 @@ ${candidateList}`;
     } else {
       // 冻结门控与游标：后台提取完成前下一 Turn 不得覆盖 triggerUserMessage / 游标
       const extractCtx: ExtractionQueueContext = {
+        workspaceRoot: this.workspaceRoot,
         messages: [...messages],
         turnCount,
         gateUserMessage: this.activeUserMessageForGate(),
@@ -1335,83 +1086,7 @@ ${candidateList}`;
     return fitted;
   }
 
-  /** Prefer facts, falling back to file excerpts for selected sources without facts. */
-  private async buildStructuredMemoryItems(
-    memories: import('../memory/file-memory/types.js').MemoryHeader[],
-    facts: import('../memory/file-memory/memory-fact-index.js').FactEntry[],
-  ): Promise<StructuredMemoryItem[]> {
-    // Apply file-level filtering and dedup to the corresponding facts, too.
-    const selected = new Set(memories.map(m => m.filename));
-    const eligible = facts.filter(f => selected.has(f.sourceFile) && f.factText.trim());
-    if (eligible.length > 0) {
-      const covered = new Set(eligible.map(f => f.sourceFile));
-      const fallback = await this.buildFileGranularityItems(memories.filter(m => !covered.has(m.filename)));
-      const ranked = eligible.map(fact => {
-        const type = fact.type || 'unknown';
-        return {
-          fact: fact.factText,
-          filename: fact.sourceFile,
-          mtimeMs: fact.mtimeMs,
-          type,
-          description: '',
-          age: memoryAge(fact.mtimeMs),
-          freshness: getMemoryDecayStatusFromMs(fact.mtimeMs, fact.confidence),
-          confidence: fact.confidence,
-          recallCount: 0,
-          tags: fact.tags.length > 0 ? fact.tags : undefined,
-          reason: `[相关记忆 - ${type}, 置信度 ${fact.confidence}]`,
-        };
-      });
-      return [...ranked, ...fallback];
-    }
-
-    // 回退：文件粒度（和 v5 相同）
-    return this.buildFileGranularityItems(memories);
-  }
-
-  /**
-   * 文件粒度的结构化记忆项构建（v5 回退路径）。
-   */
-  private async buildFileGranularityItems(
-    memories: import('../memory/file-memory/types.js').MemoryHeader[],
-  ): Promise<StructuredMemoryItem[]> {
-    const MAX_CONTENT_CHARS = HARNESS_FILE_CONTENT_TRUNCATE;
-
-    // 并行读取所有文件
-    const readResults = await Promise.all(
-      memories.map(async (mem) => {
-        let content = mem.contentPreview || '';
-        try {
-          const raw = await fs.readFile(mem.filePath, 'utf-8');
-          content = extractBodyFromMarkdown(raw);
-          if (content.length > MAX_CONTENT_CHARS) {
-            content = content.substring(0, MAX_CONTENT_CHARS) + '...[truncated]';
-          }
-        } catch {
-          // 读取失败时使用 contentPreview 回退
-        }
-        return { mem, content };
-      }),
-    );
-
-    return readResults.map(({ mem, content }) => {
-      const decayStatus = getMemoryDecayStatus(mem);
-      const type = mem.type || 'unknown';
-      return {
-        filename: mem.filename,
-        mtimeMs: mem.mtimeMs,
-        type,
-        description: mem.description || '',
-        age: memoryAge(mem.mtimeMs),
-        freshness: decayStatus,
-        confidence: mem.confidence,
-        recallCount: mem.recallCount,
-        tags: mem.tags.length > 0 ? mem.tags : undefined,
-        content,
-        reason: `[相关记忆 - ${type}, 置信度 ${mem.confidence}]`,
-      };
-    });
-  }
+  private readonly buildStructuredMemoryItems = buildStructuredMemoryItems;
 
   /** 与压缩器同源的生效上下文窗口（ICE_CONTEXT_WINDOW → 默认 provider → 128K） */
   private estimateContextWindow(): number {
@@ -1424,12 +1099,6 @@ ${candidateList}`;
    * 默认不写 → 信号词 / 用户 feedback → 长对话 + 工具轮 + 节流。
    * 禁止名词启发式；ops 类任务默认跳过。
    */
-  private sessionHasToolCalls(messages: UnifiedMessage[]): boolean {
-    return messages.some(
-      m => m.role === 'assistant' && (m.toolCalls?.length ?? 0) > 0,
-    );
-  }
-
   private evaluateExtractDecision(ctx: ExtractionQueueContext): MemoryExtractionGateResult {
     const gateUserMessage = ctx.gateUserMessage.trim();
     if (!gateUserMessage) return { allow: false, reason: 'empty_message' };
@@ -1437,13 +1106,14 @@ ${candidateList}`;
 
     const cfg = getExtractionConfig();
     const casualCfg = getCasualExtractionConfig();
-    const toolCallsSince = countToolCallsSince(ctx.messages, this.toolCallsAtLastExtract);
+    const totalToolCalls = countToolCallsSince(ctx.messages, 0);
+    const toolCallsSince = Math.max(0, totalToolCalls - this.toolCallsAtLastExtract);
 
     const gate = evaluateMemoryExtractionGate({
       turnCount: ctx.turnCount,
       currentUserMessage: gateUserMessage,
       totalInputTokens: ctx.totalInputTokens,
-      sessionHasToolCalls: this.sessionHasToolCalls(ctx.messages),
+      sessionHasToolCalls: totalToolCalls > 0,
       toolCallsSinceLastExtract: toolCallsSince,
       extractionTurnCounter: this.extractionTurnCounter,
       sessionSuccessfulExtractCount: this.sessionSuccessfulExtractCount,
@@ -1542,53 +1212,7 @@ ${candidateList}`;
     }
   }
 
-  /**
-   * 记忆提取用：只保留纯文本 user/assistant，去掉 toolCalls 与历史 reasoningContent。
-   */
-  private sanitizeConversationPrefix(messages: UnifiedMessage[]): UnifiedMessage[] {
-    return messages
-      .filter(m => m.role === 'system' || m.role === 'user' || m.role === 'assistant')
-      .map(m => {
-        if (m.role === 'assistant') {
-          // 移除 reasoningContent 和 toolCalls，只保留纯文本内容
-          const { reasoningContent, toolCalls, ...rest } = m;
-          return rest;
-        }
-        return m;
-      })
-      // 过滤掉没有内容的 assistant 消息（纯 tool_calls 的 assistant 消息 content 可能为空）
-      .filter(m => m.role !== 'assistant' || (m.content && m.content !== ''));
-  }
-
-  /**
-   * 限制单次提取参与的 user/assistant 条数：保留首条实质用户消息 + 最近窗口。
-   */
-  private clipMessagesForExtraction(msgs: UnifiedMessage[]): UnifiedMessage[] {
-    const max = EXTRACTION_MAX_MESSAGES;
-    if (msgs.length <= max) return msgs;
-    const firstUserIdx = msgs.findIndex(
-      m => m.role === 'user' && typeof m.content === 'string' && m.content.trim().length > 0,
-    );
-    if (firstUserIdx < 0) {
-      return msgs.slice(-max);
-    }
-    if (firstUserIdx >= msgs.length - max + 1) {
-      return msgs.slice(-max);
-    }
-    const headLen = firstUserIdx + 1;
-    const tailLen = max - headLen;
-    return [...msgs.slice(0, headLen), ...msgs.slice(-tailLen)];
-  }
-
-  /**
-   * 执行实际的 LLM 提取调用。
-   *
-   * v6 改进：长对话分块提取。
-   * 之前只看最近 30 条消息，长对话中早期信息完全丢失。
-   * 现在将未提取消息按 20 条一块分片，逐块提取，
-   * 每块都走完整的 extract → saveMemories 流程（自动去重）。
-   * 长对话首次提取最多处理 3 块（60 条消息），避免过长等待。
-   */
+  /** 提取新消息。分块容量和会话写入上限共同限制单次工作量。 */
   private async _doExtract(ctx: ExtractionQueueContext): Promise<void> {
     if (!this.llmAdapter) return;
     const epoch = sessionContextWriteEpoch(this.sessionId);
@@ -1597,7 +1221,6 @@ ${candidateList}`;
     const { messages, conversationStartIndex } = ctx;
 
     try {
-      const conversationPrefix = this.sanitizeConversationPrefix(messages);
       const allConversation = messages
         .filter(m => m.role === 'user' || m.role === 'assistant');
 
@@ -1616,7 +1239,11 @@ ${candidateList}`;
         return;
       }
 
-      const newMessages = this.clipMessagesForExtraction(newMessagesRaw);
+      const newMessages = clipMessagesForExtraction(selectMemoryText(newMessagesRaw));
+      if (!newMessages.length) {
+        await this.logExtractSkip('no_new_messages');
+        return;
+      }
       const clippedCount = newMessagesRaw.length - newMessages.length;
       if (clippedCount > 0) {
         console.debug(
@@ -1656,7 +1283,8 @@ ${candidateList}`;
           chunk,
           this.memoryDir,
           this.llmAdapter,
-          conversationPrefix.length > 0 ? conversationPrefix : undefined,
+          undefined,
+          ctx.workspaceRoot ?? this.workspaceRoot,
         );
 
         totalWritten += result.writtenPaths.length;
@@ -1681,7 +1309,7 @@ ${candidateList}`;
         messageCount: newMessages.length,
         extractedCount: totalWritten,
         usedPromptCache,
-        contextPrefixLength: conversationPrefix.length,
+        contextPrefixLength: 0,
         durationMs: totalDuration,
         writtenFiles: allWrittenPaths,
         skipReason: totalWritten === 0 ? 'extractor_empty' : undefined,
@@ -1695,7 +1323,7 @@ ${candidateList}`;
         this.sessionExtractWrittenCount += totalWritten;
         this.toolCallsAtLastExtract = countToolCallsSince(messages, 0);
         const cacheNote = usedPromptCache
-          ? `(prefix=${conversationPrefix.length} msgs, cache ${cacheActuallyHit ? 'HIT' : 'MISS'})`
+          ? `(cache ${cacheActuallyHit ? 'HIT' : 'MISS'})`
           : '';
         const chunkNote = chunks.length > 1 ? ` (${chunks.length} chunks)` : '';
         console.log(`[harness-memory] LLM 提取: ${totalWritten} 条记忆已保存${chunkNote} ${cacheNote}`);
@@ -1767,8 +1395,6 @@ ${candidateList}`;
         return;
       }
 
-      const conversationPrefix = this.sanitizeConversationPrefix(this.currentMessages);
-
       let fileCountBefore = 0;
       try {
         const existing = await getScannerCache().scan(this.memoryDir, 500);
@@ -1780,7 +1406,7 @@ ${candidateList}`;
       const accepted = scheduleAutoDream({
         memoryDir: this.memoryDir,
         llmAdapter: this.llmAdapter,
-        conversationPrefix: conversationPrefix.length > 0 ? conversationPrefix : undefined,
+        conversationPrefix: undefined,
         dreamGateTrigger: dreamGate.trigger,
         fileCountBefore,
         onAfterDream: () => this.evictMemoryOverCap({ project: false, user: true }),
@@ -1856,7 +1482,7 @@ ${candidateList}`;
       return;
     }
 
-    const prePrefix = this.sanitizeConversationPrefix(messages);
+    const prePrefix = selectMemoryText(messages, 18_000);
     const preChars = prePrefix.reduce(
       (acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 0),
       0,
@@ -1874,7 +1500,7 @@ ${candidateList}`;
       const prompt = buildSessionMemoryUpdatePrompt(currentNotes, this.sessionMemoryState.notesPath);
 
       // 使用 LLM 更新会话笔记（清理 toolCalls；reasoningContent 由 finalizeMessagesForApi 剥离）
-      const sanitizedPrefix = this.sanitizeConversationPrefix(messages).slice(-SESSION_MEMORY_SANITIZED_PREFIX_LIMIT);
+      const sanitizedPrefix = prePrefix.slice(-SESSION_MEMORY_SANITIZED_PREFIX_LIMIT);
       const baseChatMessages: UnifiedMessage[] = [
         ...sanitizedPrefix,
         { role: 'user', content: prompt },

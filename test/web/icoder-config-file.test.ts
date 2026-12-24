@@ -45,11 +45,10 @@ describe('IceCoderConfigFile vs data/config.example.json', () => {
     expect(meta?.maxContextTokens).toBeGreaterThan(0);
   });
 
-  it('shellBlacklist in example matches packaged DEFAULT_SHELL_BLACKLIST_PATTERNS', async () => {
-    const { DEFAULT_SHELL_BLACKLIST_PATTERNS } = await import('../../src/tools/shell-sandbox.js');
-    const raw = readFileSync(configExamplePath, 'utf-8');
-    const parsed = JSON.parse(raw) as IceCoderConfigFile;
-    expect(parsed.shellBlacklist).toEqual(DEFAULT_SHELL_BLACKLIST_PATTERNS);
+  it('publishes one sandbox switch without legacy command patterns', () => {
+    const parsed = JSON.parse(readFileSync(configExamplePath,'utf8'));
+    expect(parsed.sandboxEnabled).toBe(false);
+    expect(parsed).not.toHaveProperty('shellBlacklist');
   });
 
   it('iceEtlPrefs in example matches packaged DEFAULT_ICE_ETL_PREFS', async () => {

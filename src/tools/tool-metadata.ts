@@ -94,6 +94,10 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
     maxResultSizeChars: 22_000,
     tags: ['file_read'],
   },
+  remember_project: {
+    name: 'remember_project', isConcurrencySafe: false, isReadOnly: false,
+    isDestructive: false, maxResultSizeChars: 600, tags: [],
+  },
   write_file: {
     name: 'write_file',
     isConcurrencySafe: false,

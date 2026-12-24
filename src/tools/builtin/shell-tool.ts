@@ -16,6 +16,7 @@ import { analyzeInlineScriptCommand } from '../shell-inline-script-advisory.js';
 import { checkOsSchedulerCommand } from '../shell-os-scheduler-guard.js';
 import { analyzeShellSandbox } from '../shell-sandbox.js';
 import { buildShellChildEnv } from '../shell-host-guard.js';
+import { prepareShellLaunch } from '../sandbox/launch.js';
 import { resolveShellExecutable } from '../shell-spawn-env.js';
 import {
   classifyShellCommand,
@@ -184,7 +185,7 @@ export function createShellTool(workDir: string, sessionId = 'default'): Registe
         if (inlineAdvisory?.block) {
           return { success: false, output: '', error: inlineAdvisory.message };
         }
-        const sandbox = analyzeShellSandbox(command, { workDir, includeBlacklist: false });
+        const sandbox = analyzeShellSandbox(command, { workDir });
         if (sandbox.blocked) {
           return { success: false, output: '', error: sandbox.message ?? '[Sandbox / Blocked]' };
         }
@@ -232,7 +233,7 @@ export function createShellTool(workDir: string, sessionId = 'default'): Registe
         return { success: false, output: '', error: inlineAdvisory.message };
       }
 
-      const sandbox = analyzeShellSandbox(command, { workDir, includeBlacklist: false });
+      const sandbox = analyzeShellSandbox(command, { workDir });
       if (sandbox.blocked) {
         return { success: false, output: '', error: sandbox.message ?? '[Sandbox / Blocked]' };
       }
@@ -246,18 +247,23 @@ export function createShellTool(workDir: string, sessionId = 'default'): Registe
         && !explicitForeground
         && shellSoftEscalateEnabled();
 
+      const isWindows = process.platform === 'win32';
+      let launch: ReturnType<typeof prepareShellLaunch>;
+      try {
+        launch = prepareShellLaunch({file:resolveShellExecutable(), args:[isWindows ? '/c' : '-c', normalized.command],
+          cwd: normalized.cwd, env:buildShellChildEnv(sessionId)},workDir);
+      } catch (err) {
+        return {success:false,output:'',error:'[Sandbox] '+(err as Error).message};
+      }
       return new Promise((resolve) => {
-        const isWindows = process.platform === 'win32';
-        const shell = resolveShellExecutable();
-        const shellArgs = isWindows ? ['/c', normalized.command] : ['-c', normalized.command];
-
-        const child = spawn(shell, shellArgs, {
-          cwd: normalized.cwd,
-          env: buildShellChildEnv(sessionId),
+        const child = spawn(launch.file, launch.args, {
+          cwd: launch.cwd,
+          env: launch.env,
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: !isWindows,
           windowsHide: true,
         });
+        if (launch.cleanup) child.once('close',launch.cleanup);
         registerForegroundShell(sessionId, child, command);
 
         const stdoutCap = new HeadTailCharBuffer(Math.floor(MAX_OUTPUT_SIZE / 2));
@@ -394,7 +400,12 @@ export function createShellTool(workDir: string, sessionId = 'default'): Registe
             }
             safeResolve({ success: true, output: output || 'Command succeeded (no output)' });
           }
-          else { safeResolve({ success: false, output, error: `Command failed (exit code: ${code})` }); }
+          else {
+            const hint = launch.sandboxed
+              ? ' [Sandbox] 命令在隔离环境中执行，联网、工作区外写入和部分本机工具受限。'
+              : '';
+            safeResolve({ success: false, output, error: `Command failed (exit code: ${code})` + hint });
+          }
         });
 
         child.on('error', (err) => {

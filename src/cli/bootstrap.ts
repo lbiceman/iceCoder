@@ -11,6 +11,7 @@
 import fs from 'fs/promises';
 
 import { LLMAdapter } from '../llm/llm-adapter.js';
+import { chatModelMeta } from '../config/chat-model-meta.js';
 import { createProviderAdapter } from '../llm/provider-adapter-config.js';
 import { FileParser } from '../parser/file-parser.js';
 import { HtmlParserStrategy } from '../parser/html-strategy.js';
@@ -72,34 +73,31 @@ function resolveDefaultProviderId(providers: ProviderConfig[]): string {
 export function initializeLLMAdapter(providers: ProviderConfig[]): LLMAdapter {
   const llmAdapter = new LLMAdapter();
 
-  for (const provider of providers) {
-    llmAdapter.registerProvider(createProviderAdapter(provider));
-  }
-
-  if (providers.length > 0) {
-    llmAdapter.setDefaultProvider(resolveDefaultProviderId(providers));
-  }
-
+  applyProviders(llmAdapter, providers);
   return llmAdapter;
 }
+
+function applyProviders(llmAdapter: LLMAdapter, providers: ProviderConfig[]) {
+  llmAdapter.replaceProviders(providers.map(provider => ({
+    adapter: createProviderAdapter(provider),
+    model: { ...chatModelMeta(provider), supportsVision: provider.supportsVision ?? true },
+  })), providers.length ? resolveDefaultProviderId(providers) : '');
+}
+
+const reloads = new WeakMap<LLMAdapter, symbol>();
 
 /**
  * 热重载 LLM 适配器配置。
  * 重新读取配置文件，注册所有 providers 并切换默认提供者。
  */
 export async function reloadLLMAdapter(llmAdapter: LLMAdapter, configPath: string): Promise<void> {
+  const generation = Symbol();
+  reloads.set(llmAdapter, generation);
   const providers = await loadConfig(configPath);
+  // The config route and file watcher may observe consecutive saves out of order.
+  if (reloads.get(llmAdapter) !== generation) return;
 
-  for (const provider of providers) {
-    llmAdapter.registerProvider(createProviderAdapter(provider));
-  }
-
-  // 清理已从配置中删除/改名的陈旧 provider，避免它们继续残留可被选中
-  llmAdapter.pruneProviders(providers.map((p) => p.id));
-
-  if (providers.length > 0) {
-    llmAdapter.setDefaultProvider(resolveDefaultProviderId(providers));
-  }
+  applyProviders(llmAdapter, providers);
 
   console.log('LLM adapter configuration reloaded');
 }

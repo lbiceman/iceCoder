@@ -2,7 +2,8 @@
  * 将 MCP 运行时状态注入 Harness 动态上下文，避免技能引用 mcp_* 工具时模型误判「未配置」。
  */
 
-import { MCP_DIRECT_LIMIT } from './tool-discovery.js';
+import { shouldDeferMcp } from './tool-discovery.js';
+import type { ToolDefinition } from '../llm/types.js';
 import type { MCPManager } from './mcp-manager.js';
 import {
   formatMcpBackendRuntimeNote,
@@ -22,20 +23,23 @@ function sanitizeRuntimeError(value: string | undefined): string {
 
 export function buildMcpRuntimeContext(
   mcpManager: MCPManager | undefined,
-  registeredToolNames: readonly string[],
+  registeredTools: readonly (string | ToolDefinition)[],
 ): Record<string, string> {
   if (!mcpManager) return {};
 
   const infos = mcpManager.getServerInfos();
   if (infos.length === 0) return {};
 
-  const mcpToolNames = registeredToolNames.filter((name) => name.startsWith('mcp_'));
-  const deferred = mcpToolNames.length > MCP_DIRECT_LIMIT;
+  const mcpToolNames = registeredTools.map(t => typeof t === 'string' ? t : t.name)
+    .filter(name => name.startsWith('mcp_'));
+  const offered = new Set(mcpToolNames);
+  const deferred = shouldDeferMcp(registeredTools);
   const serverLines = infos.map((s) => {
     const serverName = sanitizeRuntimeName(s.name);
     const err = s.error ? ` — ${sanitizeRuntimeError(s.error)}` : '';
-    if (s.status === 'ready' && s.tools.length > 0) {
-      const names = deferred ? "search_mcp_tools" : s.tools
+    const visible = s.tools.filter(t => offered.has(`mcp_${s.name}_${t.name}`));
+    if (s.status === 'ready' && visible.length > 0) {
+      const names = deferred ? "search_mcp_tools" : visible
         .map((t) => `mcp_${serverName}_${sanitizeRuntimeName(t.name)}`)
         .join(', ');
       const backendNote = formatMcpBackendRuntimeNote({
@@ -43,16 +47,16 @@ export function buildMcpRuntimeContext(
         session: s.backendSession ?? 'unknown',
       });
       if (backendNote) {
-        return `- ${serverName}: ready (process${backendNote}) (${s.tools.length} tools) → ${names}`;
+        return `- ${serverName}: ready (process${backendNote}) (${visible.length} tools) → ${names}`;
       }
-      return `- ${serverName}: ready (${s.tools.length} tools) → ${names}`;
+      return `- ${serverName}: ready (${visible.length} tools) → ${names}`;
     }
     return `- ${serverName}: ${s.status}${err}`;
   });
 
   const out: Record<string, string> = {
     mcpServers: [
-      deferred ? 'Use search_mcp_tools to activate relevant integrations.' :
+      deferred ? 'Use search_mcp_tools to activate relevant integrations. If unsure, pass server alone to browse.' :
       'Configured MCP servers and registered tool names for this turn (call listed mcp_* tools directly when status is ready).',
       'ready = MCP process is up, not that every backend session is attached.',
       ...serverLines,
@@ -84,7 +88,7 @@ export function buildMcpRuntimeContext(
       );
     } else if (mcpToolNames.length > 0) {
       hints.push(
-        'If an mcp_* call failed but that server is still ready, retry the same tool once. Do not claim MCP is unconfigured.',
+        'If a read failed but the server is still ready, retry the same tool once. For writes with uncertain outcomes, verify state before retrying. Do not claim MCP is unconfigured.',
       );
     }
     if (hasBrowserExt) {

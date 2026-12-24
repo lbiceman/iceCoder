@@ -448,7 +448,7 @@ ${c.bold}终端内置命令:${c.reset}
           );
       const mcpRuntimeContext = buildMcpRuntimeContext(
         ctx.mcpManager,
-        toolDefs.map((t) => t.name),
+        toolDefs,
       );
       const mergedSystemContext = { ...docToolsContext, ...mcpRuntimeContext };
       const effectiveAssembled = alignPromptWithAvailableTools(assembled, promptToolNames);
@@ -460,7 +460,8 @@ ${c.bold}终端内置命令:${c.reset}
           tools: toolDefs,
           memoryPrompt: await loadMemoryPrompt(
             { memoryDir: memoryFilesDir },
-            { readOnly: shouldDisableRuntimeTools() },
+            { readOnly: shouldDisableRuntimeTools(), workspaceRoot: wsCtx.effectiveWorkspaceRoot,
+              canRemember: wsCtx.toolDefs.some(t => t.name === 'remember_project') },
           ) ?? undefined,
           ...harnessDynamic,
           ...(Object.keys(mergedSystemContext).length > 0 ? { systemContext: mergedSystemContext } : {}),

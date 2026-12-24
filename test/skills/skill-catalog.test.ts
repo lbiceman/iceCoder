@@ -27,6 +27,23 @@ beforeEach(async () => {
 afterEach(async () => fs.rm(root, { recursive: true, force: true }));
 
 describe('scoped skill catalog', () => {
+  it('indexes multi-word trigger phrases, aliases and keywords without making them automatic commands', async () => {
+    await put(path.join(root,'.icecoder/skills/notes/SKILL.md'), [
+      '---', 'aliases: [reporting, "customer recap"]', 'triggers:',
+      '  - summarize the latest shipment', '  - "逐周汇总客户反馈"',
+      'keywords: ["outreach metrics", newsletter]', '---', 'private body',
+    ].join('\n'));
+    const c = await discoverSkills(root, '');
+    for (const q of ['customer recap', 'summarize the latest shipment', '逐周汇总客户反馈', 'outreach metrics']) {
+      expect(c.search(q)[0]?.id, q).toBe('notes');
+    }
+    expect(await c.explicitContext('$newsletter')).toBeUndefined();
+    expect(await c.explicitContext('summarize the latest shipment')).toBeUndefined();
+    expect(await c.explicitContext('$reporting')).toContain('private body');
+    expect(c.tools('逐周汇总客户反馈')[0].definition.description).toContain('notes');
+    expect(JSON.stringify(c.search('outreach metrics'))).not.toContain('private body');
+  });
+
   it('advertises only bundled text references and checks revisions even for metadata-only updates',async()=>{
     const folder=path.join(root,'.agents/skills/ship');
     await put(path.join(folder,'references','guide.md'),'reference text');

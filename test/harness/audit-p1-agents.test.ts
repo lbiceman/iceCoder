@@ -186,8 +186,8 @@ describe('#35 git 限制覆盖嵌套 shell / 前缀 / 完整路径', () => {
 
 // ─── #36 ───
 
-describe('#36 写租约表按会话隔离', () => {
-  it('两个会话各自 spawner 的租约互不影响；同一会话内仍互斥', async () => {
+describe('#36 写租约按物理文件协调、按会话释放', () => {
+  it('跨会话同路径互斥，独立工作区允许并行，原租约释放后可写', async () => {
     const holderWrote = deferred();
     const release = deferred();
     const checks: Record<string, unknown> = {};
@@ -209,13 +209,24 @@ describe('#36 写租约表按会话隔离', () => {
     const sessionB = makeSpawner('session-b', sessionsDir, behave);
 
     const holder = sessionA.runTask(taskCall('t1', 'holder'), ctx);
-    await sessionB.runTask(taskCall('t2', 'other-session'), ctx);
-    await sessionA.runTask(taskCall('t3', 'same-session'), ctx);
-    release.resolve();
-    await holder;
+    try {
+      await sessionB.runTask(taskCall('t2', 'other-session'), ctx);
+      await sessionA.runTask(taskCall('t3', 'same-session'), ctx);
+      const separate = path.join(root, 'separate');
+      await fs.mkdir(separate);
+      await sessionB.runTask(taskCall('t4','independent'), {
+        config:parentConfig(separate,sessionsDir), toolExecutor:workspaceExecutor(separate), workspaceRoot:separate,
+      });
+    } finally {
+      release.resolve();
+      await holder;
+    }
+    await sessionB.runTask(taskCall('t5','after-release'),ctx);
 
-    expect(checks['other-session']).toBeNull();
+    expect(checks['other-session']).toMatchObject({ reason: 'agent_write_lease' });
     expect(checks['same-session']).toMatchObject({ reason: 'agent_write_lease' });
+    expect(checks.independent).toBeNull();
+    expect(checks['after-release']).toBeNull();
   });
 });
 

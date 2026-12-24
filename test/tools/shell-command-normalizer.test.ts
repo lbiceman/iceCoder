@@ -3,9 +3,24 @@ import path from 'node:path';
 import {
   formatNormalizedCommandOutput,
   normalizeRunCommand,
+  windowsDirectoryListing,
 } from '../../src/tools/builtin/shell-command-normalizer.js';
 
 const workDir = 'D:\\work\\self\\iceCoder';
+
+it.each([
+  ['ls -la', 'dir /a'],
+  ['ls -alh src/', 'dir /a src\\'],
+  ['ls -la src/ test/ && echo /ok', 'dir /a src\\ test\\ && echo /ok'],
+  ['ls -l "my folder/sub" src/*.ts', 'dir "my folder\\sub" src\\*.ts'],
+  ['ls -1 -R src/components', 'dir /b /s src\\components'],
+  ['ls -l "two words" && echo ok', 'dir "two words" && echo ok'],
+  ['ls -a | more', 'dir /a | more'],
+  ['ls.exe -la', 'ls.exe -la'],
+  ['echo "ls -la"', 'echo "ls -la"'],
+])('maps Windows directory listing %s', (input, expected) => {
+  expect(windowsDirectoryListing(input)).toBe(expected);
+});
 
 describe('normalizeRunCommand', () => {
   it('resolves relative command prefixes from the session workspace', () => {

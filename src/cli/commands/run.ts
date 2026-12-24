@@ -117,7 +117,7 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
         );
     const mcpRuntimeContext = buildMcpRuntimeContext(
       ctx.mcpManager,
-      toolDefs.map((t) => t.name),
+      toolDefs,
     );
     const mergedSystemContext = { ...docToolsContext, ...mcpRuntimeContext };
 
@@ -128,7 +128,8 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
         tools: toolDefs,
         memoryPrompt: await loadMemoryPrompt(
           { memoryDir: memoryFilesDir },
-          { readOnly: shouldDisableRuntimeTools() },
+          { readOnly: shouldDisableRuntimeTools(), workspaceRoot: wsCtx.effectiveWorkspaceRoot,
+            canRemember: wsCtx.toolDefs.some(t => t.name === 'remember_project') },
         ) ?? undefined,
         ...harnessOverlayToContextFields(effectiveAssembled),
         ...(Object.keys(mergedSystemContext).length > 0 ? { systemContext: mergedSystemContext } : {}),

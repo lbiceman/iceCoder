@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
@@ -20,6 +20,27 @@ beforeAll(async () => {
 afterAll(async () => {
   await browser.close();
 }, 30_000);
+
+it('all shell icons decode as standalone SVG images, including CSS masks', async () => {
+  const dir = path.join(__dirname,'../../src/public/icons');
+  const icons = readdirSync(dir).filter(name=>name.endsWith('.svg')).map(name=>({
+    name, src:'data:image/svg+xml;base64,'+readFileSync(path.join(dir,name)).toString('base64'),
+  }));
+  expect(icons.some(icon => icon.name === 'work.svg')).toBe(true);
+  const page = await browser.newPage();
+  try {
+    const errors = await page.evaluate(async assets => {
+      const failed: string[] = [];
+      await Promise.all(assets.map(async ({name,src}) => {
+        const image = new Image();
+        image.src = src;
+        try { await image.decode(); } catch { failed.push(name); }
+      }));
+      return failed;
+    },icons);
+    expect(errors).toEqual([]);
+  } finally { await page.close(); }
+});
 
 async function bootApp(page: Page, hash: string, setupRequired: boolean): Promise<void> {
   await page.setContent(

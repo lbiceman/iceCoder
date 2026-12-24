@@ -1,5 +1,5 @@
 /**
- * Shell 协作模式专用工具工厂与白名单。
+ * Shell 协作模式专用工具工厂。
  *
  * Shell 专用工具与基础文件 CRUD 工具仅通过 createShellCollabTools 注入 Shell active session；
  * Shell 专用工具**不**注册进全局 initializeToolSystem()。
@@ -70,14 +70,7 @@ export function createShellCollabTools(options: ShellCollabToolsOptions): Regist
   ];
 }
 
-/** 工具 definitions 名称列表（排序后），用于白名单校验 */
+/** 工具 definitions 名称列表（排序后），用于工具集回归测试 */
 export function sortedShellCollabDefinitionNames(tools: RegisteredTool[]): string[] {
   return tools.map((t) => t.definition.name).sort();
-}
-
-/** definitions 排序后是否严格等于 SHELL_COLLAB_TOOL_NAMES */
-export function shellCollabDefinitionsMatchWhitelist(tools: RegisteredTool[]): boolean {
-  const names = sortedShellCollabDefinitionNames(tools);
-  const expected = [...SHELL_COLLAB_TOOL_NAMES].sort();
-  return names.length === expected.length && names.every((n, i) => n === expected[i]);
 }

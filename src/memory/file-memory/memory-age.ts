@@ -73,6 +73,15 @@ export function memoryFreshnessNote(mtimeMs: number): string {
  */
 export type MemoryDecayStatus = 'fresh' | 'stale' | 'expired';
 
+/** Recalling an inference does not renew its evidence. Keep explicit rules until revoked. */
+export function retirementReason(m: MemoryHeader, now = Date.now()): string | undefined {
+  if (m.expiresAtMs != null && m.expiresAtMs <= now) return 'expired';
+  if (m.evidenceStrength === 'explicit' || m.level === 'hard_rule') return;
+  if (m.level === 'session_state' || m.level === 'observation' || m.level === 'project_fact') {
+    if (getMemoryDecayStatus({ ...m, lastRecalledMs: 0 }, now) === 'expired') return 'stale evidence';
+  }
+}
+
 /**
  * 计算记忆的衰减状态。
  *

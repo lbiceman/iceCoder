@@ -6,6 +6,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { RegisteredTool } from '../types.js';
+import { fileSandboxError } from '../sandbox/policy.js';
 import { getEditHistory } from './undo-edit-tool.js';
 import { applyNonRegexReplace } from '../file-edit-fuzzy.js';
 import { buildFileChangeDiff, formatToolOutputWithDiff } from '../file-change-diff.js';
@@ -65,6 +66,8 @@ export function createBatchEditTool(workDir: string, sessionId = 'default'): Reg
     handler: async (args) => {
       const rawPath = args.path as string;
       const earlyPath = await resolveExistingMemoryToolPath(rawPath, workDir);
+      const error = fileSandboxError(workDir,rawPath,earlyPath);
+      if (error) return {success:false,output:'',error};
       if (resolveMemoryRootForPath(earlyPath)) {
         const earlyGuard = await assertAgentMemoryWriteAllowed(earlyPath, { sessionId });
         if (earlyGuard) return { success: false, output: '', error: earlyGuard };
@@ -123,6 +126,8 @@ export function createBatchEditTool(workDir: string, sessionId = 'default'): Reg
 
         const totalChanged = originalContent !== content;
         const destPath = resolveMemoryWritePath(rawPath, workDir, content);
+        const denied = fileSandboxError(workDir,destPath);
+        if (denied) return {success:false,output:'',error:denied};
         if (resolveMemoryRootForPath(destPath)) {
           const destGuard = await assertAgentMemoryWriteAllowed(destPath, { content, sessionId });
           if (destGuard) return { success: false, output: '', error: destGuard };

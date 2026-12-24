@@ -2,9 +2,8 @@
  * 从 data/config.json 读写 iceEtlPrefs（执行透明层前端偏好）。
  */
 
-import { promises as fs } from 'node:fs';
 import type { IceCoderConfigFile, IceEtlPrefs } from '../web/types.js';
-import { readMainConfigFile } from './main-config.js';
+import { readMainConfigFile, updateMainConfig } from './main-config.js';
 
 export const DEFAULT_ICE_ETL_PREFS: IceEtlPrefs = {
   showTransparencyPanel: true,
@@ -94,9 +93,10 @@ export async function writeIceEtlPrefsToMainConfig(
   configPath: string,
   patch: Partial<IceEtlPrefs>,
 ): Promise<IceEtlPrefs> {
-  const config = await readMainConfigFile(configPath);
-  const next = sanitizeIceEtlPrefs({ ...resolveIceEtlPrefs(config), ...patch });
-  config.iceEtlPrefs = next;
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
-  return next;
+  let next: IceEtlPrefs;
+  await updateMainConfig(configPath, config => {
+    next = sanitizeIceEtlPrefs({ ...resolveIceEtlPrefs(config), ...patch });
+    config.iceEtlPrefs = next;
+  });
+  return next!;
 }

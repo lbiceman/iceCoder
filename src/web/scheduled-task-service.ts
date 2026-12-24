@@ -67,6 +67,7 @@ function parsePatch(input: ScheduledTaskInput): ScheduledTaskUpdatePatch {
   if (input.monthDays !== undefined) patch.monthDays = asDayList(input.monthDays);
   if (input.autoApprove !== undefined) patch.autoApprove = input.autoApprove === true;
   if (input.once !== undefined) patch.once = input.once === true;
+  if (input.catchUp !== undefined) patch.catchUp = input.catchUp === true;
   if (input.enabled !== undefined) patch.enabled = input.enabled === true;
   return patch;
 }
@@ -106,6 +107,7 @@ export function createScheduledTaskService(deps: ScheduledTaskServiceDeps): Sche
         skillFilenames: asSkillList(input.skillFilenames),
         ...normalizeSchedule({ scheduleKind, intervalValue, intervalUnit, timeOfDay, weekdays, monthDays }),
         once: input.once === true,
+        catchUp: input.catchUp === true,
         autoApprove: input.autoApprove === true,
         enabled: input.enabled !== false,
       };

@@ -124,6 +124,7 @@ export const ScheduledTasksPage = (() => {
           `<span class="sched-card-name">${escapeHtml(task.name)}</span>` +
           (task.autoApprove ? '<span class="sched-badge">' + t('tasks.autoApproved') + '</span>' : '') +
           (task.once ? '<span class="sched-badge is-once">' + t('tasks.once') + '</span>' : '') +
+          (task.catchUp ? '<span class="sched-badge">' + t('tasks.catchUp') + '</span>' : '') +
           `<span class="sched-status sched-status-${escapeHtml(status)}">${escapeHtml(t(STATUS_KEYS[status] || '') || status)}</span>` +
           `<span class="sched-badge${task.enabled ? ' is-on' : ''}">${task.enabled ? t('tasks.enabled') : t('common.off')}</span>` +
         '</div>' +
@@ -133,6 +134,7 @@ export const ScheduledTasksPage = (() => {
           `<div><dt>${scheduleLabel(task)}</dt><dd>${escapeHtml(formatSchedule(task))}</dd></div>` +
           `<div><dt>${t('tasks.next')}</dt><dd>${task.enabled ? escapeHtml(formatTime(task.nextRunAt)) : '—'}</dd></div>` +
           `<div><dt>${t('tasks.last')}</dt><dd>${escapeHtml(formatTime(task.lastRunAt))}</dd></div>` +
+          (task.lastMissedAt || task.lastCatchUpAt ? `<div><dt>${t((task.lastCatchUpAt ?? 0) > (task.lastMissedAt ?? 0) ? 'tasks.catchUpAt' : 'tasks.missed')}</dt><dd>${escapeHtml(formatTime(Math.max(task.lastMissedAt ?? 0, task.lastCatchUpAt ?? 0)))}</dd></div>` : '') +
         '</dl>' +
         (status === 'error' && task.lastError
           ? `<div class="sched-error">${escapeHtml(task.lastError)}</div>`
@@ -753,6 +755,7 @@ export const ScheduledTasksPage = (() => {
           '</div>' +
           '<span class="sched-hint sched-interval-hint"></span>' +
         '</div>' +
+        `<label class="sched-check"><input type="checkbox" name="catchUp"${task?.catchUp === true ? ' checked' : ''}><span>${t('tasks.catchUpHint')}</span></label>` +
         `<label class="sched-check"><input type="checkbox" name="autoApprove"${task?.autoApprove === true ? ' checked' : ''}><span>${t('tasks.allowConfirm')}</span></label>` +
         (task ? '' :
           '<label class="sched-check"><input type="checkbox" name="enabled" checked><span>' + t('tasks.enableOnCreate') + '</span></label>') +
@@ -790,6 +793,7 @@ export const ScheduledTasksPage = (() => {
     const once = form.elements.mode.value === 'once';
     const payload = { name, prompt, ...schedule, once, ...composer.getPayload() };
     payload.autoApprove = form.elements.autoApprove.checked;
+    payload.catchUp = form.elements.catchUp.checked;
     if (!isEdit) payload.enabled = !!form.elements.enabled.checked;
     return { payload };
   }

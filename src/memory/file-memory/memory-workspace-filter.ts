@@ -5,7 +5,25 @@
  */
 
 import path from 'node:path';
+import { realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import type { MemoryHeader } from './types.js';
+
+// The scope is assigned by the host, never by the extractor. Two unrelated
+// checkouts named e.g. "api" must not share a filename or a dedup candidate.
+const SCOPE = /^ws-[a-f0-9]{20}--/i;
+
+export function workspaceMemoryPrefix(root?: string): string {
+  if (!root?.trim()) return '';
+  let dir = path.resolve(root);
+  try { dir = realpathSync.native(dir); } catch { /* allow offline roots */ }
+  if (process.platform === 'win32') dir = dir.toLowerCase();
+  return 'ws-' + createHash('sha256').update(dir).digest('hex').slice(0, 20) + '--';
+}
+
+export function memoryPrefix(filename: string): string {
+  return path.basename(filename).match(SCOPE)?.[0].toLowerCase() ?? '';
+}
 
 const GENERIC_FILENAME_PREFIXES = [
   'git-',
@@ -134,9 +152,12 @@ export function filterMemoriesByWorkspace<T extends Pick<MemoryHeader, 'filename
   workspaceRoot: string | undefined,
 ): T[] {
   const workspaceKeys = inferWorkspaceProjectKeys(workspaceRoot);
-  if (workspaceKeys.length === 0) return memories;
+  const prefix = workspaceMemoryPrefix(workspaceRoot);
 
   return memories.filter(memory => {
+    const bound = memoryPrefix(memory.filename);
+    if (bound) return bound === prefix;
+    if (!workspaceKeys.length) return true;
     const explicit = explicitProjectKeys(memory.tags);
     if (explicit.length) return keysOverlap(explicit, workspaceKeys);
     if (memory.type === 'user') return true;

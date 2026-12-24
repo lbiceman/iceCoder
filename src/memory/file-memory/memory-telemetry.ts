@@ -163,6 +163,7 @@ export interface StatsTelemetry {
  * 所有遥测事件的联合类型。
  */
 export type TelemetryEvent =
+  | { type: 'memory_store'; timestamp: string; durationMs: number }
   | RecallTelemetry
   | ExtractTelemetry
   | DreamTelemetry
@@ -265,6 +266,11 @@ export class MemoryTelemetry extends EventEmitter {
     }
 
     await this.writeEvent(event);
+  }
+
+  /** Count explicit saves separately. Never log the topic, fact or project path. */
+  async logStore(durationMs: number): Promise<void> {
+    await this.writeEvent({ type: 'memory_store', timestamp: new Date().toISOString(), durationMs });
   }
 
   /**
@@ -395,6 +401,8 @@ export class MemoryTelemetry extends EventEmitter {
    */
   private formatEventSummary(event: TelemetryEvent): string {
     switch (event.type) {
+      case 'memory_store':
+        return `workspace memory saved in ${event.durationMs}ms`;
       case 'memory_recall':
         return `recall: ${event.selectedCount}/${event.candidateCount} selected, ${event.usedLLM ? 'LLM' : 'keyword'}, ${event.durationMs}ms${event.recallPhase ? ` [${event.recallPhase}]` : ''}`;
       case 'memory_extract':

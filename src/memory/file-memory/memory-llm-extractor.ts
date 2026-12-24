@@ -9,6 +9,8 @@
 
 import { promises as fs } from 'node:fs';
 import { writeFileAtomic } from './atomic-write.js';
+import { filterMemoriesByWorkspace, memoryPrefix, workspaceMemoryPrefix } from './memory-workspace-filter.js';
+import { retirementReason } from './memory-age.js';
 import path from 'node:path';
 import type { LLMAdapterInterface, UnifiedMessage } from '../../llm/types.js';
 import { formatMemoryManifest } from './memory-scanner.js';
@@ -347,15 +349,17 @@ export class LLMMemoryExtractor {
     memoryDir: string,
     llmAdapter: LLMAdapterInterface,
     conversationPrefix?: UnifiedMessage[],
+    workspaceRoot?: string,
   ): Promise<ExtractionResult> {
     const startTime = Date.now();
 
     // 获取现有记忆清单（避免重复）
     let existingManifest = '';
     try {
-      const existing = await getScannerCache().scan(memoryDir, 200);
+      const existing = filterMemoriesByWorkspace(await getScannerCache().scan(memoryDir, 500), workspaceRoot)
+        .filter(m => !retirementReason(m)).slice(0, 40);
       if (existing.length > 0) {
-        existingManifest = `\n\nExisting memory files (do not duplicate):\n${formatMemoryManifest(existing)}`;
+        existingManifest = `\n\nExisting memory files (do not duplicate):\n${formatMemoryManifest(existing).slice(0, 5000)}`;
       }
     } catch (err) {
       console.debug('[LLMMemoryExtractor] scan memoryDir failed:', err instanceof Error ? err.message : err);
@@ -392,7 +396,7 @@ export class LLMMemoryExtractor {
       const cacheActuallyHit = (response.usage?.cacheReadTokens ?? 0) > 0;
 
       const memories = this.parseExtractionResponse(response.content);
-      const { writtenPaths, contradictions } = await this.saveMemories(memories, memoryDir);
+      const { writtenPaths, contradictions } = await this.saveMemories(memories, memoryDir, workspaceRoot);
 
       return {
         writtenPaths,
@@ -528,6 +532,7 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
       evidenceStrength?: string;
     }>,
     memoryDir: string,
+    workspaceRoot?: string,
   ): Promise<{ writtenPaths: string[]; contradictions: ContradictionInfo[] }> {
     const writtenPaths: string[] = [];
     const contradictions: ContradictionInfo[] = [];
@@ -542,7 +547,7 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
     const existingByDir = new Map<string, Awaited<ReturnType<typeof scannerCache.scan>>>();
     for (const dir of targetDirs) {
       try {
-        existingByDir.set(dir, await scannerCache.scan(dir, 200));
+        existingByDir.set(dir, await scannerCache.scan(dir, 500));
       } catch {
         existingByDir.set(dir, []);
       }
@@ -551,19 +556,21 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
     for (const memory of memories) {
       try {
         // 安全验证文件名
-        const safeFilename = memory.filename
+        const unscoped = memory.filename.slice(memoryPrefix(memory.filename).length)
           .replace(/[^a-zA-Z0-9_\-.\u4e00-\u9fa5]/g, '_')
           .replace(/\.{2,}/g, '_');
 
-        if (!safeFilename.trim() || shouldRejectFilenameForExtraction(safeFilename)) {
-          console.debug(`[LLMMemoryExtractor] Rejected filename after sanitize: ${memory.filename} → ${safeFilename}`);
+        if (!unscoped.trim() || shouldRejectFilenameForExtraction(unscoped)) {
+          console.debug(`[LLMMemoryExtractor] Rejected filename after sanitize: ${memory.filename} → ${unscoped}`);
           continue;
         }
 
-        // user 类型 → 用户级目录（跨项目共享）
-        const memConfidence = memory.confidence ?? DEFAULT_CONFIDENCE_FALLBACK;
-        const isExplicitUser = memory.type === 'user' && memConfidence >= USER_LEVEL_CONFIDENCE_THRESHOLD;
-        const targetDir = memory.type === 'user' ? userMemoryDir : memoryDir;
+        const shared = memory.type === 'user' && !memory.tags?.some(tag => /^project:/i.test(tag));
+        const scope = shared ? '' : workspaceMemoryPrefix(workspaceRoot);
+        const safeFilename = scope + unscoped;
+        const targetDir = shared ? userMemoryDir : memoryDir;
+        const pool = (existingByDir.get(targetDir) ?? [])
+          .filter(m => memoryPrefix(m.filename) === scope && !retirementReason(m));
         let filePath: string;
         try {
           filePath = validatePath(safeFilename, targetDir);
@@ -586,7 +593,7 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
         if (!isUpdate) {
           // 2.1: 描述相似度去重（merge 模式：相似则合并到已有文件）
           const dedupDecision = checkExtractDedupSync(
-            existingByDir.get(targetDir) || [],
+            pool,
             { filename: safeFilename, name: memory.name, description: memory.description, type: memory.type, tags: memory.tags },
             0.85,
             'merge',
@@ -602,8 +609,7 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
 
         // v4: tags 重叠度硬去重（fallback 优先级低）
         if (!isUpdate && memory.tags && memory.tags.length > 0) {
-          const existing = existingByDir.get(targetDir) || [];
-          const duplicate = findDuplicateByTags(memory.tags, memory.type, existing);
+          const duplicate = findDuplicateByTags(memory.tags, memory.type, pool);
           if (duplicate) {
             console.log(
               `[LLMMemoryExtractor] Tags dedup: "${safeFilename}" → merging into "${duplicate.filename}" (overlap ≥60%)`,
@@ -623,8 +629,7 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
           console.log(
             `[LLMMemoryExtractor] Contradiction detected: "${safeFilename}" contradicts "${memory.contradicts}" — deferring update`,
           );
-          // 仍写入新记忆（作为候选），但不覆盖旧文件
-          // 旧文件的更新需要用户确认后由 Dream 或手动完成
+          if (isUpdate) continue;
         }
 
         const tags = memory.tags && memory.tags.length > 0 ? memory.tags.join(', ') : '';
@@ -672,8 +677,7 @@ ${memory.content}
         recordLongTermMemoryWriteSuccess(filePath);
 
         // Phase 1: 写后维护 MEMORY.md 索引
-        const indexDir = isExplicitUser ? userMemoryDir : memoryDir;
-        await upsertIndexRow(indexDir, {
+        await upsertIndexRow(targetDir, {
           filename: path.basename(filePath),
           description: memory.description || memory.name,
           type: memory.type as any,

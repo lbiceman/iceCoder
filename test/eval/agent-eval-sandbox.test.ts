@@ -159,5 +159,14 @@ describe('agent-eval sandbox (scripted LLM + real tools)', () => {
     const result = await runAgentEvalCase(caseById(id), {});
     expect(result.failures).toEqual([]);
     expect(result.passed).toBe(true);
+    if (id === 'local-subagent-parallel-explore') {
+      const stats = result.stats;
+      if (!stats?.childLlmCalls) throw new Error('missing child usage');
+      expect(stats.childLlmCalls).toBeGreaterThanOrEqual(4);
+      expect(stats.childTokens).toBe(stats.childLlmCalls * 60);
+      expect(stats.llmCalls).toBeGreaterThan(stats.childLlmCalls);
+      expect(stats.totalTokens).toBe(stats.llmCalls * 60);
+      expect(result.metrics.tokens_per_successful_task).toBe(stats.totalTokens);
+    }
   }, 90_000);
 });

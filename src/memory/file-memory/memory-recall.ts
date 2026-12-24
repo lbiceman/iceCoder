@@ -28,7 +28,7 @@ import type { LLMAdapterInterface, UnifiedMessage } from '../../llm/types.js';
 import { parseLLMJsonObject } from './json-parser.js';
 import { getFactIndex, type FactEntry } from './memory-fact-index.js';
 import { tokenize, extractEntities } from './memory-tokenizer.js';
-import { memoryDecayFactor, getMemoryDecayStatus } from './memory-age.js';
+import { memoryDecayFactor, retirementReason } from './memory-age.js';
 import { promises as fs } from 'node:fs';
 import { writeFileAtomic } from './atomic-write.js';
 import path from 'node:path';
@@ -42,7 +42,7 @@ import {
   STALE_THRESHOLD_DAYS,
   EXPIRED_THRESHOLD_DAYS,
 } from './memory-config.js';
-import { filterMemoriesByWorkspace } from './memory-workspace-filter.js';
+import { filterMemoriesByWorkspace, memoryPrefix } from './memory-workspace-filter.js';
 
 /** 时间范围加权倍数 */
 const TIME_RANGE_BOOST = 1.5;
@@ -141,15 +141,14 @@ export function memoryRetirements(memories: MemoryHeader[], now = Date.now()) {
   const retired = new Map<string,string>();
   const byPath = new Map(memories.map(m=>[path.resolve(m.filePath),m]));
   for(const m of memories) {
-    if(m.expiresAtMs !== undefined && m.expiresAtMs <= now) retired.set(m.filePath,'expired');
-    else if(m.evidenceStrength!=='explicit' && m.level!=='hard_rule'
-      && (m.level==='session_state' || (m.type==='project' && (m.level==='project_fact'||m.level==='observation')))
-      && getMemoryDecayStatus({...m,lastRecalledMs:0},now)==='expired') retired.set(m.filePath,'stale evidence');
+    const reason = retirementReason(m, now);
+    if (reason) retired.set(m.filePath, reason);
     if(m.evidenceStrength!=='explicit' || m.level==='session_state')continue;
     for(const file of m.supersedes??[]) {
       if(!/^[^\\/]{1,180}\.md$/i.test(file))continue;
       const prior=byPath.get(path.resolve(path.dirname(m.filePath),file));
-      if(!prior || prior.mtimeMs>=m.mtimeMs || (prior.level==='hard_rule' && m.level!=='hard_rule')) continue;
+      if(!prior || memoryPrefix(prior.filename) !== memoryPrefix(m.filename)
+        || prior.mtimeMs>=m.mtimeMs || (prior.level==='hard_rule' && m.level!=='hard_rule')) continue;
       retired.set(prior.filePath,'superseded by '+m.filename);
     }
   }
@@ -245,10 +244,10 @@ export async function scanRecallSources(memoryDir: string, workspaceRoot?: strin
   const includeUser = !memoryDir.includes('__test') && !memoryDir.includes('nonexistent')
     && path.resolve(memoryDir) !== userDir;
   const [local, global] = await Promise.all([
-    scanner.scan(memoryDir, 200),
+    scanner.scan(memoryDir, 500),
     includeUser ? scanner.scan(userDir, 50).catch(() => []) : [],
   ]);
-  const scoped = filterMemoriesByWorkspace(local, workspaceRoot);
+  const scoped = filterMemoriesByWorkspace(local, workspaceRoot).slice(0, 200);
   const names = new Set(scoped.map(m => m.filename));
   return [...scoped, ...filterMemoriesByWorkspace(global, workspaceRoot).filter(m => !names.has(m.filename))];
 }

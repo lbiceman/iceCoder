@@ -11,20 +11,13 @@ export type JsonArrayFileState =
   | { status: 'ok'; value: unknown[] }
   | { status: 'corrupt' };
 
-const writeTails = new Map<string, Promise<void>>();
+export { enqueueFileWrite } from '../core/file-write-queue.js';
 
 let beforeReadForTests: (() => Promise<void>) | null = null;
 
 /** 测试用：读文件之前插入等待，用来制造并发交错。 */
 export function setJsonArrayFileBeforeReadForTests(hook: (() => Promise<void>) | null): void {
   beforeReadForTests = hook;
-}
-
-export function enqueueFileWrite<T>(filePath: string, task: () => Promise<T>): Promise<T> {
-  const previous = writeTails.get(filePath) ?? Promise.resolve();
-  const run = previous.then(task, task);
-  writeTails.set(filePath, run.then(() => undefined, () => undefined));
-  return run;
 }
 
 export async function readJsonArrayFile(filePath: string): Promise<JsonArrayFileState> {

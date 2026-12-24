@@ -13,9 +13,7 @@ import {
 import { applyUserMessageWorkspaceLock } from '../harness/session-workspace-store.js';
 import { buildMcpRuntimeContext } from '../mcp/mcp-runtime-context.js';
 import {
-  SHELL_COLLAB_TOOL_NAMES,
   createShellCollabTools,
-  shellCollabDefinitionsMatchWhitelist,
 } from '../tools/shell-collab-tools.js';
 import { ToolExecutor } from '../tools/tool-executor.js';
 import { ToolRegistry } from '../tools/tool-registry.js';
@@ -43,7 +41,7 @@ export async function resolveSessionHarnessToolContext(
       enableAgentTask: true,
       mcpRuntimeContext: buildMcpRuntimeContext(
         params.mcpManager,
-        wsCtx.toolDefs.map((tool) => tool.name),
+        wsCtx.toolDefs,
       ),
     };
   }
@@ -59,11 +57,6 @@ export async function resolveSessionHarnessToolContext(
     sessionId: params.sessionId,
     cwd: effectiveWorkspaceRoot,
   });
-  if (!shellCollabDefinitionsMatchWhitelist(tools)) {
-    throw new Error(
-      `Shell collaboration tool factory must return exactly: ${SHELL_COLLAB_TOOL_NAMES.join(', ')}`,
-    );
-  }
 
   const toolRegistry = new ToolRegistry();
   for (const tool of tools) {

@@ -1,0 +1,93 @@
+import type { CapabilityFields } from '../discovery/capability-index.js';
+import type { ToolDefinition } from '../llm/types.js';
+import type { MCPServerConfig, MCPToolDefinition } from './types.js';
+
+function isList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(s => typeof s === 'string' && s.trim() && s === s.trim());
+}
+
+export function validateToolPolicy(config: MCPServerConfig) {
+  for (const key of ['enabled_tools', 'disabled_tools'] as const) {
+    if (config[key] !== undefined && !isList(config[key])) throw new Error(key + ' 必须是有效的工具名称数组');
+  }
+  const aliases = config.toolAliases;
+  if (aliases !== undefined && (!aliases || typeof aliases !== 'object' || Array.isArray(aliases)
+    || Object.entries(aliases).some(([key, list]) => !key.trim() || !isList(list)))) {
+    throw new Error('toolAliases 必须将工具名映射到搜索短语数组');
+  }
+}
+
+/** Filter the entire snapshot, including synthesized reference tools, before publication. */
+export function selectServerTools(config: MCPServerConfig, tools: MCPToolDefinition[]) {
+  const enabled = config.enabled_tools && new Set(config.enabled_tools);
+  const disabled = new Set(config.disabled_tools);
+  return tools.filter(t => (!enabled || enabled.has(t.name)) && !disabled.has(t.name));
+}
+
+// Keep local search metadata out of provider payloads. Lifetimes follow each registry snapshot.
+interface LocalMetadata {
+  server: string;
+  operation: string;
+  aliases?: string[];
+  destructive: boolean;
+}
+const metadata = new WeakMap<ToolDefinition, LocalMetadata>();
+
+export function registeredDefinition(server: string, config: MCPServerConfig, tool: MCPToolDefinition,
+  description: string): ToolDefinition {
+  const definition = {
+    name: 'mcp_' + server + '_' + tool.name,
+    description: '[MCP:' + server + '] ' + description,
+    parameters: tool.inputSchema || { type: 'object', properties: {}, required: [] },
+  };
+  const aliases = config.toolAliases;
+  metadata.set(definition, {
+    server, operation: tool.name,
+    destructive: tool.annotations?.destructiveHint === true || tool.annotations?.readOnlyHint === false,
+    aliases: aliases && Object.hasOwn(aliases, tool.name) ? aliases[tool.name] : undefined,
+  });
+  return definition;
+}
+
+export function namespaceOf(tool: ToolDefinition) {
+  return metadata.get(tool)?.server ?? tool.name.split('_', 3)[1];
+}
+
+/** Only index field names, labels, descriptions and short enum strings.
+ * Never stringify the whole schema or use examples/default values as synonyms. */
+function schemaText(root: unknown): string {
+  const parts: string[] = [];
+  let remaining = 48;
+  function visit(value: unknown, depth: number) {
+    if (!value || typeof value !== 'object' || depth > 3 || --remaining < 0) return;
+    const node = value as Record<string, unknown>;
+    for (const key of ['title','description']) {
+      const s = node[key];
+      if (typeof s === 'string') parts.push(s.slice(0, 120));
+    }
+    if (Array.isArray(node.enum)) {
+      for (const s of node.enum.slice(0, 10)) if (typeof s === 'string') parts.push(s.slice(0, 48));
+    }
+    const props = node.properties;
+    if (props && typeof props === 'object') {
+      for (const name in props) {
+        if (remaining <= 0 || depth === 3) break;
+        if (!Object.hasOwn(props, name)) continue;
+        parts.push(name.slice(0, 80));
+        visit((props as Record<string, unknown>)[name], depth + 1);
+        remaining--;
+      }
+    }
+    if (node.items) visit(node.items, depth + 1);
+  }
+  visit(root, 0);
+  return parts.join(' ').slice(0, 2048);
+}
+
+export function catalogFields(tool: ToolDefinition): CapabilityFields {
+  const local = metadata.get(tool);
+  return {
+    name: tool.name, description: tool.description ?? '', schema: schemaText(tool.parameters),
+    aliases: local?.aliases, operation: local?.operation, destructive: local?.destructive,
+  };
+}

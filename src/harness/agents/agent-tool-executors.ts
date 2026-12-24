@@ -20,7 +20,7 @@ export type CheckAgentToolHandler = (toolCall: ToolCall) => Promise<ToolResult>;
 export class AgentAwareToolExecutor extends ToolExecutor {
   constructor(
     private readonly inner: ToolExecutor,
-    private readonly onTask: TaskToolHandler,
+    private readonly onTask?: TaskToolHandler,
     private readonly onCheckAgent?: CheckAgentToolHandler,
     private readonly aroundParent?: (call: ToolCall, execute: () => Promise<ToolResult>) => Promise<ToolResult>,
   ) {

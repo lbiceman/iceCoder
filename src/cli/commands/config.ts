@@ -3,6 +3,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { updateMainConfig } from '../../config/main-config.js';
 import type { ParsedArgs } from '../utils/args-parser.js';
 import { c, table, info, success, error } from '../utils/terminal-ui.js';
 import { resolveDataPaths } from '../paths.js';
@@ -47,26 +48,16 @@ async function handleSet(args: ParsedArgs, configPath: string): Promise<void> {
 
   if (key === 'default' && value) {
     try {
-      const data = await fs.readFile(configPath, 'utf-8');
-      const config = JSON.parse(data) as IceCoderConfigFile;
-
-      const target = config.providers.find((p: ProviderConfig) => p.id === value);
-      if (!target) {
-        error(`未找到提供者: ${value}`);
-        info('可用的提供者 ID:');
-        for (const p of config.providers) {
-          console.log(`  ${p.id}`);
+      const saved = await updateMainConfig(configPath, config => {
+        if (!config.providers.some(p => p.id === value)) {
+          error(`未找到提供者: ${value}`);
+          info('可用的提供者 ID:');
+          for (const p of config.providers) console.log(`  ${p.id}`);
+          return false;
         }
-        return;
-      }
-
-      // 更新默认标记
-      for (const p of config.providers) {
-        p.isDefault = p.id === value;
-      }
-
-      await fs.writeFile(configPath, JSON.stringify(config, null, 2), 'utf-8');
-      success(`默认提供者已切换为: ${value}`);
+        for (const p of config.providers) p.isDefault = p.id === value;
+      });
+      if (saved) success(`默认提供者已切换为: ${value}`);
     } catch (err) {
       error('更新配置失败: ' + (err instanceof Error ? err.message : String(err)));
     }

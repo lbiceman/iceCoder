@@ -21,7 +21,7 @@ import {
   sweepIntentCheckpointBlobs,
   updateIntentCheckpointConversation,
 } from './intent-checkpoint-store.js';
-import { removeToolTraceDiffEntries } from '../web/session-tool-trace-diffs.js';
+import { removeToolTraceDiffEntries } from '../session/tool-trace-store.js';
 import {
   buildRuntimeEvidenceSection,
   mergeRuntimeEvidenceIntoNotes,

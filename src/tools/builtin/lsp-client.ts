@@ -9,6 +9,8 @@ const languages: Record<string, string> = {
   py: 'python', pyi: 'python', go: 'go', rs: 'rust', java: 'java', kt: 'kotlin',
   c: 'c', h: 'c', cc: 'cpp', cpp: 'cpp', hpp: 'cpp', cs: 'csharp', rb: 'ruby',
   php: 'php', swift: 'swift', vue: 'vue', svelte: 'svelte', lua: 'lua', dart: 'dart',
+  cxx:'cpp', hxx:'cpp', hh:'cpp', kts:'kotlin', sh:'shellscript', bash:'shellscript',
+  yaml:'yaml', yml:'yaml', json:'json', html:'html', htm:'html', css:'css', scss:'scss', less:'less',
 };
 
 // Only the host environment selects an executable, never repository or model input.
@@ -16,6 +18,9 @@ const known:Record<string,string[]> = {
   python:['pylsp','pyright-langserver','basedpyright-langserver'], go:['gopls'], rust:['rust-analyzer'],
   c:['clangd'],cpp:['clangd'],lua:['lua-language-server'],swift:['sourcekit-lsp'],
   ruby:['ruby-lsp'],php:['intelephense'],vue:['vue-language-server'],svelte:['svelteserver'],
+  dart:['dart'], shellscript:['bash-language-server'], yaml:['yaml-language-server'],
+  json:['vscode-json-language-server'], html:['vscode-html-language-server'],
+  css:['vscode-css-language-server'], scss:['vscode-css-language-server'], less:['vscode-css-language-server'],
 };
 export function findHostServer(language:string,root:string,searchPath = process.env.PATH ?? '') {
   if (process.env.ICE_LSP_AUTO === '0' || !Object.hasOwn(known,language)) return;
@@ -28,6 +33,8 @@ export function findHostServer(language:string,root:string,searchPath = process.
         if(!(path.isAbsolute(rel)||rel.startsWith('..'+path.sep))) continue;
         if(!statSync(target).isFile())continue;
         accessSync(target,constants.X_OK);
+        if(name==='dart')return [target,'language-server','--protocol=lsp'];
+        if(name==='bash-language-server')return [target,'start'];
         return [target,...(/langserver|language-server$|intelephense|svelteserver/.test(name) && name!=='lua-language-server'?['--stdio']:[])];
       } catch { /* Not installed in this host directory. */ }
     }
@@ -131,7 +138,9 @@ export async function inspectWithLsp(root: string, file: string, request: CodeQu
   connection.listen();
 
   async function run() {
-    const init = await connection.sendRequest<{ capabilities: { diagnosticProvider?: unknown } }>('initialize', {
+    const init = await connection.sendRequest<{ capabilities: {
+      diagnosticProvider?: unknown; workspaceSymbolProvider?: unknown; documentSymbolProvider?: unknown;
+    } }>('initialize', {
       processId: process.pid, rootUri, workspaceFolders,
       capabilities: { workspace: { workspaceFolders: true, configuration: true }, general: { positionEncodings: ['utf-16'] },
         textDocument:{callHierarchy:{dynamicRegistration:false}} },
@@ -177,9 +186,32 @@ export async function inspectWithLsp(root: string, file: string, request: CodeQu
       return format(root,uri,request,[...counts.values()].sort((a,b)=>b.count-a.count)
         .map(g=>({...g.first,name:'references='+g.count})),language);
     }
-    const method = action === 'symbols' ? request.query ? 'workspace/symbol' : 'textDocument/documentSymbol'
+    if (action === 'symbols' && request.query) {
+      const caps = init.capabilities;
+      if (caps.workspaceSymbolProvider || !caps.documentSymbolProvider) {
+        try {
+          const symbols = await connection.sendRequest<Entry[] | null>('workspace/symbol', {query: request.query});
+          return format(root, uri, request, symbols ?? [], language);
+        } catch (err) {
+          if ((err as {code?:number}).code !== -32601) throw err;
+        }
+      }
+      // DocumentSymbol is a tree. Keep matching children of unmatched parents
+      // and count only matches before applying the caller's result limit.
+      const outline = await connection.sendRequest<Entry[] | null>('textDocument/documentSymbol', {textDocument});
+      const needle = request.query.trim().toLowerCase();
+      const matches: Entry[] = [];
+      const pending = [...(outline ?? [])].reverse();
+      while (pending.length) {
+        const {children, ...symbol} = pending.pop()!;
+        if (symbol.name?.toLowerCase().includes(needle)) matches.push(symbol);
+        if (children) for (let i=children.length-1;i>=0;i--) pending.push(children[i]);
+      }
+      return format(root, uri, request, matches, language + ' · document only');
+    }
+    const method = action === 'symbols' ? 'textDocument/documentSymbol'
       : 'textDocument/' + (action === 'implementations' ? 'implementation' : action);
-    const params = action === 'symbols' ? request.query ? { query: request.query } : { textDocument }
+    const params = action === 'symbols' ? { textDocument }
       : { textDocument, position, ...(action === 'references' ? { context: { includeDeclaration: true } } : {}) };
     const result = await connection.sendRequest<Entry | Entry[] | null>(method, params);
     return format(root, uri, request, result ? [result].flat() : [], language);

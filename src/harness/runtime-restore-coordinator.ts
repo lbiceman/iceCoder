@@ -9,6 +9,7 @@
 import { planFileRestore, snapshotReceipt, writeReceiptKey, type RestorePreview } from './write-receipt.js';
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { beginWorkspaceOperation } from '../core/workspace-coordinator.js';
 import path from 'node:path';
 
 import type { UnifiedMessage } from '../llm/types.js';
@@ -223,6 +224,7 @@ export class RuntimeRestoreCoordinator {
     markSessionRestoring(sessionId, true);
 
     let backup: PreRestoreBackup | undefined;
+    let releaseWorkspace: (() => void) | undefined;
     const engine = new CheckpointEngine(sessionDir, sessionId);
     engine.setRestoreLock(true);
 
@@ -237,6 +239,11 @@ export class RuntimeRestoreCoordinator {
       bumpSessionContextWriteEpoch(sessionId);
       const material = await this.buildRestoreMaterial(params, archive);
       // Recheck at execution time. The user can edit files while the preview is open.
+      try {
+        releaseWorkspace = beginWorkspaceOperation(material.workspaceRoot, '回滚操作', sessionId);
+      } catch (error) {
+        throw new RestoreNotAllowedError((error as Error).message);
+      }
       const observed = new Map<string, string>();
       const plan = await this.filePlan(params, material, observed);
       material.workspaceFiles = Object.fromEntries(plan.restore.map(key => [key, material.workspaceFiles[key]!]));
@@ -297,6 +304,7 @@ export class RuntimeRestoreCoordinator {
         err,
       );
     } finally {
+      releaseWorkspace?.();
       engine.setRestoreLock(false);
       this.restoringSessions.delete(sessionId);
       markSessionRestoring(sessionId, false);

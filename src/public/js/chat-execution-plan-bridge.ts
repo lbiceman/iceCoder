@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 执行透明层 — 前端事件桥。
  *
@@ -21,7 +20,15 @@ export const ChatExecutionPlanBridge = (() => {
    * 对外导出对象（先于 attach() 同步调用而存在）。
    * 不能用 window.ChatExecutionPlanBridge._handleStep：attach 可能在整句赋值完成前就运行。
    */
-  const bridgeApi = {};
+  const bridgeApi = {
+    attach, handleStep, isEnabled, isCapabilityKnown, fetchAndApply,
+    clearSessionFlow, flushOutgoingSession, flushActiveSessionFlow,
+    notifyConnected: onConnected,
+    notifySessionUpdated: onSessionUpdated,
+    notifySessionSwitched: onSessionSwitched,
+    notifyNewTurnStarted: onNewTurnStarted,
+    _handleStep: onStep,
+  };
 
   let enabled = false;          // 服务端 feature flag
   let connectedKnown = false;   // connected 到达后，其 capability 判定为权威值
@@ -96,7 +103,7 @@ export const ChatExecutionPlanBridge = (() => {
     return stored;
   }
 
-  function persistFlowForSession(sessionId, bridgeState) {
+  function persistFlowForSession(sessionId, bridgeState = undefined) {
     const store = getFlowStore();
     if (!store || typeof store.save !== 'function' || !window.ChatExecutionPlan) return;
     if (!sessionId) return;
@@ -467,7 +474,7 @@ export const ChatExecutionPlanBridge = (() => {
     } catch (_e) { /* ignore */ }
   }
 
-  function fetchAndApply(pendingStored) {
+  function fetchAndApply(pendingStored = undefined) {
     if (!enabled) return;
     const sessionId = getActiveSessionId();
     let stored = pendingStored || loadStoredFlow(sessionId);
@@ -511,7 +518,6 @@ export const ChatExecutionPlanBridge = (() => {
     if (attached) return;
     attached = true;
     // connected / session_updated 必须由 ChatPage 调用 notify*（ChatWebSocket 单处理器会被覆盖）。
-    bridgeApi._handleStep = onStep;
     // 订阅偏好变更：设置页切换主开关 / 宽度等即时联动，无需刷新。
     try {
       if (window.EtlPrefs && typeof window.EtlPrefs.onChange === 'function') {
@@ -547,23 +553,6 @@ export const ChatExecutionPlanBridge = (() => {
   function isCapabilityKnown() {
     return connectedKnown;
   }
-
-  bridgeApi.attach = attach;
-  bridgeApi.handleStep = handleStep;
-  bridgeApi.isEnabled = isEnabled;
-  bridgeApi.isCapabilityKnown = isCapabilityKnown;
-  bridgeApi.fetchAndApply = fetchAndApply;
-  bridgeApi.clearSessionFlow = clearSessionFlow;
-  bridgeApi.flushOutgoingSession = flushOutgoingSession;
-  bridgeApi.flushActiveSessionFlow = flushActiveSessionFlow;
-  /** ChatPage.onWsConnected 末尾调用 — 不可替代 WS.on */
-  bridgeApi.notifyConnected = onConnected;
-  /** ChatPage.session_updated 时与拉取快照一并调用 */
-  bridgeApi.notifySessionUpdated = onSessionUpdated;
-  /** ChatPage.onSessionSwitched 在 Store activeSessionId 更新后调用。 */
-  bridgeApi.notifySessionSwitched = onSessionSwitched;
-  /** ChatPage 发送新一轮用户消息时调用。 */
-  bridgeApi.notifyNewTurnStarted = onNewTurnStarted;
 
   // 模块加载即挂载（main.js 加载顺序保证 ChatWebSocket 已存在）
   if (document.readyState === 'loading') {

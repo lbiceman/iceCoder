@@ -1,19 +1,20 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
-import { rankCapabilities } from '../core/discovery-ranking.js';
+import { createCapabilityIndex } from '../discovery/capability-index.js';
+import { metadata, SKILL_ID as NAME } from './skill-metadata.js';
 import type { RegisteredTool } from '../tools/types.js';
 
 const PROJECT_DIRS = ['.icecoder/skills', '.agents/skills', '.claude/skills', '.opencode/skills', '.codex/skills'];
 const MAX_ITEMS = 256;
 const MAX_BYTES = 256 * 1024;
-const NAME = /^[\p{L}\p{N}_][\p{L}\p{N}_.-]{0,79}$/u;
 
 interface CatalogEntry {
   id: string;
   name: string;
   description: string;
   aliases: string[];
+  phrases: string[];
   version?: string;
   manual: boolean;
   location: string;
@@ -22,32 +23,6 @@ interface CatalogEntry {
   read: () => Promise<string>;
   resources: () => Promise<string[]>;
   resource: (name:string) => Promise<string>;
-}
-
-function scalar(value: string): string {
-  return value.trim().replace(/^(['"])(.*)\1$/, '$2').slice(0, 400);
-}
-
-/** Read only the metadata subset needed to discover skills. Do not evaluate YAML tags. */
-function metadata(text: string) {
-  const header = text.match(/^\uFEFF?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/)?.[1] ?? '';
-  const fields = new Map<string, string>();
-  const lines = header.split(/\r?\n/);
-  for (let i = 0; i < lines.length; i++) {
-    const match = lines[i].match(/^(name|description|aliases|triggers|version|disable-model-invocation):\s*(.*)$/i);
-    if (!match) continue;
-    let value = match[2];
-    if (!value || /^[>|][+-]?$/.test(value)) {
-      const rest = [];
-      while (i + 1 < lines.length && /^\s+/.test(lines[i + 1])) rest.push(lines[++i].trim().replace(/^-\s+/, ''));
-      value = rest.join(match[1] === 'description' ? ' ' : ',');
-    }
-    fields.set(match[1].toLowerCase(), scalar(value));
-  }
-  const aliases = ['aliases', 'triggers'].flatMap(key =>
-    (fields.get(key) ?? '').replace(/^\[|\]$/g, '').split(',').map(scalar).filter(x => NAME.test(x)));
-  return { name: fields.get('name'), description: fields.get('description') ?? '', aliases: aliases.slice(0, 10),
-    version: fields.get('version')?.slice(0,64), manual: /^true$/i.test(fields.get('disable-model-invocation') ?? '') };
 }
 
 async function isPlainDirectory(dir: string) {
@@ -148,8 +123,11 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
   const activated = new Set<string>();
   const lookup = (id: string) => byId.get(id.toLowerCase()) ?? entries.find(entry =>
     [entry.name, ...entry.aliases].some(label => label.toLowerCase() === id.toLowerCase()));
+  const index = createCapabilityIndex(entries.filter(entry => !entry.manual), entry => ({
+    name: entry.id, description: entry.description, aliases: [entry.name, ...entry.phrases],
+  }));
   const search = (query: string, limit = 8) =>
-    rankCapabilities(entries.filter(e => !e.manual), query, e => [e.id, [e.name, ...e.aliases, e.description].join(' ')], limit)
+    index.search(query, limit)
       .map(({ id, name, description, source, location, version }) => ({ id, name, description, source, location, version }));
 
   async function explicitContext(message: string): Promise<string | undefined> {
@@ -176,11 +154,11 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
 
   function tools(query: string): RegisteredTool[] {
     if (!entries.length) return [];
-    const suggestions = search(query, 3).map(item => item.id);
+    const suggestions = query.trim() ? search(query, 3).map(item => item.id) : [];
     return [{
       definition: {
         name: 'search_skills',
-        description: 'Search available skill names and descriptions. Read a matching guide with read_skill when relevant.'
+        description: 'Search skills by name, description, keywords or trigger phrase. Read a matching guide with read_skill when relevant.'
           + (suggestions.length ? ' Possible matches: ' + suggestions.join(', ') : ''),
         parameters: { type: 'object', properties: { query: { type: 'string' } } },
       },

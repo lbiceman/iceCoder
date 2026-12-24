@@ -51,8 +51,18 @@ describe('MCP catalog', () => {
       await vi.waitFor(() => expect(get('fresh')).toBeDefined(), { timeout: 5000 });
       expect(get('old')).toBeUndefined();
       expect((await old.handler({})).success).toBe(false);
+      const stale = get('fresh');
+      await fs.writeFile(config, JSON.stringify({mcpServers:{demo:{command:process.execPath,args:[server],cwd:dir,
+        enabled_tools:['old','next','fresh'], disabled_tools:['next','fresh']}}}));
+      await manager.reload();
+      expect(manager.getServerInfos()[0].tools.map(t=>t.name)).toEqual(['old']);
+      expect(get('read_resource')).toBeUndefined();
+      expect((await stale.handler({})).success).toBe(false);
+      expect((await get('old').handler({})).success).toBe(true);
+      await vi.waitFor(() => expect(manager.totalTools).toBe(0), { timeout: 5000 });
+      expect(get('fresh')).toBeUndefined();
       await Promise.all(Array.from({ length: 8 }, () => manager.restartServer('demo')));
-      expect(await fs.readFile(path.join(dir, 'starts.txt'), 'utf8')).toBe('ss');
+      expect(await fs.readFile(path.join(dir, 'starts.txt'), 'utf8')).toBe('sss');
     } finally {
       await manager.shutdown();
       await fs.rm(dir, { recursive: true, force: true });

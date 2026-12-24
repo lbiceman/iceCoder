@@ -217,6 +217,7 @@ export async function maybeCompact(
       state.taskState.snapshot(),
       state.repoContext.snapshot(),
       CompletionFactsView.fromHarnessRunState(state),
+      state.interruptedEffects,
     )
     : null;
 

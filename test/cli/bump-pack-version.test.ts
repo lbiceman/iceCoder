@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   bumpPatch,
-  listPackTarballs,
-  patchJsonVersionField,
+  prepareVersionBump,
   shouldBumpVersion,
 } from '../../scripts/bump-pack-version.mjs';
 
@@ -25,29 +24,28 @@ describe('shouldBumpVersion', () => {
   });
 });
 
-describe('patchJsonVersionField', () => {
-  it('只改指定次数的 version 字段', () => {
-    const src = `{
-  "version": "1.0.0",
-  "packages": {
-    "": { "version": "1.0.0" }
-  },
-  "other": { "version": "1.0.0" }
-}`;
-    const out = patchJsonVersionField(src, '1.0.0', '1.0.1', 2);
-    expect(out).toContain('"version": "1.0.1"');
-    expect(out.match(/"version": "1.0.1"/g)?.length).toBe(2);
-    expect(out).toContain('"other": { "version": "1.0.0" }');
+describe('prepareVersionBump', () => {
+  it('同步根版本，依赖与项目同版本且字段在前时也不会被改写', () => {
+    const pkg = '{"version":"1.0.0"}';
+    const lock = JSON.stringify({
+      version: '1.0.0',
+      packages: {
+        'node_modules/other': { version: '1.0.0' },
+        '': { version: '1.0.0' },
+      },
+    });
+    const next = prepareVersionBump(pkg, lock);
+    expect(JSON.parse(next.pkg).version).toBe('1.0.1');
+    const result = JSON.parse(next.lock);
+    expect(result.version).toBe('1.0.1');
+    expect(result.packages[''].version).toBe('1.0.1');
+    expect(result.packages['node_modules/other'].version).toBe('1.0.0');
   });
-});
 
-describe('listPackTarballs', () => {
-  it('只匹配本包 tgz', () => {
-    expect(listPackTarballs([
-      'ice-coder-1.0.0.tgz',
-      'ice-coder-1.0.1.tgz',
-      'other-1.0.0.tgz',
-      'package.json',
-    ])).toEqual(['ice-coder-1.0.0.tgz', 'ice-coder-1.0.1.tgz']);
+  it('不要求锁文件，保留缩进和换行', () => {
+    const source = '{\r\n\t"version": "1.0.0"\r\n}\r\n';
+    const next = prepareVersionBump(source, null);
+    expect(next.pkg).toBe(source.replace('1.0.0', '1.0.1'));
+    expect(next.lock).toBeNull();
   });
 });

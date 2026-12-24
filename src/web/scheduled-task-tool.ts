@@ -348,7 +348,10 @@ export function createScheduledTaskTool(deps: ScheduledTaskToolDeps): Registered
             const input = pickInput(args);
             if (Object.keys(input).length === 0) return fail('没有要修改的字段');
             // A rewritten task must not inherit an earlier prompt's unattended approval.
-            if (input.prompt !== undefined || input.skillFilenames !== undefined) input.autoApprove = false;
+            if (input.prompt !== undefined || input.skillFilenames !== undefined) {
+              input.autoApprove = false;
+              input.catchUp = false;
+            }
             const task = await service.update(id, input);
             return ok(`已更新定时任务：\n${describe(task, false)}${await unknownSkillsNote(input)}`);
           }

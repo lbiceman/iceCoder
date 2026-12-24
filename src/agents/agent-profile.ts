@@ -19,6 +19,9 @@ export const RESERVED_AGENT_COMMANDS = [
 
 const COMMAND_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const TOOL_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
+// MCP names include both the server ID (e.g. new-mcp-1) and operation.
+// Availability still requires an exact registry match in filterToolsByNames.
+const MCP_TOOL_NAME_RE = /^mcp_[A-Za-z0-9_.-]{1,251}$/;
 
 export const AGENT_LIMITS = {
   name: 40,
@@ -88,7 +91,9 @@ export function normalizeAgentTools(raw: unknown): string[] {
     if (typeof item !== 'string') throw new AgentWriteError('工具名必须是文本', 400);
     const name = item.trim();
     if (!name || seen.has(name)) continue;
-    if (!TOOL_NAME_RE.test(name)) throw new AgentWriteError(`工具名不合法：${name}`, 400);
+    if (!TOOL_NAME_RE.test(name) && !MCP_TOOL_NAME_RE.test(name)) {
+      throw new AgentWriteError(`工具名不合法：${name}`, 400);
+    }
     seen.add(name);
     tools.push(name);
   }

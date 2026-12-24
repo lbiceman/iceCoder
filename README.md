@@ -26,7 +26,7 @@ Left nav: **Work / Tasks / Knowledge / Stats**. Footer: avatar, name, and **Sett
 
 ![Desktop — stats (light theme)](./docs/assets/desktop-stats-light.png)
 
-**Settings** — `#/settings` (`#/config` is the same page). Tabs: General, Models, MCP. General includes four themes (dark / light / modern / forest), data directory, sub-agent toggle, workbench visibility, desktop pet, task-done notification, and mandatory shell-confirm rules.
+**Settings** — `#/settings` (`#/config` is the same page). Tabs: General, Models, MCP. General includes four themes (dark / light / modern / forest), data directory, sub-agent toggle, workbench visibility, desktop pet, task-done notification, and a Shell sandbox toggle.
 
 ### Mobile H5
 
@@ -209,7 +209,7 @@ Shell-collaboration sessions add `interactive_shell`, `shell_exec`, `shell_wait`
 
 - **Shell dual-track**: long `run_command` jobs go background, short ones stay foreground; a soft timeout can escalate.
 - **Diff viewer** embeds Git-style diffs for edit tools.
-- **confirm** without a UI callback defaults to **deny**. Settings can skip ordinary confirms; commands that match a mandatory shell rule still need a click. Catastrophic blocks and host-process protection always apply.
+- **confirm** without a UI callback defaults to **deny**. Skipping ordinary confirmations keeps the enabled Shell sandbox, catastrophic command blocks and host-process protection in force.
 - **Lazy document tools**: parse tools are offered when the turn needs them.
 
 ### Telemetry and observability
