@@ -65,6 +65,7 @@ export const AgentsPage = (() => {
       name: field('name').trim(),
       description: field('description').trim(),
       prompt: field('prompt'),
+      memory: field('memory'),
       tools: selectedToolsFrom(root),
     };
   }
@@ -101,6 +102,10 @@ export const AgentsPage = (() => {
     return html + '</div>';
   }
 
+  function memoryMode(agent) {
+    return agent.memory || (agent.tools?.includes('remember_project') ? 'auto' : 'read');
+  }
+
   function formHtml(agent) {
     const row = agent || { id: '', name: '', description: '', prompt: '', tools: [] };
     const idField = agent
@@ -115,6 +120,11 @@ export const AgentsPage = (() => {
         `<input class="skills-field-input" name="description" value="${escapeHtml(row.description || '')}" placeholder="${t('agents.descPh')}"></label>` +
       `<label class="skills-field"><span>${t('agents.prompt')}</span>` +
         `<textarea class="skills-detail-content skills-detail-editor" name="prompt" placeholder="${t('agents.promptPh')}">${escapeHtml(row.prompt || '')}</textarea></label>` +
+      `<label class="skills-field"><span>${t('agents.memory')}</span>` +
+        '<select name="memory" class="skills-field-input">' +
+        ['read', 'off', 'auto'].map(mode =>
+          `<option value="${mode}"${mode === memoryMode(row) ? ' selected' : ''}>${t('agents.memory.' + mode)}</option>`
+        ).join('') + '</select></label>' +
       `<div class="skills-field"><span>${t('agents.tools')}</span>` +
         `<p class="skills-detail-desc">${t('agents.toolsHint')}</p>` +
         toolGridHtml(row.tools) +
@@ -140,6 +150,7 @@ export const AgentsPage = (() => {
         '<button type="button" class="skills-btn" data-action="edit">' + t('common.edit') + '</button>' +
       '</div></div>' +
       `<pre class="skills-detail-content">${escapeHtml(agent.prompt || '')}</pre>` +
+      `<p class="skills-detail-desc">${t('agents.memory')} · ${t('agents.memory.' + memoryMode(agent))}</p>` +
       `<p class="skills-detail-desc">${escapeHtml(t('agents.toolCount', { n: tools.length }))} ${escapeHtml(toolText)}</p>`;
   }
 
@@ -247,7 +258,7 @@ export const AgentsPage = (() => {
     const url = id ? `/api/agents/${encodeURIComponent(id)}` : '/api/agents';
     const method = id ? 'PUT' : 'POST';
     const payload = id
-      ? { name: body.name, description: body.description, prompt: body.prompt, tools: body.tools }
+      ? { name: body.name, description: body.description, prompt: body.prompt, memory: body.memory, tools: body.tools }
       : body;
     fetch(url, {
       method,

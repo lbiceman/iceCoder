@@ -158,11 +158,18 @@ export function getLatestUserMessage(messages: UnifiedMessage[]): string {
 /** Auxiliary requests should not replay system prompts, injected memory,
  * attached binaries, tool arguments or a second copy of the whole conversation. */
 export function selectMemoryText(messages: UnifiedMessage[], limit = 12_000): UnifiedMessage[] {
+  return selectMemoryTextWithCoverage(messages, limit).messages;
+}
+
+/** The notes cursor may only advance if the visible conversation fit without truncation. */
+export function selectMemoryTextWithCoverage(messages: UnifiedMessage[], limit: number) {
   const result: UnifiedMessage[] = [];
   const anchor = messages.findIndex(m => m.role === 'user' && isEligibleLatestUserMessageContent(userRequestText(m).trim()));
-  const first = anchor >= 0 ? userRequestText(messages[anchor]).trim().slice(0, Math.min(limit, 1600)) : '';
+  const anchorText = anchor >= 0 ? userRequestText(messages[anchor]).trim() : '';
+  const first = anchorText.slice(0, Math.min(limit, 1600));
+  let complete = first.length === anchorText.length;
   limit -= first.length;
-  for (let i = messages.length - 1; i >= 0 && limit > 0; i--) {
+  for (let i = messages.length - 1; i >= 0; i--) {
     if (i === anchor) continue;
     const msg = messages[i];
     if (msg.role !== 'user' && msg.role !== 'assistant') continue;
@@ -170,13 +177,15 @@ export function selectMemoryText(messages: UnifiedMessage[], limit = 12_000): Un
       : typeof msg.content === 'string' ? msg.content : '').trim();
     if (!text || (msg.role === 'user' && !isEligibleLatestUserMessageContent(text))) continue;
     const cap = Math.min(2000, limit);
+    if (text.length > cap) complete = false;
+    if (!cap) break;
     const content = text.length <= cap ? text : cap < 30 ? text.slice(-cap)
       : text.slice(0, Math.floor(cap / 2)) + ' … ' + text.slice(-(Math.ceil(cap / 2) - 3));
     limit -= content.length;
     result.push({role: msg.role, content});
   }
   if (first) result.push({ role: 'user', content: first });
-  return result.reverse();
+  return { messages: result.reverse(), complete };
 }
 
 export function sanitizeConversationPrefix(messages: UnifiedMessage[]): UnifiedMessage[] {

@@ -84,16 +84,17 @@ export function buildMcpRuntimeContext(
     const hints: string[] = [];
     if (hasDetachedBrowser) {
       hints.push(
-        'A listed browser-extension MCP is ready but its browser session is detached. Retry the same tool; do not claim the server is unconfigured or switch to another server while this one stays ready.',
+        'A listed browser-extension MCP is ready but its browser session is detached. Do not claim the server is unconfigured or switch to another server while this one stays ready.',
       );
-    } else if (mcpToolNames.length > 0) {
+    }
+    if (mcpToolNames.length > 0) {
       hints.push(
-        'If a read failed but the server is still ready, retry the same tool once. For writes with uncertain outcomes, verify state before retrying. Do not claim MCP is unconfigured.',
+        'For a transient read failure on a ready server, retry the same tool once. For writes with uncertain outcomes, verify state before retrying. Never repeat an unverified write.',
       );
     }
     if (hasBrowserExt) {
       hints.push(
-        'If the error says the browser extension is not connected, that is a tab-attach error. Retry the same tool once, then ask the user to attach the extension.',
+        'If the error says the browser extension is not connected, ask the user to attach the extension before continuing.',
       );
     }
     if (infos.some((s) => s.status === 'error')) {

@@ -69,16 +69,27 @@ export function createSnapshotFilesView({ activeSession, notify, warn }: FileAct
     nameEl.type = 'button';
     nameEl.className = 'etl-snapshot-file-name';
     nameEl.textContent = snapshotFileName(file.path) || file.path;
-    nameEl.title = (file.path || '') + '\n' + t('etl.locateFileTitle', undefined);
-    nameEl.setAttribute('aria-label', t('etl.locateFile', { path: file.path || nameEl.textContent }));
-    nameEl.addEventListener('click', (ev) => {
+    nameEl.title = file.path;
+    nameEl.setAttribute('aria-label', t('etl.viewFile', { path: file.path }));
+    nameEl.dataset.workspaceFile = file.path;
+    nameEl.dataset.sessionId = sessionId;
+    nameEl.disabled = file.op === '删除';
+
+    const reveal = document.createElement('button');
+    reveal.type = 'button';
+    reveal.className = 'etl-snapshot-file-reveal';
+    reveal.textContent = t('etl.reveal', undefined);
+    reveal.title = t('etl.locateFileTitle', undefined);
+    reveal.setAttribute('aria-label', t('etl.locateFile', { path: file.path }));
+    reveal.addEventListener('click', (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
-      void openFile(sessionId, file.path, nameEl);
+      void openFile(sessionId, file.path, reveal);
     });
 
     li.appendChild(badge);
     li.appendChild(nameEl);
+    li.appendChild(reveal);
     return li;
   }
 

@@ -30,6 +30,11 @@ export type Transition =
 export interface HarnessRunState {
   /** 当前对话消息列表 */
   messages: UnifiedMessage[];
+  /** Reused only within this running user turn. */
+  requestEpoch?: number;
+  requestMemory?: import('./request-memory.js').RequestMemory;
+  lastCompactSize?: number;
+  lastCompactRound?: number;
   /** 可用工具定义 */
   tools: ToolDefinition[];
   /** 当前轮次 */

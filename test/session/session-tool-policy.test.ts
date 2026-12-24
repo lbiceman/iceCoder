@@ -118,6 +118,38 @@ describe('session-tool-policy', () => {
     expect(shellCtx.toolExecutor).not.toBe(ordinaryCtx.toolExecutor);
   });
 
+  it('自定义角色只获得选中的工具及相应 MCP 说明，空名单不派工', async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ice-agent-policy-'));
+    const getServerInfos = vi.fn(() => [{
+      name: 'docs', status: 'ready', tools: [{ name: 'read' }, { name: 'write' }],
+    }]);
+    const params = {
+      sessionDir: tempDir, sessionId: 'agent-session', userMessage: '整理会议记录',
+      defaultWorkDir: '/tmp/default',
+      defaultToolExecutor: workspaceCtx.toolExecutor as never,
+      defaultToolRegistry: workspaceCtx.toolRegistry as never,
+      fileParser: {} as never,
+      mcpManager: { getServerInfos } as never,
+    };
+    const chat = await resolveSessionHarnessToolContext({ ...params, agentToolNames: [] });
+    expect(chat.toolDefs).toEqual([]);
+    expect(chat.enableAgentTask).toBe(false);
+    expect(chat.mcpRuntimeContext).toEqual({});
+    expect(getServerInfos).not.toHaveBeenCalled();
+
+    vi.mocked(resolveWorkspaceToolContext).mockResolvedValueOnce({
+      ...workspaceCtx,
+      toolDefs: [{ name: 'run_command' }, { name: 'mcp_docs_read' }, { name: 'mcp_docs_write' }],
+    } as never);
+    const reader = await resolveSessionHarnessToolContext({
+      ...params, agentToolNames: ['mcp_docs_read', 'task'],
+    });
+    expect(reader.toolDefs.map(tool => tool.name)).toEqual(['mcp_docs_read']);
+    expect(reader.enableAgentTask).toBe(true);
+    expect(reader.mcpRuntimeContext.mcpToolsAvailableThisTurn).toBe('mcp_docs_read');
+    expect(reader.mcpRuntimeContext.mcpServers).not.toContain('mcp_docs_write');
+  });
+
   it('keeps Shell ToolSystem after a rejected exit and restores only after clear', async () => {
     tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'ice-shell-policy-'));
     const sessionId = 'exit-session';

@@ -1,6 +1,6 @@
 /**
  * 冰豆（Ice Bean）色板与 token 下标工具（浏览器与 Vitest 共用，ESM）
- * 圆环进度用 token 百分比；眼睛颜色固定为 SESSION_PET_EYE_COLOR。
+ * 脚下进度条使用 token 百分比，眼睛高光默认使用 SESSION_PET_EYE_COLOR。
  */
 import { t } from './i18n.ts';
 
@@ -67,9 +67,9 @@ export function pickRandomPaletteColor(colors) {
  * @param {string} o.outputLabel
  */
 export function buildSessionPetCanvasAriaLabel(o) {
-  const ring = t('pet.ring');
+  const meter = t('pet.meter');
   let usage = t('pet.usage', { pct: o.tokenPct });
   if (o.tokenMax) usage += t('pet.usageDetail', { used: o.tokenUsedLabel, max: o.tokenMaxLabel });
   usage += t('pet.output', { output: o.outputLabel });
-  return t('pet.name') + '。' + ring + ' ' + usage;
+  return t('pet.name') + ' · ' + meter + ' ' + usage;
 }

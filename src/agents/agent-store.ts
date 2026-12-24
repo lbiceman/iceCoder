@@ -36,6 +36,7 @@ async function readProfileFile(file: string): Promise<AgentProfile | null> {
       name: parsed.name.trim(),
       description: typeof parsed.description === 'string' ? parsed.description.trim() : '',
       prompt: parsed.prompt.trim(),
+      ...(parsed.memory ? { memory: parsed.memory } : {}),
       tools: parsed.tools.map((name) => name.trim()).filter(Boolean),
       createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
@@ -97,7 +98,7 @@ export async function updateAgent(
 ): Promise<AgentProfile> {
   const current = await readAgent(id, dir);
   if (!current) throw new AgentWriteError(`Agent 不存在：${id}`, 404);
-  const draft = parseAgentDraft(body, id);
+  const draft = parseAgentDraft({ ...body, memory: body.memory === undefined ? current.memory : body.memory }, id);
   const profile: AgentProfile = {
     ...draft,
     createdAt: current.createdAt || new Date().toISOString(),

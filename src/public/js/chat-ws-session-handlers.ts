@@ -65,6 +65,7 @@ export const ChatWsSessionHandlers = (() => {
       const serverSid = data && (data.activeSessionId || data.sessionId);
       if (data && serverSid === clientSid) {
         ctx.restoreFromRunningTurn(data.runningTurn || null);
+        if (!data.runningTurn?.isProcessing) window.ChatPetBridge?.applyHarnessState?.(data.harnessState);
       } else if (data && data.runningTurn && data.runningTurn.isProcessing) {
         ctx.restoreFromRunningTurn(null);
       }

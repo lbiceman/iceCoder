@@ -1,4 +1,6 @@
 import type { UnifiedMessage } from '../llm/types.js';
+import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
+import { recordRequestBudget } from './request-budget-snapshot.js';
 import { fitRequestWindow } from './request-window.js';
 import { shouldApplyCasualHarness } from './casual-mode.js';
 import type { CompactionDeps } from './harness-compaction.js';
@@ -58,6 +60,7 @@ export interface RoundPrepDeps extends CompactionDeps, StopHandlerDeps {
   ephemeralSystemContext?: string | null;
   /** 后台子 Agent：每轮开始时取走已完成报告并注入（与「后台 Agent：N 运行中」状态）。 */
   agentSpawner?: AgentSpawner;
+  agentScope?: import('./types.js').HarnessConfig['agentScope'];
 }
 
 export interface PrepareHarnessRoundArgs {
@@ -77,7 +80,7 @@ export type PrepareHarnessRoundResult =
 export function asksAboutRememberedContext(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed) return false;
-  return /(记得|还记得|回忆).{0,16}(约定|偏好|配置|规则|习惯|怎么)|上次怎么|以前怎么|我的偏好|项目约定|remember (my|our|the).{0,24}(preference|convention|config)/i.test(trimmed);
+  return isMemoryLookupOnly(trimmed) || /(记得|还记得|回忆).{0,16}(约定|偏好|配置|规则|习惯|怎么)|上次怎么|以前怎么|我的偏好|项目约定|remember (my|our|the).{0,24}(preference|convention|config)/i.test(trimmed);
 }
 
 /**
@@ -90,8 +93,9 @@ export function resolveRecallInjectMode(args: {
   topicShifted?: boolean;
   asksMemory?: boolean;
 }): InjectMemoryMode {
+  if (args.asksMemory) return 'default';
   if (args.casual) return 'casual_light';
-  if (args.asksMemory || args.topicShifted) return 'default';
+  if (args.topicShifted) return 'default';
   return 'coarse_pre_llm';
 }
 
@@ -137,6 +141,7 @@ export async function prepareHarnessRound(
     const anchor = state.sessionGoalAnchor?.trim();
     const supplement = entry.text.trim();
     if (supplement) {
+      deps.memoryIntegration.addUserSupplement?.(supplement);
       state.sessionGoalAnchor = anchor ? `${anchor}\n\n${supplement}` : supplement;
       state.taskState.rebindGoal(state.sessionGoalAnchor);
     }
@@ -158,6 +163,7 @@ export async function prepareHarnessRound(
     state,
     lastApiPromptTokens: deps.loopController.getLiveApiPromptTokens(),
     tools: currentTools,
+    stableContext: [deps.sessionContext, deps.ephemeralSystemContext, state.requestMemory?.prompt].filter(Boolean).join('\n'),
   }));
 
   deps.loopController.advanceRound();
@@ -244,9 +250,12 @@ export async function prepareHarnessRound(
         topicShifted: hasTopicShifted(getPreviousRealUserText(msgs, latestUser), latestUser),
         asksMemory: asksAboutRememberedContext(latestUser),
       });
-      await timeAsync('prep_memory', () =>
-        deps.memoryIntegration.injectMemoryContext(msgs, { mode: memoryMode, onStep }),
-      );
+      if (state.requestMemory?.query !== latestUser) {
+        state.requestMemory = undefined;
+        await timeAsync('prep_memory', () => deps.memoryIntegration.injectMemoryContext(msgs, {
+          mode: memoryMode, onStep, project: memory => { state.requestMemory = memory; },
+        }));
+      }
     }
   }
 
@@ -259,6 +268,7 @@ export async function prepareHarnessRound(
     ephemeralBlocks.push(
       formatToolPlan(
         buildToolPlan(getLatestRealUserText(msgs, userMessage), state.taskState.snapshot()),
+        currentTools,
       ),
     );
   }
@@ -271,9 +281,11 @@ export async function prepareHarnessRound(
     state.taskSwitchInjected = true;
   }
 
-  const { normalized: normalizedMsgs, budget: budgetCheck, maxTokens, removed } =
+  const { normalized: normalizedMsgs, budget: budgetCheck, maxTokens, removed, sentMemory, toolCost } =
     timeSync('prep_build_msgs', () => fitRequestWindow({
       messages: msgs, blocks: ephemeralBlocks, tools: currentTools,
+      sessionContext: deps.sessionContext,
+      recall: state.requestMemory?.prompt, asksMemory: asksAboutRememberedContext(state.requestMemory?.query ?? ''),
       window: readEffectiveContextWindowTokens(),
       output: deps.agentMaxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
       calibration: resolveBudgetCalibration(deps.loopController.getLiveApiPromptTokens(), state.lastSentEstimatedTokens),
@@ -322,6 +334,10 @@ export async function prepareHarnessRound(
   }
   const acknowledge = async () => {
     state.lastSentEstimatedTokens = budgetCheck.estimatedTokens;
+    state.requestMemory?.confirm?.(sentMemory);
+    if (deps.sessionId && !deps.agentScope) recordRequestBudget(deps.sessionId, {
+      window: readEffectiveContextWindowTokens(), input: budgetCheck.totalTokens, output: maxTokens, removed, toolCost,
+    }, sentMemory, !!state.requestMemory?.prompt, state.requestEpoch);
     batch?.acknowledge();
     await spawner?.acknowledgeBackgroundResults(reports);
     bgStatus?.acknowledge();

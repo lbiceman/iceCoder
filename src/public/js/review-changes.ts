@@ -1,5 +1,8 @@
+import type { TabHost } from './workspace-types.ts';
 import { tr, el, button, useReviewPrompt } from './review-ui.ts';
+import { action } from './views/preview-controls.ts';
 import { reviewDraft } from './review-drafts.ts';
+import { attachReference } from './workspace-references.ts';
 
 type Change = { path: string; staged: boolean; status: string };
 export type Status = {
@@ -10,7 +13,7 @@ type Patch = { diagnostics: boolean; header: string; hunks: string[]; writable: 
 
 interface ChangeControls {
   id: string;
-  dialog: HTMLDialogElement;
+  host: TabHost;
   area: HTMLElement;
   feedback: HTMLElement;
   request: <T>(endpoint: string) => Promise<T>;
@@ -21,7 +24,7 @@ interface ChangeControls {
 }
 
 export function createChangesPanel(controls: ChangeControls) {
-  const {id, dialog, area, feedback, request, mutate, showTrees, nextRequest, isCurrent} = controls;
+  const {id, host, area, feedback, request, mutate, showTrees, nextRequest, isCurrent} = controls;
   let selected: Change | undefined;
   let filterTerm = '';
 
@@ -39,7 +42,7 @@ export function createChangesPanel(controls: ChangeControls) {
           ' · ' + result.total + tr(' 条诊断', ' diagnostics')));
         if (result.total) {
           top.append(button(tr('生成修复请求', 'Draft a fix'), () => {
-            dialog.close();
+            host.toChat();
             useReviewPrompt(tr('请核实以下工作区诊断，修复确认的问题并重新检查。\n', 'Verify these working-copy diagnostics, fix confirmed issues and check again.\n') +
               result.rows.join('\n') + '\n');
           }));
@@ -57,16 +60,19 @@ export function createChangesPanel(controls: ChangeControls) {
 
   function showPatch(node: HTMLElement, file: Change, patch: Patch, range: string) {
     const bar = el('header', 'ir-toolbar');
+    const heading = el('div', 'ir-file-heading');
     const title = el('strong', 'ir-path', file.path);
     title.title = file.path;
-    bar.append(title);
+    heading.append(title);
+    bar.append(heading);
+    if (file.status !== 'D') bar.append(button(tr('查看文件', 'View file'), () => host.openFile(file.path)));
     if (patch.hunks.length) {
       let added = 0, removed = 0;
       for (const hunk of patch.hunks) {
         added += (hunk.match(/^\+/gm) || []).length;
         removed += (hunk.match(/^-/gm) || []).length;
       }
-      bar.append(el('small', '', '+' + added + ' −' + removed));
+      heading.append(el('small', 'ir-total-add', '+' + added), el('small', 'ir-total-del', '−' + removed));
     }
     const actions = (target: HTMLElement, hunk?: number) => {
       const whole = hunk === undefined;
@@ -82,7 +88,28 @@ export function createChangesPanel(controls: ChangeControls) {
     if (file.status !== 'D' && patch.diagnostics) diagnostics(node, file, bar);
     if (patch.writable) actions(bar);
     const code = el('div', 'ir-code');
-    code.append(el('pre', 'ir-meta', patch.header.trimEnd()));
+    const meta = el('pre', 'ir-meta', patch.header.trimEnd());
+    // Keep mode changes, renames and any other nonstandard metadata visible.
+    const standardHeader = patch.header.trimEnd().split(/\r?\n/)
+      .every(line => /^(?:diff --git |index |--- |\+\+\+ )/.test(line));
+    if (patch.hunks.length && standardHeader) {
+      meta.hidden = true;
+      const toggle = button('Git', () => {
+        meta.hidden = !meta.hidden;
+        toggle.setAttribute('aria-expanded', String(!meta.hidden));
+        if (!meta.hidden) code.scrollTop = 0;
+      }, 'ir-toggle-meta');
+      toggle.title = toggle.ariaLabel = tr('显示或收起 Git 差异头', 'Toggle Git diff header');
+      toggle.setAttribute('aria-expanded', 'false');
+      heading.append(toggle);
+    }
+    code.append(meta);
+    if (!patch.header.trim() && !patch.hunks.length) {
+      code.append(el('p', 'ir-empty', tr(
+        'Git 仍标记此文件有改动，但没有可显示的差异。可能是换行符转换或文件状态已变化。',
+        'Git reports a change but returned no diff. Line ending conversion or a recent file change may explain this.',
+      )));
+    }
     const frag = document.createDocumentFragment();
     let count = 0;
     for (const [index, hunk] of patch.hunks.entries()) {
@@ -103,20 +130,27 @@ export function createChangesPanel(controls: ChangeControls) {
         const row = el('div', 'ir-line' + (add ? ' ir-add' : del ? ' ir-del' : ''));
         const lineNumber = del ? old : next;
         const feedbackBtn = button('↗', () => {
-          dialog.close();
-          useReviewPrompt(tr('请检查 ', 'Review ') + file.path + ':' + lineNumber + (range ? ' [' + range + ']' : '') +
-            (del ? tr('（原文件）', ' (original)') : '') + '\n> ' + line.slice(1, 501) + '\n');
+          const revision = range ? ' [' + range + ']' : file.staged ? tr('（已暂存）',' (staged)') : '';
+          const original = del ? tr('（原文件）', ' (original)') : '';
+          attachReference(host,file.path + ':' + lineNumber + revision + original,line.slice(1));
         }, 'ir-comment');
         feedbackBtn.title = tr('将这一行引用到输入框', 'Quote line in composer');
         feedbackBtn.ariaLabel = feedbackBtn.title + ' ' + lineNumber;
-        row.append(feedbackBtn, el('span', '', add ? '' : String(old++)), el('span', '', del ? '' : String(next++)), el('code', '', line));
+        const before = el('span', '', add ? '' : String(old++));
+        const after = el('span', '', del ? '' : String(next++));
+        if (!del && !range && !file.staged && file.status !== 'D' && Number.isInteger(lineNumber)) {
+          const jump = button(String(lineNumber), () => host.openFile(file.path, lineNumber), 'ir-open-line');
+          jump.ariaLabel = jump.title = tr('在文件中查看第 ' + lineNumber + ' 行', 'View line ' + lineNumber + ' in file');
+          after.replaceChildren(jump);
+        }
+        row.append(feedbackBtn, before, after, el('code', '', line));
         frag.append(row);
       }
       if (count > 4000) break;
     }
     if (count > 4000) {
       frag.append(el('p', '', tr('仅展示前 4,000 行，请在编辑器中审查完整文件。', 'Showing 4,000 lines. Review the full file in your editor.')));
-      for (const b of Array.from(bar.querySelectorAll('button')).concat(Array.from(frag.querySelectorAll<HTMLButtonElement>('.ir-hunk button')))) b.remove();
+      for (const b of Array.from(bar.querySelectorAll(':scope > button')).concat(Array.from(frag.querySelectorAll<HTMLButtonElement>('.ir-hunk button')))) b.remove();
     }
     code.append(frag);
     node.replaceChildren(bar, code);
@@ -164,7 +198,7 @@ export function createChangesPanel(controls: ChangeControls) {
     if (!comparison) branch.append(el('strong', 'ir-path', '⑂  ' + status.branch));
     if (status.files.length) {
       branch.append(button(tr('请 Agent 审查', 'Ask for review'), () => {
-        dialog.close();
+        host.toChat();
         if (comparison) {
           useReviewPrompt(tr('请只读审查以下提交范围，忽略工作区未提交内容。检查行为回归、调用方和测试缺口，给出文件、行号、复现步骤和严重程度。不要修改、提交或推送。\n',
             'Review this committed range read-only. Ignore uncommitted edits. Report regressions, caller impact, test gaps, file, line, reproduction and severity. Do not edit or push.\n') + 'git diff ' + range + '\n' +
@@ -190,7 +224,13 @@ export function createChangesPanel(controls: ChangeControls) {
       const ticket = nextRequest();
       selected = file;
       layout.classList.add('ir-detail');
-      back.focus({preventScroll:true});
+      const visible = rows.filter(item => !item.hidden);
+      const index = visible.indexOf(row);
+      previous.disabled = index < 1;
+      next.disabled = index < 0 || index + 1 === visible.length;
+      position.textContent = (comparison ? tr('已提交', 'Committed') : file.staged ? tr('已暂存', 'Staged') : tr('未暂存', 'Unstaged'))
+        + ' · ' + (index + 1) + ' / ' + visible.length;
+      if (!pager.contains(document.activeElement) || document.activeElement.matches(':disabled')) back.focus({preventScroll:true});
       list.querySelector('.active')?.classList.remove('active');
       row.classList.add('active');
       feedback.textContent = '';
@@ -213,7 +253,23 @@ export function createChangesPanel(controls: ChangeControls) {
       layout.classList.remove('ir-detail');
       list.querySelector<HTMLButtonElement>('.active')?.focus();
     }, 'ir-back');
-    layout.prepend(back);
+    function step(direction: number) {
+      const visible = rows.filter(item => !item.hidden);
+      const index = visible.findIndex(item => item.classList.contains('active'));
+      if (index >= 0) visible[index + direction]?.click();
+    }
+    const pager = el('div', 'ir-pager');
+    const position = el('small');
+    position.setAttribute('role', 'status');
+    const previous = action('down', tr('上一个改动文件', 'Previous changed file'), () => step(-1));
+    const next = action('down', tr('下一个改动文件', 'Next changed file'), () => step(1));
+    pager.append(back, position, previous, next);
+    layout.prepend(pager);
+    layout.onkeydown = event => {
+      if (event.isComposing || event.key !== 'Escape' || !back.getClientRects().length) return;
+      event.stopPropagation();
+      back.click();
+    };
     const sections: { heading: HTMLElement; files: HTMLButtonElement[]; title: string }[] = [];
     const rows: HTMLButtonElement[] = [];
     let initial = 0;
@@ -254,8 +310,21 @@ export function createChangesPanel(controls: ChangeControls) {
       empty.textContent = rows.length ? tr('没有匹配的文件', 'No matching files') : tr('没有改动', 'No changes');
     }
     filter.oninput = applyFilter;
+    filter.onkeydown = event => {
+      if (event.isComposing) return;
+      if (event.key === 'Escape' && filter.value) {
+        event.preventDefault();
+        event.stopPropagation();
+        filter.value = '';
+        applyFilter();
+      }
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        rows.find(row => !row.hidden)?.click();
+      }
+    };
     applyFilter();
-    if (rows.length && !matchMedia('(max-width: 720px)').matches) {
+    if (rows.length && area.clientWidth > 660) {
       (rows[initial].hidden ? rows.find(row=>!row.hidden) : rows[initial])?.click();
     }
     if (!rows.length) view.append(el('div', 'ir-empty', comparison ? tr('此分支没有新增的代码差异。', 'No committed changes in this range.') : tr('工作区干净，没有待审查的改动。', 'No changes to review.')));

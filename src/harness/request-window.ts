@@ -3,12 +3,18 @@ import { estimateMessageTokens, estimateMessagesTokens, estimateToolsTokens } fr
 import { enforcePreSendBudget } from './context-budget-guard.js';
 import { buildMessagesForLlm } from './harness-api-messages.js';
 import { userRequestText } from './harness-message-utils.js';
+import { taskConstraints } from './task-constraints.js';
+import { fitMemoryPrompt } from './memory-recall-view.js';
+import { parseMemoryPrompt } from './memory-prompt-budget.js';
 import { isMemoryPrompt } from './memory-prompt-budget.js';
 
 interface WindowInput {
   messages: UnifiedMessage[];
   tools: ToolDefinition[];
   blocks: string[];
+  sessionContext?: string | null;
+  recall?: string;
+  asksMemory?: boolean;
   window: number;
   output: number;
   calibration: number;
@@ -18,7 +24,8 @@ const REDUCED_HISTORY = '[System] Earlier history was omitted to fit this reques
 
 /** Preserve the latest real request, user supplements, pinned constraints and newest tool exchange.
  * Remove old calls with all their results. Never cut the canonical history to fit a single send. */
-function reduceHistory(messages: UnifiedMessage[], excess: number): UnifiedMessage[] {
+function reduceHistory(messages: UnifiedMessage[], excess: number, window: number): UnifiedMessage[] {
+  const constraints = taskConstraints(messages, window);
   const omit = new Set<number>();
   const drop = (i: number) => {
     if (omit.has(i)) return;
@@ -54,7 +61,7 @@ function reduceHistory(messages: UnifiedMessage[], excess: number): UnifiedMessa
   }
   for (const i of human) {
     if (excess <= 0 || i >= latest) break;
-    if (!messages[i].preserveOnCompaction) drop(i);
+    if (!messages[i].preserveOnCompaction && !constraints.has(messages[i])) drop(i);
   }
   if (!omit.size) return messages;
   const kept = messages.filter((_, i) => !omit.has(i));
@@ -68,17 +75,24 @@ export function fitRequestWindow(input: WindowInput) {
   const { messages, tools, blocks, window, calibration } = input;
   const maxOutput = Math.max(1, Math.floor(input.output));
   const floor = Math.min(maxOutput, Math.max(1, Math.min(2048, Math.ceil(window * 0.09))));
-  const view = (history: UnifiedMessage[]) => buildMessagesForLlm(history, { blocks });
+  const view = (history: UnifiedMessage[]) => buildMessagesForLlm(history, {
+    blocks, sessionContext: input.sessionContext,
+  });
   const toolCost = estimateToolsTokens(tools);
   const calibrationRatio = Math.max(1, calibration);
   let history = messages;
   let normalized = view(history);
   const available = Math.floor((window - maxOutput) / calibrationRatio);
   const initialEstimate = estimateMessagesTokens(normalized) + toolCost;
-  const excess = initialEstimate - available;
+  // Direct questions about memory may displace older history. Ordinary recall
+  // uses space remaining after fitting the actual request, including tool schemas.
+  const recall = input.recall ?? '';
+  const reserve = recall && input.asksMemory
+    ? Math.min(Math.floor(window * 0.04), estimateMessageTokens({role:'user', content:recall})) : 0;
+  const excess = initialEstimate + reserve - available;
   if (excess > 0) {
     // Keep the current tool result if retiring older exchanges is sufficient.
-    history = reduceHistory(messages, excess);
+    history = reduceHistory(messages, excess, window);
     if (history !== messages) normalized = view(history);
   }
   const removed = history === messages ? 0 : messages.length - history.length + 1;
@@ -88,13 +102,32 @@ export function fitRequestWindow(input: WindowInput) {
     estimatedTokens: history === messages ? initialEstimate : undefined,
   });
   if (check.shrunkResults) normalized = view(history);
-  const estimated = check.shrunkResults
+  let estimated = check.shrunkResults
     ? estimateMessagesTokens(normalized) + toolCost : check.estimatedTokens;
+  let sentMemory = '';
+  if (recall) {
+    const remaining = available - estimated - 8;
+    const parsed = parseMemoryPrompt(recall);
+    if (parsed && remaining > 0) {
+      const candidate = fitMemoryPrompt(parsed.items, parsed.method, remaining).prompt;
+      if (candidate) {
+        const projected = buildMessagesForLlm(history, {
+          blocks: [candidate, ...blocks], sessionContext: input.sessionContext,
+        });
+        const cost = estimateMessagesTokens(projected) + toolCost;
+        if (cost <= available) {
+          normalized = projected;
+          estimated = cost;
+          sentMemory = candidate;
+        }
+      }
+    }
+  }
   const totalTokens = Math.ceil(estimated * check.calibration);
   const maxTokens = Math.max(floor, Math.min(maxOutput, window - totalTokens));
   const limitTokens = window - maxTokens;
   return {
-    normalized, maxTokens, removed,
+    normalized, maxTokens, removed, sentMemory, toolCost,
     budget: { ...check, estimatedTokens: estimated, totalTokens, limitTokens,
       overflowTokens: Math.max(0, totalTokens - limitTokens) },
   };

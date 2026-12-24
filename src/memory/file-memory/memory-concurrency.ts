@@ -216,6 +216,7 @@ export class ConsolidationLock {
  */
 /** onLoopEnd 入队时冻结的提取上下文（避免下一 Turn 覆盖 trigger / 游标） */
 export interface ExtractionQueueContext {
+  epoch?: number;
   workspaceRoot?: string;
   messages: any[];
   turnCount: number;
@@ -254,12 +255,17 @@ export function initExtractionGuard(): ExtractionGuardState {
  * 用于进程退出前确保提取完成。
  */
 export async function drainExtractions(
-  guard: ExtractionGuardState,
+  guard: Pick<ExtractionGuardState, 'inFlightExtractions'>,
   timeoutMs: number = DRAIN_TIMEOUT_MS,
 ): Promise<void> {
   if (guard.inFlightExtractions.size === 0) return;
-  await Promise.race([
-    Promise.all(guard.inFlightExtractions).catch(() => {}),
-    new Promise<void>(resolve => setTimeout(resolve, timeoutMs)),
-  ]);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled([...guard.inFlightExtractions]),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }

@@ -2,6 +2,7 @@
  * 主代理 / 手动 / Web 写记忆文件的统一后处理：秘密扫描 + MEMORY.md 索引维护 + 写盘门控。
  */
 
+import { isMemoryLookupOnly } from './memory-lookup.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_MEMORY_DIR, resolveUserMemoryDir } from './memory-config.js';
@@ -11,13 +12,18 @@ import { upsertIndexRow, ensureMemoryIndexBootstrapped, removeIndexRows } from '
 import { getScannerCache } from './memory-scanner-cache.js';
 import type { MemoryHeader } from './types.js';
 
+/** A request for transient use overrides both direct saving and inferred preferences. */
+export function declinesMemoryWrite(message: string): boolean {
+  return /(?:不要|不用|无需|不必|请勿|禁止|别|勿)\s*(?:再|帮我|为我|自动|长期)?\s*(?:记住|记下|(?:写入?|保存到?|存入|更新|添加)(?:到|为|成)?(?:我的|你的)?(?:长期|永久|项目|用户)?记忆)|(?:仅限|只在|仅在|只用于)(?:当前|这个|本次|这次)(?:对话|会话|聊天)|\b(?:do not|don['’]t|never)\s+(?:remember|keep in mind|(?:store|save|memorize)\s+(?:this|that|it|my|in memory))\b|\b(?:this (?:chat|session) only|off the record)\b/i.test(message);
+}
+
 /**
  * 用户是否在本轮明确要求写入长期记忆（REQ-E6）。
  * 不用 EXTRACTION_SIGNAL_WORDS 全集——其中的「不要」「偏好」「不对」等会误放行。
  */
 export function hasExplicitRememberWriteRequest(message: string): boolean {
   const trimmed = message.trim();
-  if (!trimmed) return false;
+  if (!trimmed || declinesMemoryWrite(trimmed) || isMemoryLookupOnly(trimmed)) return false;
   if (hasChineseExplicitRememberRequest(trimmed)) return true;
   return hasEnglishExplicitRememberRequest(trimmed);
 }
@@ -106,7 +112,7 @@ function sessionCapKey(sessionId: string): string {
 
 function rememberGuardFor(sessionId?: string): AgentMemoryWriteGuardFn | null {
   if (sessionId?.trim()) {
-    return sessionRememberGuards.get(sessionCapKey(sessionId)) ?? agentMemoryWriteGuard;
+    return sessionRememberGuards.get(sessionCapKey(sessionId)) ?? (sessionId === 'default' ? agentMemoryWriteGuard : null);
   }
   return agentMemoryWriteGuard;
 }
@@ -123,6 +129,12 @@ export function registerAgentMemoryWriteGuard(
     return;
   }
   agentMemoryWriteGuard = guard;
+}
+
+/** Release exactly the guard installed by this run, even if a new turn has started. */
+export function releaseRememberGuard(sessionId: string, guard: AgentMemoryWriteGuardFn): void {
+  const key = sessionCapKey(sessionId);
+  if (sessionRememberGuards.get(key) === guard) sessionRememberGuards.delete(key);
 }
 
 /** 本会话已成功写入的长期记忆文件名（不含路径） */
@@ -172,7 +184,7 @@ export function resetSessionLongTermMemoryWriteCaps(sessionId?: string): void {
 
 function capForWrite(sessionId?: string): LongTermMemoryWriteCap | null {
   if (sessionId?.trim()) {
-    return sessionWriteCaps.get(sessionCapKey(sessionId)) ?? longTermMemoryWriteCap;
+    return sessionWriteCaps.get(sessionCapKey(sessionId)) ?? (sessionId === 'default' ? longTermMemoryWriteCap : null);
   }
   return longTermMemoryWriteCap;
 }
@@ -468,7 +480,7 @@ export function resolveMemoryRootForPath(absolutePath: string): string | null {
  */
 export function assertAgentMemoryWriteAllowed(
   absolutePath: string,
-  options?: { content?: string; sessionId?: string },
+  options?: { content?: string; sessionId?: string; explicitProjectTool?: boolean },
 ): string | null {
   if (!resolveMemoryRootForPath(absolutePath)) return null;
   const guard = rememberGuardFor(options?.sessionId);
@@ -491,6 +503,9 @@ export function assertAgentMemoryWriteAllowed(
     }
   }
 
+  // The dedicated tool has its own per-turn budget. Arbitrary file/shell writes
+  // still use the stricter single-topic policy.
+  if (options?.explicitProjectTool && options.sessionId) return null;
   const capErr = assertLongTermMemoryWriteCapAllowed(absolutePath, options?.sessionId);
   if (capErr) {
     console.warn(`[memory-write] Blocked write to ${path.basename(absolutePath)}: ${capErr}`);

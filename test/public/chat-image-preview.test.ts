@@ -39,8 +39,6 @@ describe('聊天气泡图片预览', () => {
   it('入口会加载预览模块，样式支持全图遮罩', () => {
     expect(MAIN_SOURCE).toContain("import './chat-image-preview.ts'");
     expect(CHAT_CSS).toContain('.image-preview-overlay');
-    expect(CHAT_CSS).toContain('top: 30px');
-    expect(CHAT_CSS).toContain('height: calc(100% - 30px)');
     expect(PREVIEW_SOURCE).toContain('msg-image-thumb');
     expect(PREVIEW_SOURCE).toContain('image-preview-frame');
     expect(CHAT_CSS).toContain('.image-preview-frame');
@@ -73,16 +71,15 @@ describe('聊天气泡图片预览', () => {
   it('关闭按钮贴在图片右上角', async () => {
     const page = await browser.newPage({ viewport: { width: 1200, height: 800 } });
     openPages.add(page);
-    await page.setContent('<!doctype html><html class="ice-window-chrome"><body></body></html>');
-    await page.addStyleTag({ content: CHAT_CSS });
-    await page.addStyleTag({
-      content: '.modal-overlay{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;}',
-    });
+    await page.setContent('<!doctype html><html class="ice-window-chrome"><body><header class="window-caption"></header></body></html>');
+    for (const name of ['tokens', 'chat', 'modal', 'window-chrome']) {
+      await page.addStyleTag({ path: path.join(publicRoot, 'css', name + '.css') });
+    }
     await page.addScriptTag({ content: PREVIEW_SOURCE });
     await page.evaluate(() => {
       const canvas = document.createElement('canvas');
       canvas.width = 900;
-      canvas.height = 560;
+      canvas.height = 900;
       const ctx = canvas.getContext('2d');
       if (ctx) {
         ctx.fillStyle = '#3a6ea5';
@@ -100,7 +97,11 @@ describe('聊天气泡图片预览', () => {
       const close = document.querySelector('.image-preview-close') as HTMLElement;
       const image = img.getBoundingClientRect();
       const button = close.getBoundingClientRect();
+      const overlay = document.querySelector('.image-preview-overlay')!.getBoundingClientRect();
       return {
+        captionBottom: document.querySelector('.window-caption')!.getBoundingClientRect().bottom,
+        overlayTop: overlay.top,
+        overlayBottom: overlay.bottom,
         imageTop: image.top,
         imageRight: image.right,
         imageWidth: image.width,
@@ -111,7 +112,9 @@ describe('聊天气泡图片预览', () => {
         viewportHeight: window.innerHeight,
       };
     });
-    expect(box.imageHeight).toBeLessThan(box.viewportHeight - 160);
+    expect(box.overlayTop).toBe(box.captionBottom);
+    expect(box.overlayBottom).toBe(box.viewportHeight);
+    expect(box.imageHeight).toBe(box.viewportHeight - box.overlayTop - 160);
     expect(box.imageWidth).toBeLessThanOrEqual(1200 * 0.8 + 1);
     // 按钮悬在图片右上角外侧（right: -26px）：右缘比图片右缘外伸 26px，底部与图片顶缘齐平
     expect(box.buttonBottom).toBeLessThanOrEqual(box.imageTop);

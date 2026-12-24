@@ -1,5 +1,6 @@
 import { updateProjectOverview } from './views/project-overview.ts';
-import { getLocale, t } from './i18n.ts';
+import { projectHome, homeDetailsLabel } from './views/project-home.ts';
+import { t } from './i18n.ts';
 /**
  * 聊天空状态欢迎页：状态卡片、快速上手与当前上下文。
  */
@@ -70,12 +71,6 @@ export const ChatWelcome = (() => {
   }
 
   function buildMarkup(remoteMode) {
-    const en = getLocale() === 'en';
-    const actions = '<div class="ice-start-actions">' +
-      '<button type="button" data-start-project>' + (en ? 'Open project' : '打开项目') + '</button>' +
-      '<button type="button" data-review-tab="git">' + (en ? 'Review changes' : '审查改动') + '</button>' +
-      '<button type="button" data-review-tab="context">' + (en ? 'Context' : '上下文') + '</button>' +
-      '<button type="button" data-start-plan>' + (en ? 'Plan a task' : '制定计划') + '</button></div>';
     const tipsHtml = TIPS.map((tip) => {
       const desc = (remoteMode && tip.descRemote) ? tip.descRemote : tip.desc;
       return (
@@ -84,7 +79,8 @@ export const ChatWelcome = (() => {
     }).join('');
 
     return (
-      `<div class="chat-welcome-inner"><header class="chat-welcome-header"><div class="chat-welcome-brand"><div class="chat-welcome-headings"><h1 class="chat-welcome-title">${t('welcome.ready')}</h1><p class="chat-welcome-lead">${t('welcome.lead')}</p></div></div></header><button class="ice-current-project" data-review-tab="git" type="button" hidden></button>${actions}<div class="ice-recent" hidden></div><details class="ice-details"><summary>${en ? 'Shortcuts and runtime details' : '快捷指令与运行状态'}</summary><div class="chat-welcome-stats"><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon">${statIconSvg('memory')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">Memory</span><span class="chat-welcome-stat-value" data-welcome-memory>${t('common.loadingPage')}</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-harness" data-welcome-harness-icon>${statIconSvg('harness')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">Harness</span><span class="chat-welcome-stat-value" data-welcome-harness title="${t('welcome.harnessTitle')}">—</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-pipeline" data-welcome-pipeline-icon>${statIconSvg('l2')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">${t('welcome.gate')}</span><span class="chat-welcome-stat-value" data-welcome-pipeline title="${t('welcome.gateTitle')}">—</span></div></div></div><section class="chat-welcome-section"><h2 class="chat-welcome-section-title">${t('welcome.quick')}</h2><div class="chat-welcome-tips">${tipsHtml}</div></section><section class="chat-welcome-section chat-welcome-context"><h2 class="chat-welcome-section-title">${t('welcome.context')}</h2><div class="chat-welcome-context-rows"><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.workspace')}</span><span class="chat-welcome-context-value" data-welcome-workspace title="">—</span></div><div class="chat-welcome-context-row chat-welcome-context-row--tools"><span class="chat-welcome-context-label">${t('welcome.tools')}</span><div class="chat-welcome-tools-inline" data-welcome-tools-inline title="">${t('common.loadingPage')}</div></div><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.contextSize')}</span><span class="chat-welcome-context-value" data-welcome-context-size title="">${t('common.loadingPage')}</span></div></div></section></details></div>`
+      `<div class="chat-welcome-inner">${projectHome()}<details class="ice-details"><summary>${homeDetailsLabel()}</summary>
+        <div class="chat-welcome-stats"><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon">${statIconSvg('memory')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">${t('welcome.memory')}</span><span class="chat-welcome-stat-value" data-welcome-memory>${t('common.loadingPage')}</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-harness" data-welcome-harness-icon>${statIconSvg('harness')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">Harness</span><span class="chat-welcome-stat-value" data-welcome-harness title="${t('welcome.harnessTitle')}">—</span></div></div><div class="chat-welcome-stat"><span class="chat-welcome-stat-icon chat-welcome-stat-icon-pipeline" data-welcome-pipeline-icon>${statIconSvg('l2')}</span><div class="chat-welcome-stat-body"><span class="chat-welcome-stat-label">${t('welcome.gate')}</span><span class="chat-welcome-stat-value" data-welcome-pipeline title="${t('welcome.gateTitle')}">—</span></div></div></div><section class="chat-welcome-section"><h2 class="chat-welcome-section-title">${t('welcome.quick')}</h2><div class="chat-welcome-tips">${tipsHtml}</div></section><section class="chat-welcome-section chat-welcome-context"><h2 class="chat-welcome-section-title">${t('welcome.context')}</h2><div class="chat-welcome-context-rows"><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.workspace')}</span><span class="chat-welcome-context-value" data-welcome-workspace title="">—</span></div><div class="chat-welcome-context-row chat-welcome-context-row--tools"><span class="chat-welcome-context-label">${t('welcome.tools')}</span><div class="chat-welcome-tools-inline" data-welcome-tools-inline title="">${t('common.loadingPage')}</div></div><div class="chat-welcome-context-row"><span class="chat-welcome-context-label">${t('welcome.contextSize')}</span><span class="chat-welcome-context-value" data-welcome-context-size title="">${t('common.loadingPage')}</span></div></div></section></details></div>`
     );
   }
 

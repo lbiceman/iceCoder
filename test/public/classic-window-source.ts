@@ -46,14 +46,18 @@ ${assigns}
 const moduleCache = new Map<string, string>();
 const moduleImport = /^import\s*\{([^}]+)\}\s*from\s*['"]\.\/(models|views)\/([\w-]+)\.ts['"];?\r?$/gm;
 
+function compileModule(source: string): string {
+  const ts = createRequire(import.meta.url)('typescript') as typeof import('typescript');
+  return ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText;
+}
+
 function inlineModule(_: string, bindings: string, dir: string, name: string): string {
   const file = path.join(path.dirname(I18N_PATH), dir, name + '.ts');
   let body = moduleCache.get(file);
   if (body == null) {
-    const ts = createRequire(import.meta.url)('typescript') as typeof import('typescript');
-    const js = ts.transpileModule(readFileSync(file, 'utf-8'), {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
-    }).outputText;
+    const js = compileModule(readFileSync(file, 'utf-8'));
     body = stripModuleSyntax(js.replace(/^import\s*\{([^}]+)\}\s*from\s*['"]\.\.\/i18n\.ts['"];?\r?$/m,
       'const {$1} = __iceI18n;'));
     moduleCache.set(file, body);
@@ -72,6 +76,8 @@ export function classicWindowSource(src: string): string {
     });
     body = body.replace(I18N_IMPORT_RE, '');
   }
+  // 引用视图或模型的入口本身也可能有泛型，须在注入浏览器前一起编译。
+  if (body.search(moduleImport) !== -1) body = compileModule(body);
   const out = stripModuleSyntax(body).replace(moduleImport, inlineModule);
   if (!names.length) return out;
   return i18nPrelude(names) + out;

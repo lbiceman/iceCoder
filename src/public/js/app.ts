@@ -44,7 +44,43 @@ import { t } from './i18n.ts';
   function ensureSessionSidebar() {
     const shell = ensureAppShell();
     if (!shell || !window.ChatSessionSidebar) return;
-    window.ChatSessionSidebar.create(shell);
+    const sidebar = window.ChatSessionSidebar.create(shell);
+    if (sidebar && !shell.querySelector('.narrow-session-toggle')) {
+      bindNarrowSessionMenu(shell, sidebar);
+    }
+  }
+
+  // Resizing a desktop page must keep the current document, its draft and terminals alive.
+  function bindNarrowSessionMenu(shell, sidebar) {
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'narrow-session-toggle';
+    toggle.textContent = t('nav.sessions');
+    sidebar.id = 'desktop-sessions';
+    toggle.setAttribute('aria-controls',sidebar.id);
+    sidebar.before(toggle);
+    function setOpen(open) {
+      toggle.setAttribute('aria-expanded',String(open));
+      sidebar.classList.toggle('is-narrow-open',open);
+    }
+    setOpen(false);
+    toggle.onclick = () => setOpen(!sidebar.classList.contains('is-narrow-open'));
+    sidebar.addEventListener('click',event => {
+      if (!sidebar.classList.contains('is-narrow-open') || sidebar.classList.contains('is-selecting')) return;
+      if (event.target.closest('.chat-sidebar-item-more, input, textarea')) return;
+      if (event.target.closest('.chat-sidebar-nav-btn, .chat-sidebar-settings-btn, .chat-sidebar-new-btn, .chat-sidebar-item')) setOpen(false);
+    });
+    document.addEventListener('pointerdown', event => {
+      if (sidebar.classList.contains('is-narrow-open') && event.target instanceof Element && event.target.closest('.app-main')) setOpen(false);
+    },true);
+    document.addEventListener('keydown',event => {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing &&
+        sidebar.classList.contains('is-narrow-open') && !sidebar.classList.contains('is-selecting')) {
+        setOpen(false);
+        toggle.focus();
+      }
+    });
+    window.matchMedia('(max-width: 768px)').addEventListener('change',() => setOpen(false));
   }
   // 顶栏元素已移入侧边栏（IceCoder logo / 设置 / 连接状态），此处不再持有引用。
 

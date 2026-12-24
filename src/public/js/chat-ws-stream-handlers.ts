@@ -35,10 +35,7 @@ export const ChatWsStreamHandlers = (() => {
         set('isStreaming', true);
         UI.setStreamingState(true);
       }
-      const pet = ctx.getSessionPet();
-      if (pet) {
-        pet.setState(Pet.isToolUseActive && Pet.isToolUseActive() ? 'tool_calling' : 'running');
-      }
+      Pet?.applyHarnessStepToPet?.({type:'reasoning_stream_delta'},true,WS.isProcessing());
       UI.appendReasoningStreamChunk(data.delta || '');
       ctx.syncWelcomeState();
     }
@@ -51,19 +48,14 @@ export const ChatWsStreamHandlers = (() => {
         set('isStreaming', true);
         UI.setStreamingState(true);
       }
-      // 多轮工具任务期间 stream_delta 多为中间推理，进 Thinking 块；已调工具则保持扳手
+      Pet?.applyHarnessStepToPet?.({type:'stream_delta'},true,WS.isProcessing());
+      // 多轮工具任务期间 stream_delta 多为中间推理，进 Thinking 块。
       if (WS.isProcessing()) {
-        const pet = ctx.getSessionPet();
-        if (pet) {
-          pet.setState(Pet.isToolUseActive && Pet.isToolUseActive() ? 'tool_calling' : 'running');
-        }
         UI.appendReasoningStreamChunk(data.delta || '');
         ctx.syncWelcomeState();
         return;
       }
       set('visibleStreamChunksReceived', true);
-      const petRead = ctx.getSessionPet();
-      if (petRead) petRead.setState('streaming');
       UI.appendStreamChunk(data.delta, Session.getMessages(), Session.stripStatusTag);
       ctx.syncWelcomeState();
     }
@@ -340,10 +332,7 @@ export const ChatWsStreamHandlers = (() => {
           ctx.refreshChatHistoryAfterTurn('force');
         }
       } else if (!get('userStopped')) {
-        const pet = ctx.getSessionPet();
-        if (pet) {
-          pet.setState(Pet.isToolUseActive && Pet.isToolUseActive() ? 'tool_calling' : 'running');
-        }
+        Pet?.applyHarnessState?.('running');
       }
       ctx.syncSendButtonWithWorkload();
     }
@@ -358,6 +347,7 @@ export const ChatWsStreamHandlers = (() => {
       UI.appendMessageEl(msg, Session.stripStatusTag);
       Session.saveMessages();
       Pet.removeThinking(get('isStreaming'), WS.isProcessing());
+      Pet?.showError?.(data.message);
       set('isStreaming', false);
       UI.setStreamingState(false);
       scheduleRefreshAfterTurn();
@@ -401,6 +391,7 @@ export const ChatWsStreamHandlers = (() => {
       if (isForeignSessionEvent(data)) return;
       if (get('userStopped')) return;
       UI.discardIncompleteStream(Session.getMessages());
+      Pet?.applyHarnessStepToPet?.({type:'stream_retry_discard'},false,WS.isProcessing());
       set('streamChunksReceived', false);
       set('visibleStreamChunksReceived', false);
       set('streamFinalized', false);

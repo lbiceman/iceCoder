@@ -14,6 +14,13 @@
       background: var(--bg-primary);
       padding-bottom: min(52vh, 420px);
     }
+    #pet-root:not(.session-pet-indicator--placed) {
+      left: calc(50% - 96px);
+      top: calc(28vh - 96px);
+      bottom: auto;
+      right: auto;
+    }
+    #pet-root canvas { width: 192px; height: 192px; }
     .demo-hint {
       position: fixed;
       top: 16px;
@@ -147,17 +154,17 @@
   </style>
 </head>
 <body>
-  <p class="demo-hint">Harness 候选是 Canvas 线稿动画，<strong>尚未接入 harness</strong>。点按钮看冰豆。当前：<strong id="state-label" style="color:var(--text-primary)">—</strong></p>
+  <p class="demo-hint">冰豆 · 拖动小人查看走路动作，松手后继续当前任务。当前动作是<strong id="state-label" style="color:var(--text-primary)">—</strong></p>
   <div class="session-pet-indicator active" id="pet-root">
     <div class="pet-bubble has-text" id="pet-bubble"></div>
-    <canvas class="pet-canvas" id="pet-canvas" width="96" height="96" role="img" aria-label="冰豆表情演示"></canvas>
+    <canvas class="pet-canvas" id="pet-canvas" width="48" height="48" tabindex="0" role="img" aria-label="冰豆表情演示"></canvas>
     <span class="status-turn" id="status-turn">表情联调</span>
   </div>
   <div class="pet-demo-dock">
     <div class="pet-demo-controls" id="pet-demo-controls">
       <label class="pet-demo-ring" for="pet-ring-slider">
-        <span>圆环占用</span>
-        <input type="range" id="pet-ring-slider" min="0" max="100" value="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="调整 token 圆环进度">
+        <span>上下文占用</span>
+        <input type="range" id="pet-ring-slider" min="0" max="100" value="0" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="调整上下文占用进度">
         <output id="pet-ring-value" for="pet-ring-slider">0%</output>
       </label>
       <div class="pet-demo-colors-wrap">

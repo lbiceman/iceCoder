@@ -1,84 +1,71 @@
-import { existsSync, readFileSync } from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import type { HarnessState } from '../../src/types/harness-runtime-state.js';
+import { drawIceBean, SIZE } from '../../src/public/js/views/ice-bean.js';
 import {
-  HARNESS_PET_DEMO,
-  HARNESS_PET_DEMO_EXTRAS,
-  HARNESS_PET_EXPRESSIONS,
-  IDLE_POSES,
-  idlePoseHoldMs,
+  HARNESS_PET_DEMO, HARNESS_PET_DEMO_EXTRAS, HARNESS_PET_EXPRESSIONS,
+  IDLE_POSES, petPose,
 } from '../../src/public/js/session-pet-harness-expr.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const root = path.join(__dirname, '../..');
+const runtimes: Record<HarnessState, true> = {
+  idle:true, running:true, planning:true, executing:true, streaming:true,
+  tool_calling:true, recovering:true, restoring:true, cancelling:true,
+};
+const states = [...HARNESS_PET_DEMO,...HARNESS_PET_DEMO_EXTRAS].map(x=>x.state);
 
-describe('Harness 候选表情（Canvas，未接入）', () => {
-  const harnessTypes = readFileSync(path.join(root, 'src/types/harness-runtime-state.ts'), 'utf-8');
-  const sessionPet = readFileSync(path.join(root, 'src/public/js/session-pet.js'), 'utf-8');
+function picture(pose: ReturnType<typeof petPose>) {
+  const grid = Array<string>(SIZE*SIZE).fill('');
+  let mirror = false;
+  const ctx = {
+    fillStyle:'',
+    save() {}, restore() {mirror=false;}, clearRect() {}, translate() {}, scale() {mirror=true;},
+    fillRect(x:number,y:number,w:number,h:number) {
+      if (![x,y,w,h].every(Number.isInteger) || x<0 || y<0 || x+w>SIZE || y+h>SIZE || w<=0 || h<=0) {
+        throw Error(pose.action+' has a clipped or non-pixel rectangle '+[x,y,w,h].join(','));
+      }
+      for (let j=y; j<y+h; j++) for (let i=x; i<x+w; i++) {
+        grid[j*SIZE+(mirror ? SIZE-1-i : i)] = ctx.fillStyle;
+      }
+    },
+  };
+  drawIceBean(ctx,pose,{tokenPct:42});
+  return grid;
+}
 
-  it('九态都有 JS 绘制函数', () => {
-    const states = [...harnessTypes.matchAll(/\| '([a-z_]+)'/g)].map((m) => m[1]);
-    expect(states).toEqual([
-      'idle', 'running', 'planning', 'executing', 'streaming',
-      'tool_calling', 'recovering', 'restoring', 'cancelling',
-    ]);
-    const demoStates = HARNESS_PET_DEMO.map((x) => x.state);
-    expect(demoStates).toContain('idle');
-    expect(demoStates).toEqual(expect.arrayContaining([
-      'planning', 'running', 'executing', 'streaming',
-      'tool_calling', 'recovering', 'restoring', 'cancelling',
-    ]));
-    for (const item of HARNESS_PET_DEMO.concat(HARNESS_PET_DEMO_EXTRAS)) {
-      expect(typeof HARNESS_PET_EXPRESSIONS[item.state]).toBe('function');
+describe('冰豆原生像素动作', () => {
+  it('覆盖运行态和互动事件，每种动作都有自己的轮廓', () => {
+    expect(HARNESS_PET_DEMO.map(s=>s.state).sort()).toEqual(Object.keys(runtimes).sort());
+    expect(states.sort()).toEqual(Object.keys(HARNESS_PET_EXPRESSIONS).sort());
+    expect(new Set(states.map(s=>picture(petPose(s,300)).join('|'))).size).toBe(states.length);
+  });
+  it('所有姿势都在像素网格内，眨眼不丢失道具', () => {
+    for (const state of states) {
+      const pose = petPose(state,300);
+      for(let i=0;i<16;i++) picture(petPose(state,150*i));
+      expect(picture({...pose,blink:true}).slice(31*SIZE)).toEqual(picture(pose).slice(31*SIZE));
     }
-    expect(typeof HARNESS_PET_EXPRESSIONS.memory).toBe('function');
-    expect(HARNESS_PET_DEMO_EXTRAS.some((x) => x.state === 'memory')).toBe(true);
-    expect(HARNESS_PET_EXPRESSIONS.executing).toBe(HARNESS_PET_EXPRESSIONS.tool_calling);
   });
-
-  it('拧扳手时左下手握住柄，不对捏', () => {
-    const exprSrc = readFileSync(path.join(root, 'src/public/js/session-pet-harness-expr.js'), 'utf-8');
-    const fn = exprSrc.slice(
-      exprSrc.indexOf('function expressionToolCalling'),
-      exprSrc.indexOf('function expressionStreaming'),
-    );
-    expect(exprSrc).not.toContain('function drawPinchGrip');
-    expect(fn).toContain('drawHand');
-    const m = fn.match(/drawHand\(ctx,\s*([^,]+),\s*([^,]+),\s*([^,]+)/);
-    expect(m).toBeTruthy();
-    expect(Number(m[1])).toBeLessThan(0);
-    expect(Math.abs(Number(m[3]))).toBeGreaterThan(0.8);
-  });
-
-  it('session-pet 眨眼时仍走完整表情（只闭眼，不丢掉手）', () => {
-    expect(sessionPet).toContain('HARNESS_PET_EXPRESSIONS');
-    expect(sessionPet).toContain('isBlinking && !HARNESS_PET_SKIP_BLINK[state]');
-    expect(sessionPet).not.toMatch(/if \(isBlinking[\s\S]*expressionBlink/);
-    const exprSrc = readFileSync(path.join(root, 'src/public/js/session-pet-harness-expr.js'), 'utf-8');
-    expect(exprSrc).toContain('wrapExpr');
-    expect(exprSrc).toContain('drawClosedEyes');
-  });
-
-  it('demo 页标明尚未接入，且不引用切图', () => {
-    const html = readFileSync(path.join(root, 'src/public/pet-expressions-demo.html'), 'utf-8');
-    const demoJs = readFileSync(path.join(root, 'src/public/js/pet-expressions-demo.js'), 'utf-8');
-    expect(html).toContain('尚未接入 harness');
-    expect(html).not.toContain('pet-nomi-preview');
-    expect(demoJs).not.toContain('/img/pet-nomi/');
-    expect(existsSync(path.join(root, 'src/public/js/session-pet-harness-expr.js'))).toBe(true);
-  });
-
-  it('空闲有多套动作，招手只是短动作之一', () => {
-    expect(IDLE_POSES).toEqual(['rest', 'glance', 'doze', 'wave', 'peace']);
-    expect(sessionPet).toContain('scheduleIdlePose');
-    expect(sessionPet).toContain("idlePose = 'rest'");
-    for (let i = 0; i < 20; i++) {
-      const wave = idlePoseHoldMs('wave');
-      const rest = idlePoseHoldMs('rest');
-      expect(wave).toBeGreaterThanOrEqual(1600);
-      expect(wave).toBeLessThan(3100);
-      expect(rest).toBeGreaterThanOrEqual(3800);
+  it('走路有左右镜像及交替步态，任务状态不会影响迈步', () => {
+    const legs = new Set<string>();
+    for (let i=0;i<8;i++) {
+      const pose = petPose('planning',i*85,{walking:true,direction:1});
+      const left = picture(petPose('error',i*85,{walking:true,direction:-1}));
+      const right = picture(pose);
+      expect(pose.action).toBe('walk');
+      legs.add(right.slice(39*SIZE,44*SIZE).join('|'));
+      for (let row=0;row<45;row++) {
+        expect(left.slice(row*SIZE,(row+1)*SIZE)).toEqual(right.slice(row*SIZE,(row+1)*SIZE).reverse());
+      }
     }
+    expect(legs.size).toBeGreaterThanOrEqual(5);
+  });
+  it('空闲有五组动作，减少动态效果时保留静态任务标识', () => {
+    const seen = new Set<string>();
+    for(let t=0;t<32000;t+=400) {
+      const pose = petPose('idle',t);
+      seen.add(pose.action);
+      picture(pose);
+    }
+    expect([...seen]).toEqual(IDLE_POSES);
+    for(const state of states) expect(petPose(state,11800,{reduced:true})).toEqual(petPose(state,0));
   });
 });

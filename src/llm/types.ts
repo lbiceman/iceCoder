@@ -45,6 +45,7 @@ export interface ToolResultMeta {
   injectedTokens: number;
   /** read_file 路径（调用方原样） */
   path?: string;
+  readVersion?: string;
   /** read_file 实际返回的行 */
   lines?: { start: number; end: number; total: number };
   /** read_file 请求范围内未返回的行 */
@@ -78,6 +79,8 @@ export interface UnifiedMessage {
   ephemeralFailureRecovery?: 'light' | 'evidence' | 'strong';
   /** 运行中 /also 注入的用户备注；与主任务 user 消息同等写入 canonical 历史 */
   alsoNote?: boolean;
+  /** The host started a distinct task or changed workspaces at this user message. */
+  taskBoundary?: boolean;
   /**
    * 只出现在当次 API 视图上：运行时状态等易变尾。
    * Anthropic 缓存断点打在它之前，不写进主历史。

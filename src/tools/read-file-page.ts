@@ -8,6 +8,7 @@
 import { estimateStringTokens } from '../llm/token-estimator.js';
 
 export interface ReadFileRange {
+  readVersion?: string;
   /** 调用方传入的路径（未归一化） */
   path: string;
   startLine: number;
@@ -153,7 +154,7 @@ export function repageReadFileOutput(
     const at = range.startLine - 1 + i;
     if (at < allLines.length) allLines[at] = returned[i] ?? '';
   }
-  return formatReadFileCappedPage(
+  const page = formatReadFileCappedPage(
     range.path,
     allLines,
     range.startLine,
@@ -161,4 +162,6 @@ export function repageReadFileOutput(
     capTokens,
     range.endLine,
   );
+  if (range.readVersion) page.range.readVersion = range.readVersion;
+  return page;
 }

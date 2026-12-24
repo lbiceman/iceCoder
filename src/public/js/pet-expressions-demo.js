@@ -86,9 +86,9 @@ function addHarnessButtons(items) {
   }
 }
 
-addSection('Harness 候选（JS 绘制 + 动画，未接入）');
+addSection('Harness 运行状态');
 addHarnessButtons(HARNESS_PET_DEMO);
-addSection('运行中常见（同样未接入）');
+addSection('记忆、提醒与结果');
 addHarnessButtons(HARNESS_PET_DEMO_EXTRAS);
 
 const first = panel.querySelector('[data-state="idle"]');

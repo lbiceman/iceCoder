@@ -11,6 +11,7 @@ import {
   type ResolvedWorkspaceToolContext,
 } from '../harness/workspace-run-context.js';
 import { applyUserMessageWorkspaceLock } from '../harness/session-workspace-store.js';
+import { filterToolsByNames } from '../agents/agent-profile.js';
 import { buildMcpRuntimeContext } from '../mcp/mcp-runtime-context.js';
 import {
   createShellCollabTools,
@@ -22,27 +23,30 @@ import { getShellCollabState, loadForSession } from './shell-collab-store.js';
 
 export interface ResolvedSessionHarnessToolContext extends ResolvedWorkspaceToolContext {
   shellCollabActive: boolean;
-  /** 默认模式向主 Agent 暴露 `task`（子 Agent）；Shell 协作不暴露 */
+  /** 默认编程助手允许派工，自定义角色需勾选 task，Shell 协作不派工。 */
   enableAgentTask: boolean;
   mcpRuntimeContext: Record<string, string>;
 }
 
 export async function resolveSessionHarnessToolContext(
-  params: ResolveWorkspaceToolContextParams,
+  params: ResolveWorkspaceToolContextParams & { agentToolNames?: readonly string[] },
 ): Promise<ResolvedSessionHarnessToolContext> {
   await loadForSession(params.sessionId, params.sessionDir);
   const shellCollabActive = getShellCollabState(params.sessionId)?.active === true;
 
   if (!shellCollabActive) {
-    const wsCtx = await resolveWorkspaceToolContext(params);
+    // 未选角色沿用默认工具集。自定义角色的空数组表示只对话。
+    const { agentToolNames, ...workspaceParams } = params;
+    const allowMcp = !agentToolNames || agentToolNames.some(name => name.startsWith('mcp_'));
+    if (!allowMcp) workspaceParams.mcpManager = undefined;
+    const wsCtx = await resolveWorkspaceToolContext(workspaceParams);
+    const toolDefs = agentToolNames ? filterToolsByNames(wsCtx.toolDefs, agentToolNames) : wsCtx.toolDefs;
     return {
       ...wsCtx,
+      toolDefs,
       shellCollabActive: false,
-      enableAgentTask: true,
-      mcpRuntimeContext: buildMcpRuntimeContext(
-        params.mcpManager,
-        wsCtx.toolDefs,
-      ),
+      enableAgentTask: !agentToolNames || agentToolNames.includes('task'),
+      mcpRuntimeContext: buildMcpRuntimeContext(workspaceParams.mcpManager, toolDefs),
     };
   }
 

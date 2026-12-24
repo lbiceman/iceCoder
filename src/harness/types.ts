@@ -17,6 +17,8 @@ import type { CompletionReason, CompletionStatus } from './completion-state.js';
 export interface ContextAssemblyConfig {
   /** 系统提示词（静态部分，可缓存） */
   systemPrompt: string;
+  /** 主会话可切换角色时按本轮配置刷新前缀。默认保留调用方传入的历史提示词。 */
+  refreshPromptOnResume?: boolean;
   /** 可用工具定义 */
   tools: ToolDefinition[];
   /** 可选：固定工作语言时注入动态层；留空则不由系统指定语种 */
@@ -25,6 +27,7 @@ export interface ContextAssemblyConfig {
   environment?: Record<string, string>;
   /** 持久化记忆提示词（由 loadMemoryPrompt 生成，包含记忆指令 + MEMORY.md 内容） */
   memoryPrompt?: string;
+  memoryPolicy?: import('../agents/agent-profile.js').AgentMemoryPolicy;
   /** 额外记忆片段（向后兼容） */
   memories?: string[];
   /** 用户偏好 */
@@ -205,6 +208,11 @@ export interface HarnessConfig {
   workspaceLock?: { lockedRoot?: string; referenceReads: string[] };
   /** 不召回、不提取长期记忆，不写会话笔记（子 Agent）。 */
   memoryDisabled?: boolean;
+  /** Read recalled evidence without running automatic long-term extraction. */
+  memoryReadOnly?: boolean;
+  /** The user's own words, before skills and file references expand. */
+  memoryUserText?: string;
+  onMemoryNotice?: (notice: string) => void;
   /**
    * 定时任务：不跑收尾硬状态门禁（失败写入、未决操作、缺回执等）。
    * 回合按模型自己的回复结束；任务成败另由回复正文判断。
@@ -296,6 +304,8 @@ export interface HarnessStepEvent {
   totalTokenUsage?: TokenUsageTotals;
   /** 记忆子状态（仅 type === 'memory_event'） */
   memoryKind?: MemoryStepKind;
+  /** 恢复来源独立于本地化的展示文案。 */
+  memorySource?: 'session-notes' | 'checkpoint';
   /** 给用户看的短说明（气泡） */
   memoryDetail?: string;
 }

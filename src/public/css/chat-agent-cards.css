@@ -271,15 +271,9 @@
 
 .agent-drawer {
   position: fixed;
-  inset: 0;
+  inset: var(--window-caption-height) 0 0;
   z-index: 900;
-}
-/* 自绘标题栏高 30px。抽屉从它下面开始，并裁掉向上溢出的阴影，避免糊到标题栏上。 */
-html.ice-window-chrome .agent-drawer {
-  top: 30px;
-  bottom: auto;
-  height: calc(100% - 30px);
-  overflow: hidden;
+  overflow: clip;
 }
 .agent-drawer[hidden] { display: none; }
 .agent-drawer__backdrop {

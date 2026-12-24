@@ -90,6 +90,8 @@ const TAGS_JACCARD_THRESHOLD = 0.2;
  */
 /** 召回选项 */
 export interface RecallOptions {
+  /** Harness confirms the final evidence set after the provider accepts the request. */
+  deferAccounting?: boolean;
   /** 粗召回降低过滤阈值，仍需有相关性证据。 */
   relaxed?: boolean;
   /** 当前工作区；用于丢掉明确属于其它项目的 project/feedback */
@@ -359,7 +361,7 @@ export async function recallRelevantMemories(
           selectedFacts = [...selectedFacts, ...expandedFacts].slice(0, FACT_SELECTION_LIMIT);
         }
         // 异步更新召回计数（不阻塞返回）
-        updateRecallMetadata(allSelected).catch(() => {});
+        if (!options?.deferAccounting) updateRecallMetadata(allSelected).catch(() => {});
         return {
           memories: allSelected,
           facts: selectedFacts,
@@ -393,7 +395,7 @@ export async function recallRelevantMemories(
   const allFallback = [...fallbackResults, ...fallbackExpanded].slice(0, maxResults);
   const fallbackFacts = await extractFactsFromSelected(query, allFallback, factIndex);
   // 异步更新召回计数
-  updateRecallMetadata(allFallback).catch(() => {});
+  if (!options?.deferAccounting) updateRecallMetadata(allFallback).catch(() => {});
   return {
     memories: allFallback,
     facts: fallbackFacts,
@@ -1139,7 +1141,7 @@ async function flushRecallMetadata(): Promise<void> {
 }
 
 /** 记录召回计数到内存（不立即写文件） */
-function updateRecallMetadata(memories: MemoryHeader[]): Promise<void> {
+export function updateRecallMetadata(memories: MemoryHeader[]): Promise<void> {
   const now = new Date().toISOString();
   for (const mem of memories) {
     const existing = pendingUpdates.get(mem.filePath);

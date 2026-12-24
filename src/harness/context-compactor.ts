@@ -24,6 +24,8 @@
  * 最近消息保留使用 token 预算（≥10K token, ≥5 条消息, ≤40K token）。
  */
 
+import { readNotesVersion } from './notes-coverage.js';
+import { taskConstraints } from './task-constraints.js';
 import { buildRecoveryMessage, truncateForRecovery } from './compaction-recovery.js';
 import type { ToolDefinition, ToolResultMeta, UnifiedMessage } from '../llm/types.js';
 import { userRequestText, splitDynamicContextUserMessage, isRuntimeRecoveryMessage } from './harness-message-utils.js';
@@ -208,6 +210,8 @@ class MessageTokenCache {
 
 /** 压缩判定时可选的双轨占用输入 */
 export interface CompactionUsageOptions {
+  contextTokens?: number;
+  growth?: number;
   lastApiPromptTokens?: number;
   tools?: ToolDefinition[];
   /** 调用方已经算好的占用，避免同一轮重复估算。 */
@@ -288,6 +292,7 @@ function splitKeepingTaskAnchor(
   contentStart: number,
   splitAt: number,
 ): { droppedMessages: UnifiedMessage[]; recentMessages: UnifiedMessage[] } {
+  const constraints = taskConstraints(messages, readCompactionContextWindowTokens());
   const anchors = new Set<number>();
   let real = 0;
   let haveTask = false;
@@ -302,7 +307,7 @@ function splitKeepingTaskAnchor(
         haveTask = true;
       }
     }
-    if (shouldPreserveMessageOnCompaction(msg)) anchors.add(i);
+    if (shouldPreserveMessageOnCompaction(msg) || constraints.has(msg)) anchors.add(i);
   }
   const droppedMessages: UnifiedMessage[] = [];
   const recentMessages: UnifiedMessage[] = [];
@@ -405,6 +410,7 @@ export class ContextCompactor {
       messages,
       tools: options?.tools,
       lastApiPromptTokens: options?.lastApiPromptTokens,
+      contextTokens: options?.contextTokens,
     }).effectiveUsed;
   }
 
@@ -420,7 +426,8 @@ export class ContextCompactor {
     if (!this.canMicroCompact()) return false;
     const ctxWindow = this.resolveContextWindow(options);
     const effectiveUsed = this.resolveEffectiveUsed(messages, options);
-    return effectiveUsed >= resolveMicroCompactionLine(ctxWindow, options?.outputReserveTokens);
+    const headroom = Math.min(Math.max(0, options?.growth ?? 0), Math.floor(ctxWindow * 0.07));
+    return effectiveUsed + headroom >= resolveMicroCompactionLine(ctxWindow, options?.outputReserveTokens);
   }
 
   /**
@@ -591,8 +598,9 @@ export class ContextCompactor {
       msg.role === 'user' && !msg.alsoNote && (userRequestText(msg).trim() || Array.isArray(msg.content)));
     // A provider rejection can cut through the middle of a long task. Never discard an
     // explicit correction or a pinned instruction just because it falls outside the tail.
+    const constraints = taskConstraints(working, readCompactionContextWindowTokens());
     const pinned = working.slice(contentStart).filter(msg =>
-      !anchorMessages.includes(msg) && (msg === latest ||
+      !anchorMessages.includes(msg) && (msg === latest || constraints.has(msg) ||
         (msg.role === 'user' && shouldPreserveMessageOnCompaction(msg)) || msg.role === 'system'));
 
     let recent = working.slice(Math.max(contentStart, working.length - maxRecent));
@@ -680,19 +688,19 @@ export class ContextCompactor {
 
     if (droppedMessages.length === 0) return this.finalizeCompacted(compacted);
 
-    const { text: notesBody } = truncateSessionNotesForCompact(sessionNotes, undefined, this.config.sessionId);
-
-    // 用会话记忆作为摘要（替代 LLM 调用）；过长会话笔记截断以免占满预算（D）
+    // Reuse notes only for a verified prefix. A legacy/changed transcript is
+    // treated as uncovered. Never silently replace newer turns with an old note.
+    const version = readNotesVersion(sessionNotes, undefined, preCompactMessages)!;
+    const prior = new Set(preCompactMessages.slice(0, version.covered));
+    const delta = droppedMessages.filter(m => !prior.has(m));
+    const notes = truncateSessionNotesForCompact(version.body, undefined, this.config.sessionId).text;
     const summaryContent = [
       '<context-summary>',
-      'This session is being continued from a previous conversation. Session notes below are the authoritative source for current session state.',
-      '',
       '## Precedence rules',
-      '1. Current conversation > Session notes > Long-term memory',
-      '2. If session notes contradict long-term memory, trust session notes',
-      '3. If you detect a contradiction that matters, mention it to the user',
-      '',
-      limitSummary(notesBody),
+      'Current conversation > Session notes > Long-term memory',
+      'Session notes are historical. Prefer newer changes and runtime evidence.',
+      limitSummary(notes, delta.length ? 0.05 : 0.12),
+      ...(delta.length ? ['Subsequent or uncovered history:', limitSummary(this.extractStructuralSummary(delta), 0.07)] : []),
       '</context-summary>',
     ].join('\n');
 
@@ -756,7 +764,8 @@ export class ContextCompactor {
       if (typeof msg.content !== 'string' || !msg.content.trim()) continue;
       if (name === 'read_file' && key && !seen.has(key)) {
         seen.add(key);
-        if (retained.has(msg.toolCallId) || /^(?:Tool execution error|工具执行错误|\[failed\])/i.test(msg.content)) continue;
+        if (msg.toolResultMeta?.strategy === 'omitted' || retained.has(msg.toolCallId)
+          || /^(?:Tool execution error|工具执行错误|\[failed\])/i.test(msg.content)) continue;
         const entry = ['### ' + path, '```', toolResultViewText(msg), '```'].join('\n');
         // Oversized reads must not block smaller, independent files.
         if (fits(entry)) entries.push(entry);
@@ -807,6 +816,7 @@ export class ContextCompactor {
     sessionNotes?: string,
     runOptions?: CompactRunOptions,
   ): Promise<UnifiedMessage[]> {
+    if (sessionNotes) return this.compactWithSessionMemory(messages, sessionNotes, runOptions);
     const preCompactMessages = messages.slice();
     const beforeTokens = estimateTokens(messages);
     const beforeMessages = messages.length;
@@ -832,15 +842,9 @@ export class ContextCompactor {
     // 第四层：结构化摘要
     const structuralSummary = limitSummary(this.extractStructuralSummary(droppedMessages));
 
-    // 第五层：优先使用会话记忆，否则 LLM 精炼
-    let finalSummary: string;
-    if (sessionNotes) {
-      finalSummary = truncateSessionNotesForCompact(sessionNotes, undefined, this.config.sessionId).text;
-    } else if (this.config.enableLLMSummary && chatFn) {
-      finalSummary = await this.llmSummarize(structuralSummary, droppedMessages, chatFn);
-    } else {
-      finalSummary = structuralSummary;
-    }
+    const finalSummary = this.config.enableLLMSummary && chatFn
+      ? await this.llmSummarize(structuralSummary, droppedMessages, chatFn)
+      : structuralSummary;
 
     const summaryMsg = {
       role: 'user' as const,

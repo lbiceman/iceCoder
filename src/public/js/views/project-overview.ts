@@ -1,6 +1,6 @@
 import { getLocale } from '../i18n.ts';
 
-interface SessionEntry { id:string; title:string; updatedAt:number; messageCount?:number }
+interface SessionEntry { id:string; title:string; updatedAt:number; lastActivityAt?:number; messageCount?:number }
 interface SessionSource {
   getSessions(): SessionEntry[];
   getSessionWorkspace(id:string): string;
@@ -26,49 +26,110 @@ function summary(id:string, key:string) {
 
 export function invalidateProjectOverview() { cached = undefined; }
 
+function projectName(value: string) {
+  return value.split(/[\\/]/).filter(Boolean).pop() || value;
+}
+
+function sessionTime(when: number, en: boolean) {
+  if (!when) return '';
+  const date = new Date(when);
+  const today = new Date();
+  if (date.toDateString() === today.toDateString()) {
+    return date.toLocaleTimeString(en ? 'en-GB' : 'zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false});
+  }
+  return date.toLocaleDateString(en ? 'en-US' : 'zh-CN', {
+    month: 'short', day:'numeric', year: date.getFullYear() === today.getFullYear() ? undefined : 'numeric',
+  });
+}
+
+const versions = new WeakMap<HTMLElement, string>();
+
 export function updateProjectOverview(root:HTMLElement, store: SessionSource,
     compactPath:(value:string)=>string, open:(id:string)=>void) {
   const active = store.getActiveSessionId();
   const en = getLocale() === 'en';
   const workspace = store.getSessionWorkspace?.(active) || '';
+  const heading = root.querySelector<HTMLElement>('.chat-welcome-title');
+  if (heading) {
+    heading.textContent = projectName(workspace) || (en ? 'Workspace' : '工作区');
+    heading.title = workspace;
+  }
   const current = root.querySelector<HTMLButtonElement>('.ice-current-project');
   if (current) {
-    current.hidden = !workspace;
-    current.title = workspace;
-    const name = document.createElement('strong');
-    name.textContent = workspace.split(/[\\/]/).filter(Boolean).pop() || workspace;
-    current.replaceChildren(name);
-    const info = document.createElement('span');
-    current.append(info);
-    if (active && workspace) void summary(active, JSON.stringify([active, workspace])).then(data => {
-      if (!data || active !== store.getActiveSessionId() || !current.contains(info)) return;
-      const count = en ? data.changed + (data.changed === 1 ? ' change' : ' changes') : data.changed + ' 个文件有改动';
-      info.textContent = data.branch + ' · ' + (data.changed ? count : en ? 'Clean' : '工作区干净');
+    const key = JSON.stringify([active, workspace]);
+    const branch = current.querySelector<HTMLElement>('.ice-branch');
+    const changes = current.querySelector<HTMLElement>('.ice-changes');
+    const review = en ? 'Review changes' : '审查改动';
+    if (versions.get(current) !== key) {
+      versions.set(current, key);
+      current.hidden = !workspace;
+      delete current.dataset.workspaceTool;
+      branch.hidden = true;
+      branch.querySelector('bdi').textContent = '';
+      changes.textContent = review;
+      current.title = review;
+      current.ariaLabel = review;
+    }
+    if (active && workspace) void summary(active, key).then(data => {
+      if (versions.get(current) !== key || active !== store.getActiveSessionId()) return;
+      branch.hidden = !data;
+      branch.querySelector('bdi').textContent = data?.branch || '';
+      if (!data) {
+        current.dataset.workspaceTool = 'files';
+        changes.textContent = compactPath(workspace);
+        current.title = workspace;
+        current.ariaLabel = (en ? 'Browse files' : '浏览文件') + ' · ' + workspace;
+        return;
+      }
+      delete current.dataset.workspaceTool;
+      const count = data?.changed || 0;
+      changes.textContent = !count ? (en ? 'Clean' : '工作区干净')
+        : en ? count + (count === 1 ? ' change' : ' changes') : count + ' 个文件有改动';
+      current.title = [review, data.branch].join(' · ');
+      current.ariaLabel = current.title + ' · ' + changes.textContent;
     });
   }
+
   const recent = root.querySelector<HTMLElement>('.ice-recent');
   if (!recent || !store.getSessions) return;
   const labels: Record<string,string> = en
     ? {running:'Running', error:'Needs attention', done:'Completed'}
     : {running:'执行中', error:'待处理', done:'已完成'};
-  const sessions = store.getSessions().filter(s => s.id !== active && s.messageCount)
-    .map(s => ({...s, phase:store.getRunPhase?.(s.id) || ''}))
-    .sort((a,b) => Number(b.phase === 'running' || b.phase === 'error')
-      - Number(a.phase === 'running' || a.phase === 'error') || b.updatedAt - a.updatedAt).slice(0,4);
+  const sessions = store.getSessions().filter(s => s.id !== active)
+    .map(s => {
+      const phase = store.getRunPhase?.(s.id) || '';
+      const project = store.getSessionWorkspace?.(s.id) || '';
+      const time = s.lastActivityAt ?? (s.messageCount ? s.updatedAt : 0);
+      const priority = phase === 'running' || phase === 'error' ? 2 : project === workspace ? 1 : 0;
+      return { id:s.id, title:s.title, time, project, phase, priority };
+    })
+    .filter(s => s.time || s.phase === 'running' || s.phase === 'error')
+    .sort((a,b) => b.priority - a.priority || b.time - a.time).slice(0,3);
+  const version = JSON.stringify([workspace, en, sessions]);
+  if (versions.get(recent) === version) return;
+  versions.set(recent,version);
   recent.hidden = !sessions.length;
-  const label = document.createElement('h2');
-  label.className = 'chat-welcome-section-title';
-  label.textContent = en ? 'Continue working' : '继续上次的工作';
-  recent.replaceChildren(label);
+  root.querySelector<HTMLElement>('.ice-history-head h2').hidden = !sessions.length;
+  recent.replaceChildren();
   for (const session of sessions) {
     const item = document.createElement('button');
     item.type = 'button';
+    item.dataset.phase = session.phase;
     const name = document.createElement('span');
+    name.className = 'ice-session-name';
     name.textContent = session.title;
-    const project = document.createElement('span');
-    project.textContent = [labels[session.phase], compactPath(store.getSessionWorkspace(session.id))].filter(Boolean).join(' · ');
-    item.title = session.title + ' · ' + project.textContent;
-    item.append(name, project);
+    item.append(name);
+    if (session.project && session.project !== workspace) {
+      const project = document.createElement('span');
+      project.className = 'ice-session-project';
+      project.textContent = projectName(session.project);
+      item.append(project);
+    }
+    const status = document.createElement('span');
+    status.className = 'ice-session-status';
+    status.textContent = labels[session.phase] || sessionTime(session.time,en);
+    item.title = [session.title, compactPath(session.project), session.time && new Date(session.time).toLocaleString()].filter(Boolean).join(' · ');
+    item.append(status);
     item.addEventListener('click', () => open(session.id));
     recent.append(item);
   }

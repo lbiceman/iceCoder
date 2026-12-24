@@ -1,7 +1,8 @@
+import { invalidateChangedReads } from './file-read-freshness.js';
 import { isMemoryPrompt, memoryPromptBudget, trimMemoryPrompts } from './memory-prompt-budget.js';
 import { isRuntimeRecoveryMessage, userRequestText } from './harness-message-utils.js';
 import type { ToolDefinition, UnifiedMessage } from '../llm/types.js';
-import { resolveCompactionUsage } from '../llm/token-estimator.js';
+import { estimateStringTokens, resolveCompactionUsage } from '../llm/token-estimator.js';
 import type { CompactRunOptions, ContextCompactor } from './context-compactor.js';
 import type { CompactionUsageOptions } from './context-compactor.js';
 import { resolveMicroCompactionLine } from './context-compactor.js';
@@ -47,6 +48,7 @@ export interface MaybeCompactArgs {
   state?: HarnessRunState;
   /** 上一轮 API 报告的 prompt_tokens */
   lastApiPromptTokens?: number;
+  stableContext?: string;
   tools?: ToolDefinition[];
 }
 
@@ -74,6 +76,7 @@ function applyProactiveForkIfNeeded(
     messages,
     tools,
     lastApiPromptTokens: usageOptions.lastApiPromptTokens ?? 0,
+    contextTokens: usageOptions.contextTokens,
   });
   if (usage.effectiveUsed < proactiveLine) return false;
 
@@ -137,7 +140,9 @@ export async function maybeCompact(
   deps.contextCompactor.resetMicroCompactRound();
 
   const contextWindowTokens = readEffectiveContextWindowTokens();
+  const contextTokens = args.stableContext ? estimateStringTokens(args.stableContext) : 0;
   const usageOptions: CompactionUsageOptions = {
+    contextTokens,
     ...buildUsageOptions(args),
     contextWindowTokens,
     outputReserveTokens: deps.agentMaxOutputTokens,
@@ -147,7 +152,17 @@ export async function maybeCompact(
   usageOptions.usage = usage;
 
   const needsHard = deps.contextCompactor.needsCompaction(messages, usageOptions);
+  // A sudden large tool response can consume the next turn's entire margin.
+  // Anticipate only cheap collection here, never an extra summary call.
+  usageOptions.growth = state?.lastSentEstimatedTokens
+    ? Math.max(0, usage.localEstimate + usage.toolsOverhead - state.lastSentEstimatedTokens) : 0;
   const needsMicro = deps.contextCompactor.needsMicroCompaction(messages, usageOptions);
+  // Avoid summarizing the same pinned input repeatedly. fitRequestWindow always
+  // enforces the final wire limit even when no historical content can be removed.
+  if (state?.lastCompactSize != null && state.lastCompactRound != null
+    && state.turnCount - state.lastCompactRound <= 2
+    && usage.effectiveUsed <= state.lastCompactSize + Math.max(256, contextWindowTokens * 0.02)
+    && usage.effectiveUsed < contextWindowTokens * PROACTIVE_FORK_RATIO) return;
 
   if (!needsHard && !needsMicro) return;
 
@@ -172,7 +187,7 @@ export async function maybeCompact(
       deps.runtimeTelemetry?.recordToolResultClear(lightClear);
     }
 
-    const afterUsage = resolveCompactionUsage({ messages, tools, lastApiPromptTokens: 0 });
+    const afterUsage = resolveCompactionUsage({ messages, tools, contextTokens, lastApiPromptTokens: 0 });
     const afterTok = deps.contextCompactor.getEstimatedTokens(messages);
     console.log(
       `[harness] 微压缩: ${before} → ${messages.length} 条消息 `
@@ -211,6 +226,7 @@ export async function maybeCompact(
   }
 
   // 压缩前提取最近文件内容（压缩后会丢失）
+  if (deps.workspaceRoot) await invalidateChangedReads(messages, deps.workspaceRoot);
   const history = messages.slice();
   const runtimeRecoveryContext = state
     ? deps.contextCompactor.buildRuntimeRecoveryContext(
@@ -277,7 +293,7 @@ export async function maybeCompact(
   const guide = deps.contextCompactor.buildRecoveryPrompt(recentUserMsgs, !!sessionNotes);
   const target = Math.min(Math.floor(contextWindowTokens * 0.68),
     resolveMicroCompactionLine(contextWindowTokens, deps.agentMaxOutputTokens));
-  const projected = resolveCompactionUsage({ messages: [...messages, guide], tools });
+  const projected = resolveCompactionUsage({ messages: [...messages, guide], tools, contextTokens });
   const reinject = Math.min(deps.contextCompactor.getConfig().maxReinjectTokens, target - projected.effectiveUsed);
 
   // 4. Only add useful reads missing from the retained suffix.
@@ -303,10 +319,14 @@ export async function maybeCompact(
   await resilienceSaveCheckpoint(deps, 'compaction', state);
 
   const afterHardUsage = resolveCompactionUsage({
-    messages,
+    messages, contextTokens,
     tools,
     lastApiPromptTokens: 0,
   });
+  if (state) {
+    state.lastCompactSize = afterHardUsage.effectiveUsed;
+    state.lastCompactRound = state.turnCount;
+  }
   const microLine = resolveMicroCompactionLine(readEffectiveContextWindowTokens(), deps.agentMaxOutputTokens);
   if (afterHardUsage.effectiveUsed < microLine) {
     scheduleEmergencyCompactRefund(state);
@@ -319,7 +339,7 @@ export async function maybeCompact(
     state,
     tools,
     logger,
-    { tools, lastApiPromptTokens: 0 },
+    { tools, contextTokens, lastApiPromptTokens: 0 },
     onStep,
   );
 }

@@ -28,7 +28,7 @@ import {
 } from './interactive-shell-prompt-detect.js';
 
 /**
- * Windows ConPTY 的 `kill()` 会 fork `conpty_console_list_agent` 枚举控制台进程；我们随后用
+ * Windows ConPTY 的 `kill()` 会 fork `conpty_console_list_agent` 枚举控制台进程；我们先用
  * taskkill /T 杀整棵树，agent 启动时 shell 往往已退出 → `AttachConsole failed` 崩溃刷屏，
  * 且 5s 超时后会对可能已被复用的 PID 调 process.kill。进程树由 killWindowsProcessTree 负责，这里关掉枚举。
  * 依赖 node-pty 私有字段，字段不存在时不做任何事。
@@ -186,7 +186,7 @@ function sleep(ms: number): Promise<void> {
 }
 
 export interface InteractiveShellManagerOptions {
-  logDir?: string;
+  logDir?: string | false;
   promptPatterns?: PromptPattern[];
   promptTailBytes?: number;
 }
@@ -241,7 +241,7 @@ export class InteractiveShellManager {
   private workDir: string;
   readonly sessionId: string;
   /** 日志根目录；默认 `<workDir>/data/sessions/<sid>/ish` */
-  private readonly logDir: string;
+  private readonly logDir: string | false;
   private readonly promptPatterns: PromptPattern[];
   private readonly promptTailBytes: number;
 
@@ -684,6 +684,7 @@ export class InteractiveShellManager {
   }
 
   private openLogStream(taskId: string): { stream: WriteStream | null; logPath: string | null } {
+    if (!this.logDir) return { stream: null, logPath: null };
     try {
       mkdirSync(this.logDir, { recursive: true });
       const logPath = path.join(this.logDir, `${taskId}.log`);
@@ -723,15 +724,18 @@ export class InteractiveShellManager {
   private killPty(task: InteractiveShellTask): void {
     const p = task.pty;
     const rootPid = task.rootPid ?? p?.pid ?? null;
-    if (p) {
+    const release = () => {
       try {
-        p.kill();
+        p?.kill();
       } catch {
-        /* ignore */
+        /* PTY already closed after child exit */
       }
-    }
+    };
     if (process.platform === 'win32' && rootPid != null && rootPid > 0) {
-      killWindowsProcessTree(rootPid);
+      // Closing ConPTY first can orphan a running dev server before taskkill sees the tree.
+      killWindowsProcessTree(rootPid, release);
+    } else {
+      release();
     }
   }
 

@@ -87,6 +87,9 @@ function relevance<T>(doc: Document<T>, intent: SearchIntent, idf: Map<string, n
   }
   let coveredSubjects = 0;
   for (const group of nouns) {
+    // “构建详情”“流水线信息”里资源才是目标，通用修饰语不能让无关的元数据工具胜出。
+    if (group[0] === 'metadata' && nouns.length > 1
+        && !['metadata', 'stat', '元数据', '属性'].some(query.matches)) continue;
     const direct = named.has(group);
     const detail = described.has(group);
     const weight = direct ? 10 : alternate?.has(group) ? 8 : detail ? 5 : schema?.has(group) ? 3 : 0;

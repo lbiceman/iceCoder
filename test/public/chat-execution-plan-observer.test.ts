@@ -1690,7 +1690,7 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
     await page.close();
   });
 
-  it('点击变更文件名会请求在文件夹中定位', async () => {
+  it('变更文件名打开工作区，定位按钮单独请求在文件夹中定位', async () => {
     const page = await loadPanel();
     const result = await page.evaluate(async (plan) => {
       const panel = (window as any).ChatExecutionPlan;
@@ -1715,11 +1715,14 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
       panel.setPlan(plan);
       panel.refreshSnapshotTimeline();
       await new Promise((r) => setTimeout(r, 50));
-      const btn = document.querySelector('.etl-snapshot-file-name') as HTMLButtonElement;
+      const file = document.querySelector('.etl-snapshot-file-name') as HTMLButtonElement;
+      const btn = document.querySelector('.etl-snapshot-file-reveal') as HTMLButtonElement;
       btn.click();
       await new Promise((r) => setTimeout(r, 20));
       const openCall = calls.find((c) => c.url.includes('/open-file'));
       return {
+        workspacePath: file.dataset.workspaceFile,
+        workspaceSession: file.dataset.sessionId,
         tag: btn && btn.tagName,
         label: btn && btn.getAttribute('aria-label'),
         openUrl: openCall && openCall.url,
@@ -1729,6 +1732,8 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
     }, makePlan());
 
     expect(result.tag).toBe('BUTTON');
+    expect(result.workspacePath).toBe('src/foo/bar.ts');
+    expect(result.workspaceSession).toBe('sess-open');
     expect(result.label).toBe('在文件夹中定位 src/foo/bar.ts');
     expect(result.openUrl).toBe('/api/sessions/sess-open/open-file');
     expect(result.method).toBe('POST');

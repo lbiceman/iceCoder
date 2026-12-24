@@ -43,7 +43,8 @@ body.etl-panel-open .page-container {
   transition: padding-right var(--transition);
 }
 
-body.etl-pet-hidden-by-panel #agent-status-bar {
+/* Desktop panes reserve their own width. Only the mobile sheet covers chat. */
+html[data-shell="mobile"] body.etl-pet-hidden-by-panel #agent-status-bar {
   display: none;
 }
 
@@ -1543,7 +1544,7 @@ body.etl-splitter-dragging * {
 
 .etl-mbackdrop {
   position: fixed;
-  inset: 0;
+  inset: var(--window-caption-height) 0 0;
   z-index: 96;
   background: rgba(0, 0, 0, 0.42);
   opacity: 0;
@@ -1569,7 +1570,7 @@ body.etl-splitter-dragging * {
   /* Give nested flex panes a definite block size, including mobile keyboards. */
   height: 78vh;
   height: 78dvh;
-  max-height: 100%;
+  max-height: calc(100% - var(--window-caption-height));
   background-color: var(--surface-panel);
   border-top: 1px solid var(--border-color);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
@@ -1786,6 +1787,16 @@ body.etl-splitter-dragging * {
   color: var(--text-muted);
   font-variant-numeric: tabular-nums;
 }
+
+.etl-snapshot-file-reveal {
+  flex: none;
+  background: none;
+  border: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.etl-snapshot-file-reveal:hover { color: var(--accent); }
 
 .etl-snapshot-file-name {
   appearance: none;

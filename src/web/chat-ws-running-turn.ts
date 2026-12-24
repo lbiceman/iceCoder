@@ -266,6 +266,7 @@ export function foldStepIntoRunningTurn(sessionId: string, event: any): void {
 
   switch (event.type) {
     case 'stream_retry_discard':
+      t.petState = 'recovering';
       t.streamingText = '';
       t.streamingReasoningText = '';
       break;
@@ -299,6 +300,8 @@ export function foldStepIntoRunningTurn(sessionId: string, event: any): void {
       }
       break;
     case 'tool_result':
+      t.petState = event.toolOutcome === 'policy_block' ? 'cancelling' : event.toolSuccess === false ? 'error' : 'running';
+      t.petBubble = event.toolError || event.content || '';
       if (event.toolName) {
         for (let i = t.toolTimeline.length - 1; i >= 0; i--) {
           const row = t.toolTimeline[i];
@@ -325,6 +328,12 @@ export function foldStepIntoRunningTurn(sessionId: string, event: any): void {
         }
       }
       break;
+    case 'tool_confirm':
+    case 'tool_denied':
+    case 'compaction':
+      t.petState = event.type === 'tool_confirm' ? 'tool_confirm' : event.type === 'compaction' ? 'restoring' : 'error';
+      t.petBubble = event.content || '';
+      break;
     case 'tool_progress':
       if (typeof event.content === 'string') {
         t.petBubble = event.content;
@@ -339,7 +348,7 @@ export function foldStepIntoRunningTurn(sessionId: string, event: any): void {
           || (typeof event.memoryDetail === 'string' && event.memoryDetail.includes('记忆并入'))) {
           t.petState = 'memory';
         } else if (mk === 'recall_empty') {
-          t.petState = 'cancelling';
+          t.petState = 'memory';
         } else if (mk === 'session_hydrate') {
           t.petState = 'restoring';
         } else if (mk === 'recall_skipped') {
@@ -351,7 +360,16 @@ export function foldStepIntoRunningTurn(sessionId: string, event: any): void {
         }
       }
       break;
+    case 'execution_plan_init':
+    case 'execution_plan_update':
     case 'execution_plan_clear':
+      if (event.type === 'execution_plan_init') t.petState = 'planning';
+      if (event.type === 'execution_plan_update') {
+        const patch = event.patch?.stepPatches?.[0];
+        if (patch?.status === 'failed') t.petState = 'error';
+        else if (patch?.status === 'running' && t.petState !== 'tool_calling') t.petState = 'executing';
+        else if (event.patch?.progress === 100) t.petState = 'clap';
+      }
       t.planEvents.push({ ...event });
       if (t.planEvents.length > 200) {
         t.planEvents.splice(0, t.planEvents.length - 200);
@@ -362,7 +380,14 @@ export function foldStepIntoRunningTurn(sessionId: string, event: any): void {
         t.petState = 'user_checkpoint';
         t.petBubble = '已暂停，需要你介入啦';
         t.petStatusText = '已暂停，需要你介入啦';
-      } else if (event.stopReason === 'model_done') {
+      } else if (event.stopReason === 'task_recovery') {
+        t.petState = 'recovering';
+      } else if (event.stopReason === 'user_abort') {
+        t.petState = 'cancelling';
+      } else if (event.completionStatus === 'failed' || event.completionReason === 'verification_failed' || event.stopReason === 'error') {
+        t.petState = 'error';
+        t.petBubble = event.content || '';
+      } else if (event.stopReason === 'model_done' && !['paused','completed_unverified'].includes(event.completionStatus)) {
         t.petState = 'clap';
         t.petBubble = '已完成';
         t.petStatusText = '已完成';

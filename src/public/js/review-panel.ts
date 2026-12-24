@@ -1,4 +1,4 @@
-import { tr, el, current, button } from './review-ui.ts';
+import { tr, el, current, button, showWorkspace } from './review-ui.ts';
 import { createDeliveryPanel } from './review-delivery.ts';
 import { invalidateProjectOverview } from './views/project-overview.ts';
 import { createChangesPanel, type Status } from './review-changes.ts';
@@ -12,16 +12,25 @@ type TreeList = {
 type Insights = {
   tokens: Record<string, number>; messages: number; saved: number;
   lastCompact?: { before: number; after: number };
+  request?: {
+    window: number; input: number; output: number; removed: number; toolCost: number;
+    memoryTokens: number; memoryOmitted: boolean; memories: Insights['memories'];
+  };
   memories: { filename: string; method: string; freshness: string; confidence?: number }[];
 };
 
+import type { ReviewSection, TabHost, TabView } from './workspace-types.ts';
 import type { Delivery } from '../../types/github-delivery.ts';
 
-export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'preview' = 'git') {
-  if (document.querySelector('dialog.ice-review[open]')) return;
-  const id = current();
+export function openReview(tab: ReviewSection | 'preview' = 'git') {
+  return showWorkspace(tab);
+}
+
+export function mountReview(host: TabHost): TabView {
+  const id = host.session;
   const base = '/api/sessions/' + encodeURIComponent(id);
-  const dialog = el('dialog', 'ice-review');
+  let tab: ReviewSection;
+  const panel = el('section', 'ice-review workspace-review');
   const head = el('header', 'ir-top');
   const area = el('div', 'ir-content');
   const feedback = el('div', 'ir-feedback');
@@ -29,40 +38,26 @@ export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'prev
   const gitTab = button(tr('代码审查', 'Review'), () => load('git'));
   const treesTab = button(tr('工作树', 'Worktrees'), () => load('trees'));
   const prTab = button('PR / CI', () => load('delivery'));
-  const previewTab=button(tr('应用预览','Preview'),()=>load('preview'));
   const contextTab = button(tr('上下文与记忆', 'Context & memory'), () => load('context'));
-  const close = button('×', () => dialog.close(), 'ir-close');
-  close.ariaLabel = tr('关闭', 'Close');
-  const nav=el('nav','ir-tabs');
-  nav.append(gitTab,treesTab,prTab,previewTab,contextTab);
-  head.append(nav, button(tr('刷新', 'Refresh'), () => load(tab), 'ir-refresh'), close);
-  dialog.append(head, area, feedback);
-  dialog.setAttribute('aria-label', tr('项目工作台', 'Project workbench'));
-  document.body.append(dialog);
+  const nav = el('nav', 'ir-tabs');
+  nav.append(gitTab, treesTab, prTab, contextTab);
+  head.append(nav, button(tr('刷新', 'Refresh'), () => load(tab), 'ir-refresh'));
+  panel.append(head, area, feedback);
+  host.page.append(panel);
   let generation = 0;
   let pending = false;
   const showStatus = createChangesPanel({
-    id, dialog, area, feedback, request, mutate,
+    id, host, area, feedback, request, mutate,
     showTrees: () => load('trees'),
     nextRequest: () => ++generation,
-    isCurrent: ticket => ticket === generation && dialog.open && id === current(),
+    isCurrent: ticket => ticket === generation && host.isOpen() && id === current(),
   });
   const delivery = createDeliveryPanel({
-    id, dialog, area, feedback, pending: () => pending,
+    id, host, area, feedback, pending: () => pending,
     read: signal => request<Delivery>('/review?view=delivery', undefined, signal),
     mutate,
   });
-  let previewUrl='';
-  let compactPreview=false;
-  const checkSession = () => { if (id !== current()) dialog.close(); };
-  window.ChatSessionStore?.onChange(checkSession);
-  dialog.addEventListener('close', () => {
-    delivery.stop();
-    generation++;
-    window.ChatSessionStore?.offChange(checkSession);
-    dialog.remove();
-  });
-  dialog.showModal();
+
 
   async function request<T>(endpoint: string, body?: object, signal?:AbortSignal): Promise<T> {
     if (id !== current()) throw new Error(tr('会话已切换', 'Session changed'));
@@ -84,9 +79,10 @@ export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'prev
       const result = await request<{ session?: { id: string }; committed?: boolean }>('/review', body);
       invalidateProjectOverview();
       onSuccess?.();
-      if (!dialog.open || current() !== id) return;
+      if (!host.isOpen() || current() !== id) return;
+      host.filesChanged();
       if (result.session) {
-        dialog.close();
+        host.close();
         window.ChatSessionStore.fetchSessions(() => {
           if (current() === id) window.ChatPage.openSession(result.session!.id);
         });
@@ -110,7 +106,25 @@ export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'prev
       runtime: tr('系统与运行状态', 'Runtime'),
     };
     const total = Object.values(data.tokens).reduce((sum, n) => sum + n, 0);
-    content.append(el('h2', '', total.toLocaleString() + ' tokens'),
+    const sent = data.request;
+    if (sent) {
+      const number = (n: number) => n.toLocaleString();
+      const usage = el('progress');
+      usage.max = sent.window;
+      usage.value = sent.input;
+      usage.setAttribute('aria-label', tr('输入占用', 'Input usage'));
+      const percent = Math.round(100 * sent.input / sent.window);
+      const row = el('div', 'ir-meter');
+      row.append(el('span', '', tr('预计输入', 'Estimated input')), usage, el('strong', '', percent + '%'));
+      content.append(el('h2', '', tr('最近一次请求', 'Latest request')), row,
+        el('p', '', number(sent.input) + ' / ' + number(sent.window) + ' tokens · ' +
+          tr('输出预留 ', 'Output reserve ') + number(sent.output)),
+        el('p', '', tr('工具定义 ', 'Tool schemas ') + number(sent.toolCost) + ' · ' +
+          tr('记忆 ', 'Memory ') + number(sent.memoryTokens) + ' tokens'));
+      if (sent.removed) content.append(el('p', '', tr('为本次请求临时省略的历史消息数 ', 'History messages omitted for this request ') + sent.removed));
+      if (sent.memoryOmitted) content.append(el('p', '', tr('本次请求空间不足，已省略召回记忆。', 'Recalled memories did not fit this request.')));
+    }
+    content.append(el(sent ? 'h3' : 'h2', '', total.toLocaleString() + ' tokens'),
       el('p', '', tr('已保存的会话估算值，不含下一轮动态注入和工具定义。', 'Estimate for saved messages. Excludes live injections and tool definitions.')));
     for (const [key, label] of Object.entries(labels)) {
       const row = el('div', 'ir-meter');
@@ -123,9 +137,11 @@ export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'prev
     if (data.lastCompact) content.append(el('p', '', tr('最近压缩的核心消息 ', 'Last compaction, core messages ') +
       data.lastCompact.before.toLocaleString() + ' → ' + data.lastCompact.after.toLocaleString() + ' tokens'));
     if (data.saved) content.append(el('p', '', tr('工具输出已节省约 ', 'Tool output savings ≈ ') + data.saved.toLocaleString() + ' tokens'));
-    content.append(el('h3', '', tr('当前上下文中的记忆来源', 'Memory sources in context')));
-    if (!data.memories.length) content.append(el('p', '', tr('暂无召回记录', 'No recalled memories')));
-    for (const m of data.memories) {
+    const memories = sent?.memories ?? data.memories;
+    content.append(el('h3', '', sent ? tr('最近请求中的记忆来源', 'Memory sources in the latest request')
+      : tr('当前上下文中的记忆来源', 'Memory sources in context')));
+    if (!memories.length) content.append(el('p', '', tr('暂无召回记录', 'No recalled memories')));
+    for (const m of memories) {
       const row = el('div', 'ir-memory');
       row.append(el('strong', '', m.filename), el('span', '', [m.method, m.freshness,
         typeof m.confidence === 'number' ? tr('置信度 ', 'Confidence ') + Math.round(m.confidence * 100) + '%' : ''].filter(Boolean).join(' · ')));
@@ -199,51 +215,7 @@ export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'prev
     area.replaceChildren(content);
   }
 
-  function showPreview() {
-    const panel=el('div','ir-preview');
-    const tools=el('form','ir-toolbar');
-    const address=el('input');
-    address.placeholder='http://localhost:5173';
-    address.ariaLabel=tr('本机应用地址','Local app URL');
-    address.type='url';
-    address.value=previewUrl;
-    address.required=true;
-    const frame=el('iframe');
-    frame.title=tr('本地应用预览','Local application preview');
-    frame.referrerPolicy='no-referrer';
-    frame.setAttribute('sandbox','allow-scripts allow-forms');
-    const help=el('p','ir-empty',tr('输入此设备上的本地开发服务地址。仅支持 localhost、127.0.0.1 或 [::1]。','Enter a running local app on this device. Use localhost, 127.0.0.1 or [::1].'));
-    const launch=el('button','',tr('加载','Load'));
-    launch.type='submit';
-    const resize=button('',()=>{compactPreview=!compactPreview;sync();});
-    const sync=()=>{
-      resize.textContent=compactPreview?tr('全宽','Full width'):tr('窄屏 390px','Narrow 390px');
-      frame.classList.toggle('compact',compactPreview);
-    };
-    const navigate=()=>{
-      try {
-        const url=new URL(address.value);
-        if(!['http:','https:'].includes(url.protocol)||!['localhost','127.0.0.1','[::1]'].includes(url.hostname)
-          ||url.username || url.password || url.origin===location.origin) throw new Error();
-        previewUrl=url.href;
-        frame.src=previewUrl;
-        frame.hidden=false;
-        help.hidden=true;
-        feedback.textContent='';
-      } catch {
-        feedback.textContent=tr('请填写另一个端口上的本机 HTTP 或 HTTPS 地址。','Use a local HTTP or HTTPS app on a different port.');
-      }
-    };
-    tools.onsubmit=event=>{event.preventDefault();navigate();};
-    sync();
-    frame.hidden=true;
-    tools.append(address,launch,resize);
-    panel.append(tools,help,frame);
-    area.replaceChildren(panel);
-    if(previewUrl)navigate();
-  }
-
-  async function load(next: typeof tab) {
+  async function load(next: ReviewSection) {
     if (pending) return;
     if (next !== 'delivery') delivery.stop();
     const preserve = next === 'delivery' && !!area.querySelector('.ir-delivery');
@@ -253,14 +225,11 @@ export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'prev
     treesTab.classList.toggle('active', tab === 'trees');
     contextTab.classList.toggle('active', tab === 'context');
     prTab.classList.toggle('active', tab === 'delivery');
-    previewTab.classList.toggle('active',tab==='preview');
     nav.querySelector('button.active')?.scrollIntoView({block:'nearest',inline:'nearest'});
     feedback.textContent = '';
     if (!preserve) area.replaceChildren(el('p', 'ir-empty', tr('正在加载…', 'Loading…')));
     try {
-      if (tab === 'preview') {
-        showPreview();
-      } else if (tab === 'git') {
+      if (tab === 'git') {
         const status = await request<Status>('/review');
         if (ticket === generation) showStatus(status);
       } else if (tab === 'delivery') {
@@ -276,5 +245,19 @@ export function openReview(tab: 'git' | 'context' | 'trees' | 'delivery' | 'prev
       if (ticket === generation) area.replaceChildren(el('p', 'ir-empty', (e as Error).message));
     }
   }
-  void load(tab);
+  return {
+    position: () => ({ section: tab }),
+    refresh() {
+      if (tab && tab !== 'delivery') void load(tab);
+    },
+    activate(target) {
+      const next = target === 'context' || target === 'trees' || target === 'delivery' || target === 'git'
+        ? target : tab || 'git';
+      if (next !== tab) void load(next);
+    },
+    dispose() {
+      generation++;
+      delivery.stop();
+    },
+  };
 }

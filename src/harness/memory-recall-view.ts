@@ -166,7 +166,7 @@ async function buildFileGranularityItems(
       filename: mem.filename,
       mtimeMs: mem.mtimeMs,
       type,
-      description: mem.description || '',
+      description: content.includes(mem.description ?? '') ? '' : mem.description || '',
       age: memoryAge(mem.mtimeMs),
       freshness: decayStatus,
       confidence: mem.confidence,

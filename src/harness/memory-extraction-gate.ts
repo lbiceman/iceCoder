@@ -7,8 +7,9 @@
 
 import type { TaskIntent } from '../types/runtime-snapshot.js';
 import type { CasualExtractionConfig, ExtractionRemoteConfig } from '../memory/file-memory/memory-config.js';
-import { EXTRACTION_SIGNAL_WORDS } from '../memory/file-memory/memory-config.js';
-import { hasExplicitRememberWriteRequest } from '../memory/file-memory/memory-write-pipeline.js';
+import { autoExtractionLimit, EXTRACTION_SIGNAL_WORDS } from '../memory/file-memory/memory-config.js';
+import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
+import { declinesMemoryWrite, hasExplicitRememberWriteRequest } from '../memory/file-memory/memory-write-pipeline.js';
 import { evaluateCasualMemoryExtraction, shouldApplyCasualHarness } from './casual-mode.js';
 
 /** 用户纠正 / 反馈类表述（可升格为 feedback 记忆；突破 ops 门控） */
@@ -66,7 +67,7 @@ export function isUserFeedbackSignal(message: string): boolean {
  */
 export function hasImmediateExtractSignal(message: string): boolean {
   const trimmed = message.trim();
-  if (!trimmed) return false;
+  if (!trimmed || declinesMemoryWrite(trimmed) || isMemoryLookupOnly(trimmed)) return false;
   return hasExplicitRememberWriteRequest(trimmed) || isUserFeedbackSignal(trimmed);
 }
 
@@ -161,7 +162,7 @@ export function evaluateMemoryExtractionGate(input: MemoryExtractionGateInput): 
     return { allow: false, reason: 'empty_message' };
   }
 
-  if (input.sessionSuccessfulExtractCount >= 1 || (input.sessionLongTermWriteCount ?? 0) >= 1) {
+  if (input.sessionSuccessfulExtractCount >= autoExtractionLimit() || (input.sessionLongTermWriteCount ?? 0) >= 1) {
     return { allow: false, reason: 'session_extract_cap' };
   }
 
@@ -172,6 +173,12 @@ export function evaluateMemoryExtractionGate(input: MemoryExtractionGateInput): 
   if (opsTask && !hasImmediate) {
     return { allow: false, reason: 'ops_task' };
   }
+
+  if (declinesMemoryWrite(msg)) return { allow: false, reason: 'user_declined' };
+
+  // Never promote the assistant's own answer to a durable fact, even if the
+  // question contains preference keywords or has enough history for the depth gate.
+  if (isMemoryLookupOnly(msg)) return { allow: false, reason: 'recall_only' };
 
   if (hasImmediate) {
     return {

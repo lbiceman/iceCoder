@@ -25,6 +25,8 @@ import './chat-markdown.ts';
 import './chat-ui.ts';
 import './chat-image-preview.ts';
 import './review-actions.ts';
+import './workspace-references.ts';
+import './workspace-search.ts';
 import './chat-welcome.ts';
 import './chat-dropdown.ts';
 import './chat-commands.ts';

@@ -73,7 +73,7 @@ export function checkReadBeforeEdit(workDir: string, rawPath: string, sessionId?
   if (isSessionOrMemoryNotesPath(workDir, rawPath)) return null;
   if (hasFileBeenRead(workDir, rawPath, sessionId)) return null;
   const rel = normalizeWorkRelPath(workDir, rawPath);
-  return `read-before-edit: read_file "${rel}" in this session before editing. New files: use write_file instead.`;
+  return `read-before-edit: read_file "${rel}" in the current turn before editing. New files: use write_file instead.`;
 }
 
 /** 新 Harness 任务边界：清空该 session + 工作区的已读记录。 */

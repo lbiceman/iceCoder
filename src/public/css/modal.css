@@ -3,7 +3,8 @@
 /* 所有弹框共用遮罩：确认框、信息面板、回滚/删除、图片预览 */
 .modal-overlay {
   position: fixed;
-  inset: 0;
+  inset: var(--window-caption-height) 0 0;
+  overflow: clip;
   z-index: 10000;
   display: flex;
   align-items: center;
@@ -28,7 +29,7 @@
   box-shadow: var(--shadow-md);
   width: 420px;
   max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 48px);
+  max-height: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;

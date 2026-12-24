@@ -220,7 +220,8 @@ describe('#43 dispose 不清掉其他会话注册的长期记忆配额', () => {
     getOrCreateSessionLongTermMemoryWriteCap('audit-43-b').writtenBasenames.add('first.md');
 
     a.dispose();
-    expect(assertLongTermMemoryWriteCapAllowed('/mem/second.md')).toMatch(/session_memory_write_cap/);
+    expect(assertLongTermMemoryWriteCapAllowed('/mem/second.md', 'audit-43-b')).toMatch(/session_memory_write_cap/);
+    expect(assertLongTermMemoryWriteCapAllowed('/mem/second.md', 'audit-43-a')).toBeNull();
 
     b.dispose();
     expect(assertLongTermMemoryWriteCapAllowed('/mem/second.md')).toBeNull();

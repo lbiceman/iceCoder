@@ -35,6 +35,8 @@ import { readEffectiveContextWindowTokens, readCompactionContextWindowTokens, ru
 import { HarnessLogger } from './logger.js';
 import { StopHookManager } from './stop-hooks.js';
 import { TokenBudgetTracker } from './token-budget.js';
+import { sessionContextWriteEpoch } from './session-context-write-gate.js';
+import { isMemoryPrompt } from './memory-prompt-budget.js';
 import { HarnessMemoryIntegration } from './harness-memory.js';
 import { TaskState } from './task-state.js';
 import { RepoContext } from './repo-context.js';
@@ -197,7 +199,9 @@ export class Harness {
       sessionDir: config.sessionDir,
       sessionId: config.sessionId,
       workspaceRoot: config.workspaceRoot,
-      disabled: config.memoryDisabled === true,
+      disabled: config.memoryDisabled === true || this.shellCollabActive || config.context.memoryPolicy === 'off',
+      readOnly: config.memoryReadOnly || config.context.memoryPolicy === 'read',
+      onNotice: config.onMemoryNotice,
     });
 
     if (config.loop.tokenBudget) {
@@ -225,6 +229,8 @@ export class Harness {
       onShellMandatoryConfirm: this.onShellMandatoryConfirm,
       shellCollabActive: this.shellCollabActive,
       skipCompletionGate: this.skipCompletionGate,
+      sessionContext: this.config.context.refreshPromptOnResume
+        ? this.contextAssembler.buildDynamicContextMessage() : undefined,
       ephemeralSystemContext: [
         this.contextAssembler.buildEphemeralSystemContextMessage(),
         this.config.skillContext && this.config.context.tools.some(t => t.name === 'read_skill')
@@ -494,23 +500,20 @@ export class Harness {
     const logger = new HarnessLogger();
     resetHarnessTiming();
     const runStartedAt = markTimingStart();
+    const requestEpoch = sessionContextWriteEpoch(this.sessionId);
     onStep?.({ type: 'execution_plan_clear' });
 
     let messages: UnifiedMessage[];
     const messageContent = userContentBlocks ?? userMessage;
     if (existingMessages && existingMessages.length > 0) {
       messages = finalizeMessagesForApi(existingMessages.slice());
+      if (this.config.context.refreshPromptOnResume) this.contextAssembler.syncSessionPrompt(messages);
       releaseLegacyToolBudgetSeals(messages);
       messages.push({ role: 'user', content: messageContent });
     } else {
-      messages = this.contextAssembler.assembleInitialMessages(userMessage);
-      if (userContentBlocks) {
-        const lastUserIdx = messages.length - 1;
-        if (messages[lastUserIdx]?.role === 'user') {
-          messages[lastUserIdx] = { ...messages[lastUserIdx], content: userContentBlocks };
-        }
-      }
+      messages = this.contextAssembler.assembleInitialMessages(messageContent);
     }
+    const currentRequest = messages.at(-1);
     const loadedCheckpoint = this.checkpointManager
       ? await this.checkpointManager.loadProject()
       : null;
@@ -601,6 +604,9 @@ export class Harness {
 
     const resumePersistedTask = projectCheckpoint != null
       && !isFreshQueryMessage(userMessage, projectCheckpoint.execution.taskState.goal);
+    if (currentRequest?.role === 'user' && (rootChanged || (projectCheckpoint && !resumePersistedTask))) {
+      currentRequest.taskBoundary = true;
+    }
     if(spawner){
       const board=spawner.teamFor(workspaceRoot);
       board.begin(projectCheckpoint?.extensions.teamBoard, resumePersistedTask);
@@ -614,7 +620,13 @@ export class Harness {
       messages,
       persistedGoalForAnchor,
     );
-    const memoryActive = !this.shellCollabActive && this.config.memoryDisabled !== true;
+    const memoryActive = !this.shellCollabActive && this.config.memoryDisabled !== true
+      && this.config.context.memoryPolicy !== 'off';
+    // Prior versions saved recall in conversation history. A new request always
+    // projects fresh evidence for the active scope, never another role's recall.
+    for (let i = messages.length - 1; i >= 0; i--) {
+      if (isMemoryPrompt(messages[i])) messages.splice(i, 1);
+    }
     if (memoryActive) {
       this.memoryIntegration.onLoopStart(
         sessionGoalAnchor,
@@ -623,12 +635,13 @@ export class Harness {
           stream: async () => { throw new Error('Stream not supported for memory sideQuery'); },
           countTokens: async (text) => estimateStringTokens(text),
         },
-        { triggerUserMessage: userMessage, messages: [...messages], workspaceRoot },
+        { triggerUserMessage: this.config.memoryUserText ?? userMessage, workspaceRoot },
       );
       await this.memoryIntegration.refreshRetainedMemories(messages);
     }
 
     const state: HarnessRunState = {
+      requestEpoch,
       messages,
       tools,
       turnCount: 0,
@@ -703,6 +716,7 @@ export class Harness {
           onStep?.({
             type: 'memory_event',
             memoryKind: 'session_hydrate',
+            memorySource: 'session-notes',
             memoryDetail: '已从会话笔记恢复任务与仓库状态',
           });
         }
@@ -754,6 +768,7 @@ export class Harness {
       onStep?.({
         type: 'memory_event',
         memoryKind: 'session_hydrate',
+        memorySource: 'checkpoint',
         memoryDetail: continuity.invalidate
           ? '已恢复检查点，部分记录无法核实，需要重新验证'
           : '已从检查点恢复执行状态',

@@ -1,4 +1,7 @@
-import { tr, current, button, el } from './review-ui.ts';
+import { tr, current, button, el, showWorkspace } from './review-ui.ts';
+import { previewAddress } from './models/preview-url.ts';
+import { sourceLocation } from './models/source-location.ts';
+import { openQuickSearch } from './workspace-search.ts';
 
 async function openProject() {
   const previous = current();
@@ -69,14 +72,42 @@ async function createSession(project: string, previous: string) {
 }
 
 document.addEventListener('click', event => {
+  const target = event.target;
+  if (!(target instanceof Element) || event.defaultPrevented) return;
+  if (target.closest('[data-home-search]')) {
+    openQuickSearch();
+    return;
+  }
+  const reference = target.closest('#chat-messages .msg-content--md .msg-source-link');
+  if (reference) {
+    const location = sourceLocation(reference.textContent || '');
+    if (location) void showWorkspace('file', location.file, location.line);
+    return;
+  }
+  const file = target.closest<HTMLButtonElement>('#etl-snapshot-files button[data-workspace-file]');
+  if (file?.dataset.workspaceFile && file.dataset.sessionId === current() && !file.disabled) {
+    void showWorkspace('file', file.dataset.workspaceFile);
+    return;
+  }
+  const trigger = target.closest<HTMLElement>('[data-workspace-tool]');
+  const tool = trigger?.dataset.workspaceTool;
+  if (tool === 'toggle' || tool === 'terminal' || tool === 'files' || tool === 'review' || tool === 'execution') {
+    void showWorkspace(tool);
+    return;
+  }
+  const link = !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
+    ? target.closest<HTMLAnchorElement>('#chat-messages a[href]') : null;
+  const local = link && previewAddress(link.href);
+  if (target.closest('[data-app-preview]') || local) {
+    event.preventDefault();
+    void showWorkspace('preview', local?.href);
+    return;
+  }
   const b = event.target instanceof Element && event.target.closest<HTMLButtonElement>('.ice-current-project, .ice-start-actions button, .etl-header .etl-review-open');
   if (!b) return;
   if (b.dataset.reviewTab) {
-    const session = current();
     const tab = b.dataset.reviewTab === 'context' ? 'context' : 'git';
-    void import('./review-panel.ts').then(({ openReview }) => {
-      if (current() === session && b.isConnected) openReview(tab);
-    }).catch(() => window.alert(tr('工作台加载失败，请刷新后重试。','Workbench failed to load. Please refresh.')));
+    void showWorkspace(tab);
   }
   if (b.hasAttribute('data-start-plan')) {
     const input = document.querySelector<HTMLTextAreaElement>('#chat-input');

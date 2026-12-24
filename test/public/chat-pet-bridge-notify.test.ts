@@ -203,7 +203,7 @@ describe('chat-pet-bridge 表情贴合 harness 节点', () => {
     expect(h.petStates[h.petStates.length - 1]).toBe('running');
   });
 
-  it('本轮所有用工具的操作共用 tool_calling', () => {
+  it('工具返回后，思考和流式输出各自切换动作', () => {
     const h = loadBridge();
     h.bridge.showThinking(false);
     h.bridge.applyHarnessStepToPet({ type: 'tool_call', toolName: 'read_file' }, false, true);
@@ -211,11 +211,11 @@ describe('chat-pet-bridge 表情贴合 harness 节点', () => {
     h.bridge.applyHarnessStepToPet({ type: 'tool_progress', content: '读取中' }, false, true);
     expect(h.petStates[h.petStates.length - 1]).toBe('tool_calling');
     h.bridge.applyHarnessStepToPet({ type: 'tool_result', toolName: 'read_file', toolSuccess: true }, false, true);
-    expect(h.petStates[h.petStates.length - 1]).toBe('tool_calling');
+    expect(h.petStates[h.petStates.length - 1]).toBe('running');
     h.bridge.applyHarnessStepToPet({ type: 'thinking', content: '继续分析' }, false, true);
-    expect(h.petStates[h.petStates.length - 1]).toBe('tool_calling');
+    expect(h.petStates[h.petStates.length - 1]).toBe('running');
     h.bridge.applyHarnessStepToPet({ type: 'stream_delta', delta: '…' }, true, true);
-    expect(h.petStates[h.petStates.length - 1]).toBe('tool_calling');
-    expect(h.bridge.isToolUseActive()).toBe(true);
+    expect(h.petStates[h.petStates.length - 1]).toBe('streaming');
+    expect(h.bridge.isToolUseActive()).toBe(false);
   });
 });

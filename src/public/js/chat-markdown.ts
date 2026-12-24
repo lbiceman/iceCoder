@@ -7,6 +7,8 @@
 
 /* exported ChatMarkdown, renderChatMarkdown */
 
+import { sourceLocation } from './models/source-location.ts';
+
 function escapeHtml(text) {
   return String(text)
     .replace(/&/g, '&amp;')
@@ -224,6 +226,24 @@ function matchBareUrl(text, index) {
   return { url: url, end: index + url.length };
 }
 
+function sourceButton(value) {
+  return '<button type="button" class="msg-source-link"><code>' + escapeHtml(value) + '</code></button>';
+}
+
+// Scan plain prose only. Markdown links, inline code, URLs and fences have their own renderers.
+function renderSourceReferences(text) {
+  if (!text.includes(':') && !/#L/i.test(text)) return null;
+  let html = '';
+  let start = 0;
+  for (const token of text.matchAll(/[^\s()（）【】「」“”。，、！？：；,;]+/gu)) {
+    const value = token[0].replace(/[.!?]$/, '');
+    if (!sourceLocation(value)) continue;
+    html += escapeHtml(text.slice(start, token.index)) + sourceButton(value);
+    start = token.index + value.length;
+  }
+  return start ? html + escapeHtml(text.slice(start)) : null;
+}
+
 function renderInline(text) {
   let html = '';
   let formatted = false;
@@ -233,7 +253,8 @@ function renderInline(text) {
     if (text.charAt(i) === '`') {
       const end = text.indexOf('`', i + 1);
       if (end > i + 1) {
-        html += '<code>' + escapeHtml(text.slice(i + 1, end)) + '</code>';
+        const value = text.slice(i + 1, end);
+        html += sourceLocation(value) ? sourceButton(value) : '<code>' + escapeHtml(value) + '</code>';
         formatted = true;
         i = end + 1;
         continue;
@@ -300,7 +321,10 @@ function renderInline(text) {
       if (ahead.indexOf('https://') === 0 || ahead.indexOf('http://') === 0) break;
       j++;
     }
-    html += escapeHtml(text.slice(i, j));
+    const plain = text.slice(i, j);
+    const linked = renderSourceReferences(plain);
+    if (linked) formatted = true;
+    html += linked ?? escapeHtml(plain);
     i = j;
   }
   return { html: html, formatted: formatted };

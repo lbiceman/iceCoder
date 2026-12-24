@@ -1,3 +1,4 @@
+import { recordRequestBudget } from './request-budget-snapshot.js';
 import { fitRequestWindow } from './request-window.js';
 import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import { resolveBudgetCalibration } from './context-budget-guard.js';
@@ -30,6 +31,9 @@ import type {
 } from './completion-state.js';
 
 export interface StopHandlerDeps extends CheckpointDeps, ResilienceBridgeDeps {
+  sessionId?: string;
+  agentScope?: import('./types.js').HarnessConfig['agentScope'];
+  sessionContext?: string | null;
   loopController: LoopController;
   agentMaxOutputTokens?: number;
 }
@@ -179,17 +183,22 @@ export async function handleHarnessStop(
 
   // 其他原因：请求 LLM 总结
   logger.llmCall();
-  const { normalized: summaryMessages, budget, maxTokens } = fitRequestWindow({
+  const { normalized: summaryMessages, budget, maxTokens, sentMemory, removed, toolCost } = fitRequestWindow({
     messages: [...messages, {
       role: 'user',
       content: 'Please provide a final summary answer based on the tool call results above.',
     }],
+    sessionContext: deps.sessionContext, recall: runtimeState?.requestMemory?.prompt,
     blocks: [], tools: [], output: Math.min(2048, deps.agentMaxOutputTokens ?? 2048),
     window: readEffectiveContextWindowTokens(),
     calibration: resolveBudgetCalibration(deps.loopController.getLiveApiPromptTokens(), runtimeState?.lastSentEstimatedTokens),
   });
   let finalContent = '';
   const accountForSummary = (usage: import('../llm/types.js').LLMResponse['usage']) => {
+    runtimeState?.requestMemory?.confirm?.(sentMemory);
+    if (deps.sessionId && !deps.agentScope) recordRequestBudget(deps.sessionId, {
+      window: readEffectiveContextWindowTokens(), input: budget.totalTokens, output: maxTokens, removed, toolCost,
+    }, sentMemory, !!runtimeState?.requestMemory?.prompt, runtimeState?.requestEpoch);
     const input = usage?.inputTokens ?? 0;
     const output = usage?.outputTokens ?? 0;
     deps.loopController.recordTokenUsage(input, output);

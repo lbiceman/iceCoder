@@ -5,7 +5,6 @@ interface IceDesktopApi {
   pickProjectDirectory?: () => Promise<string | null>;
   notifyTaskDone?: (payload: unknown) => void;
   onTaskDoneNotifyClick?: (handler: (sessionId: string) => void) => void;
-  _iceTaskDoneNotifyClickBound?: boolean;
   onScreenPingPaste?: (handler: (dataUrl: string) => void) => void;
   getScreenPing?: () => Promise<{ supported: boolean; enabled: boolean; cropWidth: number; cropHeight: number }>;
   setScreenPing?: (patch: { enabled?: boolean; cropWidth?: number; cropHeight?: number }) => Promise<{ supported: boolean; enabled: boolean; cropWidth: number; cropHeight: number }>;
@@ -83,6 +82,12 @@ declare global {
     BgTaskChip?: any;
     ChatSkills?: any;
     ChatFileRef?: any;
+    WorkspaceReferences?: {
+      snapshot(): { label: string; content: string }[];
+      restore(items?: { label: string; content: string }[]): void;
+      clear(): void;
+      text(): string;
+    };
     MobileSessionDrawer?: any;
     MobileComposerHost?: any;
     MobileShell?: any;

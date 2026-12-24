@@ -30,7 +30,7 @@ import {
 } from './memory-config.js';
 import { evictIfNeeded } from './memory-eviction.js';
 import { upsertIndexRow } from './memory-index-maintainer.js';
-import { shouldRejectMixedTopicMemory, recordLongTermMemoryWriteSuccess } from './memory-write-pipeline.js';
+import { shouldRejectMixedTopicMemory } from './memory-write-pipeline.js';
 import { checkExtractDedupSync } from './memory-dedup.js';
 
 /** 消息内容截断字符数 */
@@ -240,6 +240,8 @@ Long-term memory whitelist (ONLY these three):
 2. **Reusable troubleshooting patterns** (\`type: feedback\`) — user corrections/confirmations as workflows ("when X, expect Y"). NOT this session's error stack or install step N.
 3. **Project overview** (\`type: project\`, ONE \`*-overview.md\` per project) — goals, architecture, user intent not in README. NOT directory trees, package.json scripts, or install instances (paths/versions/progress).
 
+Use only new facts supplied or confirmed by the user. A question about an existing rule or an assistant's answer alone is not evidence. Do not add related policies or exceptions.
+
 **Strictly map** to the dimension taxonomy in the next section.
 
 - \`memoryCategory\` (required): \`habit\` | \`hobby\` | \`recurring_mistake\` | \`stable_preference\` | \`explicit_rule\` | \`project_convention\`
@@ -350,6 +352,7 @@ export class LLMMemoryExtractor {
     llmAdapter: LLMAdapterInterface,
     conversationPrefix?: UnifiedMessage[],
     workspaceRoot?: string,
+    canCommit?: () => boolean,
   ): Promise<ExtractionResult> {
     const startTime = Date.now();
 
@@ -396,7 +399,7 @@ export class LLMMemoryExtractor {
       const cacheActuallyHit = (response.usage?.cacheReadTokens ?? 0) > 0;
 
       const memories = this.parseExtractionResponse(response.content);
-      const { writtenPaths, contradictions } = await this.saveMemories(memories, memoryDir, workspaceRoot);
+      const { writtenPaths, contradictions } = await this.saveMemories(memories, memoryDir, workspaceRoot, canCommit);
 
       return {
         writtenPaths,
@@ -533,11 +536,13 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
     }>,
     memoryDir: string,
     workspaceRoot?: string,
+    canCommit?: () => boolean,
   ): Promise<{ writtenPaths: string[]; contradictions: ContradictionInfo[] }> {
     const writtenPaths: string[] = [];
     const contradictions: ContradictionInfo[] = [];
     const userMemoryDir = path.resolve(process.env.ICE_USER_MEMORY_DIR ?? 'data/user-memory');
 
+    if (canCommit && !canCommit()) return { writtenPaths, contradictions };
     await fs.mkdir(memoryDir, { recursive: true });
     await fs.mkdir(userMemoryDir, { recursive: true });
 
@@ -629,7 +634,8 @@ Return JSON array only. Required per object: memoryCategory, filename, type, nam
           console.log(
             `[LLMMemoryExtractor] Contradiction detected: "${safeFilename}" contradicts "${memory.contradicts}" — deferring update`,
           );
-          if (isUpdate) continue;
+          // A candidate is not live evidence, even if its filename is new.
+          continue;
         }
 
         const tags = memory.tags && memory.tags.length > 0 ? memory.tags.join(', ') : '';
@@ -672,14 +678,15 @@ ${memory.content}
           safeContent = redactSecrets(fileContent);
         }
 
-        await writeFileAtomic(filePath, safeContent, 'utf-8');
+        if (canCommit && !canCommit()) break;
+        await writeFileAtomic(filePath, safeContent, 'utf-8', canCommit);
+        scannerCache.invalidate(targetDir);
         writtenPaths.push(filePath);
-        recordLongTermMemoryWriteSuccess(filePath);
 
         // Phase 1: 写后维护 MEMORY.md 索引
         await upsertIndexRow(targetDir, {
           filename: path.basename(filePath),
-          description: memory.description || memory.name,
+          description: redactSecrets(memory.description || memory.name),
           type: memory.type as any,
         }).catch(err => {
           console.debug('[LLMMemoryExtractor] upsertIndexRow failed:', err instanceof Error ? err.message : err);
@@ -689,6 +696,7 @@ ${memory.content}
           console.log(`[LLMMemoryExtractor] Updated existing memory: ${path.basename(filePath)}`);
         }
       } catch (error) {
+        if (canCommit && !canCommit()) break;
         console.error(`[LLMMemoryExtractor] Failed to save memory ${memory.filename}:`, error);
       }
     }

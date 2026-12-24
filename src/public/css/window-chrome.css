@@ -1,4 +1,12 @@
-/* 桌面端顶栏：紧挨在 .app-shell 上面，高 30px。只有这条能拖。 */
+/* 顶栏与视口级蒙版共用同一条边界。浏览器没有自绘顶栏。 */
+:root {
+  --window-caption-height: 0px;
+}
+
+html.ice-window-chrome {
+  /* 30px 对应 Electron 的 WINDOW_CAPTION_HEIGHT，缩放时也要避开系统按钮。 */
+  --window-caption-height: max(30px, env(titlebar-area-height, 0px));
+}
 
 html.ice-window-chrome,
 html.ice-window-chrome body {
@@ -6,8 +14,8 @@ html.ice-window-chrome body {
 }
 
 html.ice-window-chrome .window-caption {
-  flex: 0 0 30px;
-  height: 30px;
+  flex: 0 0 var(--window-caption-height);
+  height: var(--window-caption-height);
   display: flex;
   align-items: center;
   justify-content: flex-start;
@@ -16,6 +24,8 @@ html.ice-window-chrome .window-caption {
   color: var(--text-primary);
   position: relative;
   z-index: 100;
+  /* 单独合成顶栏，避免弹窗背景模糊切换时标题文字的抗锯齿跟着变化。 */
+  will-change: transform;
   user-select: none;
   -webkit-user-select: none;
   -webkit-app-region: drag;
@@ -30,7 +40,7 @@ html.ice-window-chrome .window-caption-title {
   flex: 1 1 auto;
   min-width: 0;
   font-size: 12px;
-  line-height: 30px;
+  line-height: var(--window-caption-height);
   font-weight: 500;
   letter-spacing: 0.01em;
   color: var(--text-secondary);
@@ -71,7 +81,7 @@ html.ice-window-chrome .window-caption-controls {
   align-self: stretch;
   flex: 0 0 auto;
   margin-left: auto;
-  height: 30px;
+  height: var(--window-caption-height);
 }
 
 html.ice-window-chrome .window-caption-btn {

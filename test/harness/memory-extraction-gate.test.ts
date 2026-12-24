@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { hasExplicitRememberWriteRequest } from '../../src/memory/file-memory/memory-write-pipeline.js';
 import {
   evaluateMemoryExtractionGate,
   hasExtractionSignalWord,
@@ -25,6 +26,27 @@ const base = {
 };
 
 describe('memory-extraction-gate', () => {
+  it.each([
+    '按我之前最后一次纠正的约定，打包工具、验收简称和禁止事项分别是什么？只输出三项，用竖线分隔，勿调用工具。',
+    '我之前让你记住的交付标识是什么？',
+    '你记住我的偏好了吗？',
+    '我的偏好是什么？',
+    'Do you remember my preferred build tool?',
+    'What did I ask you to remember last time?',
+  ])('查询已有记忆不授权写入或深度提取 %s', currentUserMessage => {
+    expect(hasExplicitRememberWriteRequest(currentUserMessage)).toBe(false);
+    expect(hasImmediateExtractSignal(currentUserMessage)).toBe(false);
+    expect(evaluateMemoryExtractionGate({...base, currentUserMessage})).toEqual({allow:false, reason:'recall_only'});
+  });
+
+  it.each([
+    '还记得我的偏好吗？请记住，今后改用 pnpm。',
+    'Do you remember my preferences? Please remember this change: use pnpm.',
+  ])('同时给出新的保存要求仍可写 %s', currentUserMessage => {
+    expect(hasExplicitRememberWriteRequest(currentUserMessage)).toBe(true);
+    expect(evaluateMemoryExtractionGate({...base, currentUserMessage}).allow).toBe(true);
+  });
+
   it('信号词立即允许', () => {
     expect(hasExtractionSignalWord('记住，commit 用中文')).toBe(true);
     expect(

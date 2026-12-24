@@ -1,6 +1,7 @@
 import type { Router, Response } from 'express';
 import { readStructuredMessagesFile } from '../session-structured-io.js';
 import { resolveEffectiveWorkspaceRoot } from '../../harness/session-workspace-store.js';
+import { lastRequestBudget } from '../../harness/request-budget-snapshot.js';
 import { contextInsights } from '../context-insights.js';
 import { inspectCode } from '../../tools/builtin/code-intelligence.js';
 import { changeReview, compareReview, reviewDiff, reviewOverview, reviewStatus, reviewWorktrees } from '../../tools/builtin/git-review.js';
@@ -18,7 +19,8 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
   router.get('/:id/context-insights', async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (rejectUnsafeSessionId(res, req.params.id)) return;
-    res.json(contextInsights(await readStructuredMessagesFile(sessionsDir, req.params.id) ?? []));
+    const persisted = contextInsights(await readStructuredMessagesFile(sessionsDir, req.params.id) ?? []);
+    res.json({ ...persisted, request: lastRequestBudget(req.params.id) });
   });
 
   router.route('/:id/review').get(async (req, res) => {
@@ -56,6 +58,11 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
         ? await reviewDiff(workspaceRoot, req.query.path, req.query.staged === '1')
         : await reviewStatus(workspaceRoot));
     } catch (err) {
+      // A plain folder is a valid home workspace, even without a Git overview.
+      if (req.query.view === 'overview' && /not a git repository|请打开 Git 仓库的根目录/i.test((err as Error).message)) {
+        res.json({ available: false });
+        return;
+      }
       res.status(409).json({ error: (err as Error).message });
     }
   }).post(async (req, res) => {

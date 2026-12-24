@@ -59,6 +59,9 @@ describe('agent profile', () => {
   it('自定义 Agent 拿掉默认干活提示词，安全规则和用户提示词留下', () => {
     const assembled = new PromptAssembler().assemble({});
     expect(assembled.systemPromptSections.map((section) => section.id)).toContain('doing_tasks');
+    expect(applyAgentPrompt(assembled, null)).toBe(assembled);
+    expect(assembled.systemPrompt).toContain('intelligent coding assistant');
+    expect(assembled.systemPrompt).toContain('discover how this repository verifies');
 
     const coder = applyAgentPrompt(assembled, {
       id: 'fix',
@@ -74,7 +77,8 @@ describe('agent profile', () => {
     expect(ids).toContain('active_agent');
     expect(ids).not.toContain('work_style');
     expect(ids).not.toContain('doing_tasks');
-    expect(ids).not.toContain('actions');
+    expect(ids).toContain('actions');
+    expect(coder.systemPrompt).toContain('Before a pull request, an outbound message, or a publish');
     expect(ids).not.toContain('shell_guide');
     expect(coder.systemPrompt).toContain('先复现再改。');
     expect(coder.systemPrompt).not.toContain('Action first');
@@ -82,7 +86,9 @@ describe('agent profile', () => {
     expect(coder.systemPrompt).not.toContain('intelligent coding assistant');
     expect(coder.systemPrompt).not.toContain('discover how this repository verifies');
     expect(coder.systemPrompt).toContain("language of the user's latest message");
-    expect(coder.systemPrompt).toContain('path:line');
+    expect(coder.systemPrompt).not.toContain('path:line');
+    expect(coder.systemPrompt).not.toContain('help with programming');
+    expect(coder.systemPrompt).not.toContain('software-engineering context');
     expect(coder.systemPrompt).toContain('does not expand this role');
     const rulesAt = coder.systemPrompt.indexOf('# Rules');
     const toolsAt = coder.systemPrompt.indexOf('# Tools');

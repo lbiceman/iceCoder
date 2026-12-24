@@ -127,7 +127,9 @@ describe('Harness · checkpoint resume fork integration', () => {
     expect(existingMessages.length).toBeGreaterThanOrEqual(141);
 
     const tools = [makeTool('read_file')];
-    const harness = new Harness(minConfig({ context: { systemPrompt: 'test', tools }, sessionDir }), createToolExecutor(tools));
+    const harness = new Harness(minConfig({
+      context: { systemPrompt: 'test', tools, refreshPromptOnResume: true }, sessionDir,
+    }), createToolExecutor(tools));
 
     let firstCallMessageCount = -1;
     let sawResumeSummary = false;
@@ -152,6 +154,8 @@ describe('Harness · checkpoint resume fork integration', () => {
     );
 
     expect(result.content).toBe('resumed after fork');
+    expect(result.messages.filter(m => m.role === 'system').map(m => m.content)).toEqual(['test']);
+    expect(existingMessages[0].content).toBe('system prompt');
     expect(sawResumeSummary).toBe(true);
     expect(firstCallMessageCount).toBeGreaterThan(0);
     expect(firstCallMessageCount).toBeLessThan(existingMessages.length + 5);

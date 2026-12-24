@@ -60,7 +60,9 @@ describe('killWindowsProcessTree', () => {
   });
 
   it('taskkill close code=0 后不执行 PowerShell CIM fallback', () => {
-    killWindowsProcessTree(1234);
+    const release = vi.fn();
+    killWindowsProcessTree(1234, release);
+    expect(release).not.toHaveBeenCalled();
     expect(spawnMock).toHaveBeenCalledTimes(1);
     expect(spawnMock).toHaveBeenCalledWith(
       'resolved-taskkill',
@@ -74,6 +76,7 @@ describe('killWindowsProcessTree', () => {
     expect(spawned[0].unref).toHaveBeenCalledTimes(1);
 
     spawned[0].emit('close', 0);
+    expect(release).toHaveBeenCalledOnce();
     expect(spawnMock).toHaveBeenCalledTimes(1);
     expect(console.log).toHaveBeenCalledWith('[shell-kill] taskkill /T /F 成功 pid=1234');
   });
@@ -97,9 +100,11 @@ describe('killWindowsProcessTree', () => {
   });
 
   it('taskkill error 时只启动一次 CIM fallback', () => {
-    killWindowsProcessTree(6789);
+    const release = vi.fn();
+    killWindowsProcessTree(6789, release);
     spawned[0].emit('error', new Error('taskkill spawn failed'));
     spawned[0].emit('close', -1);
+    expect(release).toHaveBeenCalledOnce();
 
     expect(spawnMock).toHaveBeenCalledTimes(2);
     expect(spawnMock.mock.calls[1]?.[1]?.[3]).toMatch(

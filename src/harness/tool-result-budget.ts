@@ -182,6 +182,7 @@ export function readFileRangeMeta(range: ReadFileRange): Partial<ToolResultMeta>
   if (range.endLine < range.requestedEnd) omitted.push([range.endLine + 1, range.requestedEnd]);
   return {
     path: range.path,
+    ...(range.readVersion ? { readVersion: range.readVersion } : {}),
     lines: { start: range.startLine, end: range.endLine, total: range.totalLines },
     page: { numbered: range.numbered, headerLines: range.headerLines, requestedEnd: range.requestedEnd },
     ...(omitted.length ? { omittedLines: omitted } : {}),

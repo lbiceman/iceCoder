@@ -285,7 +285,7 @@ describe('EtlChronicle.assemble', () => {
 
   it('没有 UI 消息时用检查点时间轴反推章节', () => {
     const Chronicle = loadChronicle();
-    const { chapters } = Chronicle.assemble({
+    const input = {
       checkpointEntries: [
         { messageId: 'cp1', preview: '新增一个2.txt文件', userMessageTime: 1000 },
         { messageId: 'cp2', preview: '修改1.txt文件', userMessageTime: 2000 },
@@ -296,12 +296,21 @@ describe('EtlChronicle.assemble', () => {
         { role: 'user', content: '修改1.txt文件' },
         { role: 'assistant', toolCalls: [{ id: 't2', name: 'write_file', arguments: { path: '1.txt' } }] },
       ],
-    });
+    };
+    const { chapters } = Chronicle.assemble(input);
     expect(chapters).toHaveLength(2);
     expect(chapters[0].messageId).toBe('cp1');
     expect(chapters[0].filesChangedCount).toBe(1);
     expect(chapters[1].messageId).toBe('cp2');
-    expect(chapters[1].status).toBe('done');
+    // 只有工具请求，还没有工具结果或最终答复，检查点不能作为完成证据。
+    expect(chapters[1].status).toBe('running');
+    expect(Chronicle.assemble({ ...input, activeTurn: false }).chapters[1].status).toBe('interrupted');
+    const completed = Chronicle.assemble({
+      ...input,
+      structured: [...input.structured, { role: 'tool', toolCallId: 't2', content: 'ok' },
+        { role: 'assistant', content: '已修改 1.txt' }],
+    });
+    expect(completed.chapters[1].status).toBe('done');
   });
 
   it('当前任务图只挂在最后一章', () => {

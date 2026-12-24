@@ -109,7 +109,8 @@ export const EtlChronicle = (() => {
   }
 
   function previewFromUser(msg) {
-    const text = stripSkillWall(extractText(msg && msg.content));
+    const body = extractText(msg && msg.content).split(/(?:^|\r?\n)(?:【引用内容】|\[References\])\r?\n/, 1)[0];
+    const text = stripSkillWall(body);
     if (!text) return t('etl.noPreview');
     return clamp(text, PREVIEW_MAX);
   }

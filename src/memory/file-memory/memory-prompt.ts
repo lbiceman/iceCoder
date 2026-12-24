@@ -126,12 +126,14 @@ Three levels: user (global) → project (shared) → directory (private). On con
 Memory entries are point-in-time snapshots — files may be renamed, deleted, or never merged.
 
 - Only verify when a memory is marked "stale" or "expired". Fresh memories can be used directly.
-- Do NOT re-read files you have already read in this conversation. Use what you already know.
+- Reuse earlier reads for context. Before editing a workspace file, read the relevant part in the current turn.
 - Stale memory conflicts with observation → trust observation, update or delete the stale entry.
 `;
 }
 
 export interface LoadMemoryPromptOptions {
+  /** The Harness selects workspace facts together with other recall sources. */
+  deferFacts?: boolean;
   /** 无工具/评测模式：仅提供记忆内容，不提示模型维护记忆文件。 */
   readOnly?: boolean;
   workspaceRoot?: string;
@@ -145,7 +147,7 @@ export function buildReadOnlyMemoryInstructions(): string {
   // 中文说明：当前请求没有文件工具，记忆内容只能作为只读背景，不能尝试维护记忆文件。
   return `# Persistent Memory
 
-The memory index below is read-only background context for this request. Do not attempt to read, write, update, or delete memory files. Follow the current user request and use only the memory content already provided here.`;
+Any recalled facts are read-only background context for this request. There is no writable memory tool for this turn. Do not attempt to read, write, update, or delete memory files. Follow the current user request and use only the memory content already provided here.`;
 }
 
 /**
@@ -165,9 +167,10 @@ export async function loadMemoryPrompt(
       'Use relevant facts only as background. Current user instructions and observed project state take priority.',
       'Never use file or shell tools for application memory or MEMORY.md. The application maintains its own index.',
       options.canRemember
-        ? 'For an explicit request to remember a project fact call remember_project once. It writes only application storage. Confirm only on success.'
+        ? 'For an explicit request to remember a project fact call remember_project once per requested topic (up to four this turn). It writes only application storage. Confirm only on success.'
         : 'There is no writable memory tool for this turn. Do not claim to have saved anything.',
     ].join('\n');
+    if (options.deferFacts) return instructions;
     // The on-disk index is shared. Never send its unfiltered text to the provider.
     try {
       const rows = filterMemoriesByWorkspace(await getScannerCache().scan(cfg.memoryDir, 500), options.workspaceRoot);

@@ -16,6 +16,7 @@ import type { Server } from 'http';
 import { URL } from 'url';
 import { loadSessionIndex } from './session-index-store.js';
 import { isSafeSessionId } from './session-id-guard.js';
+import { attachWorkspaceTerminals, closeWorkspaceTerminals } from './workspace-terminal.js';
 import { getSession, markSessionConnected } from './routes/remote.js';
 import { readFirstSessionIdFromIndex, registerSessionListLiveSync } from './routes/sessions.js';
 import type { Orchestrator } from '../core/orchestrator.js';
@@ -32,6 +33,8 @@ import { clearPendingNotesForSession } from '../session/pending-note.js';
 import { clearHarnessRuntimeState } from '../harness/harness-runtime-registry.js';
 import { clearIntentCheckpointTurnsForSession } from '../harness/intent-checkpoint-turn-snapshot.js';
 import { releaseProjectCheckpointWriteState } from '../harness/project-checkpoint-store.js';
+import { bumpSessionContextWriteEpoch } from '../harness/session-context-write-gate.js';
+import { forgetSessionMemoryRuntime } from '../harness/session-memory-runtime.js';
 import { resetSessionLongTermMemoryWriteCaps } from '../memory/file-memory/memory-write-pipeline.js';
 import {
   addChatClient,
@@ -107,6 +110,7 @@ export { notifyTaskQueueUpdated };
  * 若删的是 active session，调用方应先 `switch_session` 到其它会话。
  */
 export function purgeSessionRuntimeCaches(sessionId: string): void {
+  closeWorkspaceTerminals(sessionId);
   purgeSessionMaps(sessionId);
   clearHarnessRuntimeState(sessionId);
   // 先杀 shell 子进程（前台 + 后台），再 abort harness，避免 abort 收尾期间命令仍在跑。
@@ -121,6 +125,8 @@ export function purgeSessionRuntimeCaches(sessionId: string): void {
   try { void getTaskQueueManager(SESSIONS_DIR).clearSession(sessionId); } catch { /* ignore */ }
   clearPendingNotesForSession(sessionId);
   releaseProjectCheckpointWriteState(SESSIONS_DIR, sessionId);
+  bumpSessionContextWriteEpoch(sessionId);
+  forgetSessionMemoryRuntime(sessionId);
   resetSessionLongTermMemoryWriteCaps(sessionId);
   void deleteSessionImagesCache(sessionId).catch(() => {});
 }
@@ -147,6 +153,7 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
   startStructuredCacheEviction();
 
   const wss = new WebSocketServer({ noServer: true });
+  attachWorkspaceTerminals(server, SESSIONS_DIR, options.isSetupRequired);
 
   server.on('upgrade', (request, socket, head) => {
     try {
@@ -296,6 +303,7 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
  * 清理聊天系统资源（优雅关闭时调用）。
  */
 export function cleanupChatResources(): void {
+  closeWorkspaceTerminals();
   try { stopAllShellWork('app shutdown'); } catch { /* ignore */ }
   detachBgTaskPusher();
   clearRuntimeOnShutdown();

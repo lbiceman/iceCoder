@@ -142,16 +142,24 @@ async function ensureDir(): Promise<void> {
 async function buildWorkspaceIndex(sessionIds: string[]): Promise<{
   defaultWorkDir: string;
   workspaces: Record<string, string>;
+  activity: Record<string, number>;
 }> {
   const defaultWorkDir = getDefaultWorkDir();
   const workspaces: Record<string, string> = {};
+  const activity: Record<string, number> = {};
   await Promise.all(
     sessionIds.map(async (id) => {
+      if (!isSafeSessionId(id)) return;
       const ws = await resolveEffectiveWorkspaceRoot(SESSIONS_DIR, id, defaultWorkDir);
       workspaces[id] = ws.workspaceRoot;
+      // Older indexes can report zero messages for active chats. The UI transcript
+      // is atomically written as compact JSON (an empty session is exactly "[]").
+      // Read metadata only, without parsing long transcripts or changing the index.
+      const file = await fs.stat(path.join(SESSIONS_DIR, id + '.json')).catch(() => null);
+      if (file?.isFile()) activity[id] = file.size > 2 ? Math.round(file.mtimeMs) : 0;
     }),
   );
-  return { defaultWorkDir, workspaces };
+  return { defaultWorkDir, workspaces, activity };
 }
 
 const CHECKPOINT_PREVIEW_MAX = 140;
@@ -352,7 +360,7 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
     let index = await ensureDefaultInIndex();
     index = await backfillPlaceholderSessionTitles(index);
     const sessionIds = index.map((s) => s.id);
-    const [{ defaultWorkDir, workspaces }, shellCollabActive, agentMode, activeSessionId, scheduledTasks] = await Promise.all([
+    const [{ defaultWorkDir, workspaces, activity }, shellCollabActive, agentMode, activeSessionId, scheduledTasks] = await Promise.all([
       buildWorkspaceIndex(sessionIds),
       buildShellCollabActiveIndex(sessionIds, SESSIONS_DIR),
       buildAgentModeIndex(sessionIds, SESSIONS_DIR),
@@ -362,7 +370,7 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
     let localUser = '';
     try { localUser = os.userInfo().username || ''; } catch { /* 无用户信息时侧栏用本地昵称 */ }
     res.json({
-      sessions: index,
+      sessions: index.map(entry => ({ ...entry, lastActivityAt: activity[entry.id] })),
       localUser,
       defaultWorkDir,
       workspaces,

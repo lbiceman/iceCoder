@@ -114,8 +114,9 @@ export function resolveCompactionUsage(input: {
   messages: UnifiedMessage[];
   tools?: ToolDefinition[];
   lastApiPromptTokens?: number;
+  contextTokens?: number;
 }): CompactionUsageSnapshot {
-  const localEstimate = estimateMessagesTokens(input.messages);
+  const localEstimate = estimateMessagesTokens(input.messages) + Math.max(0, input.contextTokens ?? 0);
   const toolsOverhead = estimateToolsTokens(input.tools);
   const apiPrompt = Math.max(0, input.lastApiPromptTokens ?? 0);
   const effectiveUsed = Math.max(localEstimate + toolsOverhead, apiPrompt);

@@ -384,7 +384,7 @@ export const ChatSessionStore = (() => {
       .then((data) => {
         if (data.success && data.session) {
           const idx = sessions.findIndex((s) =>  s.id === sessionId);
-          if (idx >= 0) sessions[idx] = data.session;
+          if (idx >= 0) sessions[idx] = { lastActivityAt: sessions[idx].lastActivityAt, ...data.session };
           emit();
           if (callback) callback(data.session);
         }
@@ -426,7 +426,7 @@ export const ChatSessionStore = (() => {
           if (callback) callback(false, null);
           return;
         }
-        if (at >= 0) sessions[at] = result.data.session;
+        if (at >= 0) sessions[at] = { lastActivityAt: sessions[at].lastActivityAt, ...result.data.session };
         emit();
         if (callback) callback(true, result.data.session);
       })

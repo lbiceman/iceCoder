@@ -49,6 +49,11 @@ vi.mock('node-pty', () => ({
   spawn: ptySpawnMock,
 }));
 
+// 模拟进程树退出回调，禁止把虚构的 PID 交给宿主系统终止。
+vi.mock('../../src/tools/shell-process-kill.js', () => ({
+  killWindowsProcessTree: (_pid: number, release: () => void) => release(),
+}));
+
 import { __resetInteractiveShellManagers } from '../../src/tools/interactive-shell-manager.js';
 import { createInteractiveShellTool } from '../../src/tools/builtin/interactive-shell-tool.js';
 

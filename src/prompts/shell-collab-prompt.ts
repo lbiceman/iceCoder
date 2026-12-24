@@ -20,7 +20,8 @@ function buildShellCollabSections(
       && !REMOVED_IDS.has(section.id),
   );
   const shellSection = createShellCopilotSection(skillExamples);
-  return [...base, shellSection].filter((section) => section.enabled)
+  return [...base, shellSection].map(section => section.id === 'intro'
+    ? { ...section, content: 'You are iceCoder in Shell collaboration mode.' } : section)
     .sort((a, b) => a.priority - b.priority);
 }
 

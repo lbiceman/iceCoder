@@ -1,0 +1,198 @@
+/* The project home shares its markup with the mobile work page. */
+.chat-welcome-inner:has(.ice-history) {
+  width: min(632px, 100%);
+  gap: 0;
+  color: var(--text-primary);
+  --home-ink: var(--accent);
+}
+[data-theme="dark"] .chat-welcome-inner { --home-ink: #91cfc8; }
+[data-theme="light"] .chat-welcome-inner { --home-ink: #326f79; }
+
+.chat-welcome-inner button {
+  background: none;
+  border: 0;
+  border-radius: 7px;
+  cursor: pointer;
+  color: inherit;
+  text-align: start;
+  font: inherit;
+  transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+.chat-welcome-inner :is(button, summary):focus-visible {
+  outline: 2px solid var(--focus-ring-color, var(--accent));
+  outline-offset: 1px;
+}
+.chat-welcome-inner button:hover { background: var(--bg-hover); }
+.chat-welcome-inner [hidden] { display: none; }
+.ice-glyph {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.chat-welcome-header {
+  display: flex;
+  min-width: 0;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--border-color);
+}
+.ice-project-heading { min-width: 0; padding-bottom: 20px; }
+.ice-project-heading .chat-welcome-title {
+  font: 630 clamp(24px, 5cqi, 32px)/1.23 var(--font);
+  letter-spacing: -.032em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ice-station {
+  width: 42%;
+  max-width: 256px;
+  height: auto;
+  flex: none;
+  user-select: none;
+  image-rendering: pixelated;
+}
+.chat-welcome-inner .ice-current-project {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px;
+  max-width: calc(100% + 6px);
+  margin: 4px 0 -6px -6px;
+  color: var(--text-secondary);
+  font: 13px/1.4 var(--font);
+  white-space: nowrap;
+}
+.ice-current-project:hover { color: var(--home-ink); }
+.ice-branch {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  min-width: 0;
+  font: 13px var(--font-mono);
+}
+.ice-branch > bdi, .ice-changes, .ice-recent span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ice-branch:not([hidden]) + .ice-changes::before {
+  content: '·';
+  margin-inline: 1px 9px;
+}
+.ice-changes { flex: none; max-width: 70%; }
+.ice-branch[hidden] + .ice-changes { max-width: 100%; flex-shrink: 1; }
+.ice-current-project .ice-glyph { width: 14px; height: 14px; }
+.ice-start-actions {
+  display: grid;
+  grid-template-columns: repeat(3,minmax(0,1fr));
+  gap: 2px 10px;
+  padding-block: 16px;
+  margin-inline: -8px;
+}
+.ice-start-actions button {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-width: 0;
+  padding: 11px 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+}
+.ice-start-actions .ice-glyph { color: var(--home-ink); }
+.ice-start-actions button:hover, .ice-history-head button:hover { color: var(--home-ink); }
+/* The open dock already has buttons for the other three tools. */
+body.preview-open .ice-start-actions :is([data-workspace-tool], [data-app-preview]) { display: none; }
+.ice-history {
+  border-top: 1px solid var(--border-color);
+  padding-block: 12px;
+}
+.ice-history-head, .ice-history-head button, .ice-recent button, .ice-details summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ice-history-head { justify-content: space-between; }
+.ice-history-head h2 { font: 550 13px/1.5 var(--font); color: var(--text-secondary); }
+.ice-history-head button {
+  padding: 7px 8px;
+  color: var(--text-secondary);
+  margin-right: -8px;
+  font-size: 13px;
+}
+.ice-history-head h2:not([hidden]) + button .ice-search-scope { display: none; }
+.ice-history-head h2[hidden] + button { margin-left: -8px; width: calc(100% + 16px); }
+.ice-history-head h2[hidden] + button kbd { margin-inline-start: auto; }
+.ice-search-scope { margin-inline-start: -8px; }
+.ice-history-head kbd {
+  font: 11px/17px var(--font-mono);
+  border-radius: 4px;
+  padding-inline: 4px;
+  border: 1px solid var(--border-color);
+  color: var(--text-secondary);
+}
+.ice-history-head .ice-glyph, .ice-details .ice-glyph { width: 16px; height: 16px; }
+.ice-recent { margin: 4px -8px 0; }
+.ice-recent button {
+  width: 100%;
+  padding: 10px 8px;
+  font: 14px/20px var(--font);
+  gap: 12px;
+}
+.ice-recent button::before {
+  content: '';
+  flex: none;
+  width: 15px;
+  height: 15px;
+  background: var(--text-secondary);
+  mask: url('/icons/clock.svg') center/contain no-repeat;
+}
+.ice-recent .ice-session-name { flex: 1; min-width: 0; }
+.ice-session-project, .ice-session-status { color: var(--text-secondary); font-size: 12px; }
+.ice-session-project { max-width: 24%; }
+.ice-session-status { flex: none; font-variant-numeric: tabular-nums; }
+.ice-recent [data-phase="running"] .ice-session-status { color: var(--home-ink); }
+.ice-recent [data-phase="error"] .ice-session-status { color: var(--danger); }
+.ice-details {
+  border-top: 1px solid var(--border-color);
+  font-size: 13px;
+}
+.ice-details summary {
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding-block: 16px;
+  width: fit-content;
+  list-style: none;
+}
+.ice-details summary::-webkit-details-marker { display: none; }
+.ice-details summary:hover { color: var(--text-primary); }
+.ice-details summary .ice-glyph:last-child { width: 13px; transform: rotate(90deg); }
+.ice-details[open] summary .ice-glyph:last-child { transform: rotate(-90deg); }
+.ice-details[open] .chat-welcome-section { margin-top: 16px; }
+.ice-details[open] { padding-bottom: 32px; }
+
+@container (max-width: 460px) {
+  .ice-project-heading { padding-bottom: 13px; }
+  .chat-welcome-header { gap: 9px; }
+  .ice-station { width: 36%; }
+  .ice-start-actions { grid-template-columns: repeat(2, minmax(0,1fr)); gap: 2px; padding-block: 10px; }
+  .ice-start-actions button { gap: 8px; font-size: 13px; }
+  .ice-history { padding-block: 9px; }
+  .chat-welcome-inner .ice-current-project { font-size: 12px; gap: 4px; }
+  .ice-branch { font-size: 12px; gap: 4px; }
+}
+@container (max-width: 340px) {
+  .ice-station { width: 30%; }
+  .ice-current-project .ice-glyph:last-child { display:none; }
+}
+@media (pointer: coarse) {
+  .ice-history-head kbd { display: none; }
+  .ice-start-actions button, .ice-recent button, .ice-history-head button { min-height: 44px; }
+}

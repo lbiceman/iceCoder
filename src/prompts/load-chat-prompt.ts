@@ -4,11 +4,12 @@
  */
 
 import { promises as fsPromises } from 'node:fs';
+import path from 'node:path';
 import type { AssembledPrompt } from './types.js';
 import { PromptAssembler } from './prompt-assembler.js';
 import { applyEvaluationModePromptOverlay } from './evaluation-mode-prompt.js';
 import { LEGACY_PROJECT_INSTRUCTION_RELATIVE_PATH, loadProjectInstructions } from './project-instructions.js';
-import { getDefaultWorkDir } from '../cli/paths.js';
+import { DEFAULT_SYSTEM_PROMPT, getDefaultWorkDir, getRuntimeDataDir } from '../cli/paths.js';
 import { enabledUserRules, estimateUserRulesTokens, formatUserRulesList } from './user-rules.js';
 import { readUserRules } from './user-rules-store.js';
 
@@ -25,6 +26,19 @@ export interface LoadChatPromptOptions {
 
 export function shouldDisableRuntimeTools(): boolean {
   return process.env.ICE_EVAL_MODE === '1' || process.env.ICE_DISABLE_TOOLS === '1';
+}
+
+export function chatPromptPath(): string {
+  return process.env.ICE_SYSTEM_PROMPT_PATH
+    ? path.resolve(process.env.ICE_SYSTEM_PROMPT_PATH)
+    : path.join(getRuntimeDataDir(), 'system-prompt.md');
+}
+
+// 旧版安装写入过这个模板。仅比较原样默认值，保留用户编辑过的文件。
+const LEGACY_DEFAULT = '你是 **iceCoder**，一个拥有跨会话记忆能力的智能助手。\n回答使用与用户相同的语言。';
+
+function normalizedPrompt(text: string): string {
+  return text.trim().replace(/\r\n?/g, '\n');
 }
 
 /**
@@ -63,16 +77,16 @@ export async function loadAssembledChatPrompt(options: LoadChatPromptOptions = {
     console.log(`${prefix} 已加载用户规则 (${userRules.length} 条, 约 ${estimateUserRulesTokens(userRules)} tokens)`);
   }
 
-  const appendParts = [projectInstructions.content].filter(Boolean);
-  const appendPrompt = appendParts.length > 0 ? appendParts.join('\n\n') : undefined;
-  const systemPromptPath = options.systemPromptPath ?? process.env.ICE_SYSTEM_PROMPT_PATH;
+  const systemPromptPath = options.systemPromptPath ?? chatPromptPath();
   let customSystemPrompt: string | undefined;
   if (systemPromptPath) {
     try {
       const raw = (await fsPromises.readFile(systemPromptPath, 'utf-8')).trim();
-      const defaultPrompt = options.defaultSystemPrompt?.trim();
+      const builtIn = normalizedPrompt(raw);
+      const unchanged = builtIn === normalizedPrompt(options.defaultSystemPrompt ?? DEFAULT_SYSTEM_PROMPT)
+        || builtIn === LEGACY_DEFAULT;
       const isExplicitEnvPath = !!process.env.ICE_SYSTEM_PROMPT_PATH;
-      if (raw && (isExplicitEnvPath || !defaultPrompt || raw !== defaultPrompt)) {
+      if (raw && (isExplicitEnvPath || !unchanged)) {
         customSystemPrompt = raw;
         console.log(`${prefix} 已加载自定义系统提示词 (${systemPromptPath}, ${raw.length} 字符)`);
       }
@@ -82,11 +96,11 @@ export async function loadAssembledChatPrompt(options: LoadChatPromptOptions = {
   const assembled = assembler.assemble({
     customSystemPrompt,
     environment: {
-      workingDirectory: getDefaultWorkDir(),
+      workingDirectory: workspaceRoot,
       platform: process.platform === 'win32' ? 'win32' : process.platform,
       currentDate: new Date().toISOString().slice(0, 10),
     },
-    appendSystemPrompt: appendPrompt,
+    appendSystemPrompt: projectInstructions.content || undefined,
     userRules: userRulesList || undefined,
   });
   return isEvalMode

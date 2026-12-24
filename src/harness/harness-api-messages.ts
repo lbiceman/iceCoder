@@ -2,6 +2,7 @@ import type { UnifiedMessage } from '../llm/types.js';
 import {
   finalizeMessagesForApi,
   normalizeMessages,
+  prependContext,
 } from './context-assembler.js';
 import {
   releaseLegacyToolBudgetSeals,
@@ -10,6 +11,8 @@ import {
 
 /** 发送管道末尾注入的易变块（不进主历史） */
 export interface EphemeralInjections {
+  /** 本轮稳定的工作区、角色说明和记忆。每次裁剪之后重新附加并纳入预算。 */
+  sessionContext?: string | null;
   blocks?: string[];
 }
 
@@ -46,10 +49,19 @@ export function buildMessagesForLlm(
   const view = finalizeMessagesForApi(normalizeMessages(canonical.slice()));
   appendEphemeral(view, ephemeral);
 
-  return view.map((m) => ({
+  const wire = view.map((m) => ({
     ...m,
     content: m.apiSealedContent ?? m.content,
   }));
+  const context = ephemeral.sessionContext;
+  if (context) {
+    let index = 0;
+    while (wire[index]?.role === 'system') index++;
+    const first = wire[index];
+    if (first?.role === 'user') first.content = prependContext(first.content, context);
+    else wire.splice(index, 0, { role: 'user', content: context });
+  }
+  return wire;
 }
 
 /** @visibleForTesting */

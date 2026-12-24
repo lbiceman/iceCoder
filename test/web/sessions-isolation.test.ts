@@ -92,6 +92,19 @@ describe('Sessions REST: delete + migrate (multi-session isolation)', () => {
     expect(moved).toBe('# legacy notes');
   });
 
+  it('reports activity for old zero-count sessions without listing empty chats as active', async () => {
+    const rows = ['old', 'empty'].map(id => ({id, title:id, createdAt:1, updatedAt:2, messageCount:0}));
+    await fs.writeFile(path.join(tempDir, 'index.json'), JSON.stringify(rows));
+    await fs.writeFile(path.join(tempDir, 'old.json'), JSON.stringify([{role:'user',content:'test'}]));
+    await fs.writeFile(path.join(tempDir, 'empty.json'), '[]');
+    const res = await fetch(baseUrl);
+    expect(res.ok).toBe(true);
+    const { sessions } = await res.json() as {sessions:{lastActivityAt:number}[]};
+    expect(sessions[0].lastActivityAt).toBeGreaterThan(0);
+    expect(sessions[1].lastActivityAt).toBe(0);
+    expect(JSON.parse(await fs.readFile(path.join(tempDir, 'index.json'), 'utf8'))).toEqual(rows);
+  });
+
   it('DELETE /:id removes full file family including checkpoints subtree', async () => {
     const sessionId = 'sess-del';
     await fs.mkdir(tempDir, { recursive: true });

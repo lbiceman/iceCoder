@@ -30,12 +30,19 @@ export const AGENT_LIMITS = {
   tools: 80,
 } as const;
 
+export type AgentMemoryPolicy = 'off' | 'read' | 'auto';
+
+function isMemoryPolicy(value: unknown): value is AgentMemoryPolicy {
+  return value === 'off' || value === 'read' || value === 'auto';
+}
+
 export interface AgentProfile {
   id: string;
   name: string;
   description: string;
   prompt: string;
   tools: string[];
+  memory?: AgentMemoryPolicy;
   createdAt: string;
   updatedAt: string;
 }
@@ -106,21 +113,21 @@ export interface AgentDraft {
   description?: unknown;
   prompt?: unknown;
   tools?: unknown;
+  memory?: unknown;
 }
 
-export function parseAgentDraft(body: AgentDraft, existingId?: string): {
-  id: string;
-  name: string;
-  description: string;
-  prompt: string;
-  tools: string[];
-} {
+export function parseAgentDraft(body: AgentDraft, existingId?: string): Omit<AgentProfile, 'createdAt' | 'updatedAt'> {
+  const { memory } = body;
+  if (memory !== undefined && !isMemoryPolicy(memory)) {
+    throw new AgentWriteError('记忆设置须为 off、read 或 auto', 400);
+  }
   const id = existingId ?? assertAgentCommand(body.id);
   return {
     id,
     name: assertText(body.name, '名称', AGENT_LIMITS.name, true),
     description: assertText(body.description ?? '', '说明', AGENT_LIMITS.description, false),
     prompt: assertText(body.prompt, '提示词', AGENT_LIMITS.prompt, true),
+    ...(memory ? { memory } : {}),
     tools: normalizeAgentTools(body.tools),
   };
 }
@@ -134,6 +141,7 @@ export function isAgentProfile(value: unknown): value is AgentProfile {
     && row.name.trim().length > 0
     && typeof row.prompt === 'string'
     && row.prompt.trim().length > 0
+    && (row.memory === undefined || isMemoryPolicy(row.memory))
     && Array.isArray(row.tools)
     && row.tools.every((name) => typeof name === 'string');
 }

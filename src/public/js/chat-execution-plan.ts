@@ -113,6 +113,7 @@ export const ChatExecutionPlan = (() => {
 
   // 挂载模式与承载容器：桌面 = 右侧停靠 aside；移动 = 顶部条 + 底部 sheet（设计 §6）。
   let mountedMode = null;      // 'desktop' | 'mobile'
+  let workspaceSlot = null;
   let hostEl = null;          // 承载工作台/footer 的容器（桌面=rootEl，移动=mobileSheetEl）
   let mobileBarEl = null;      // 移动端顶部一行入口「执行 X/N ▸」
   let mobileSheetEl = null;    // 移动端底部 sheet
@@ -638,6 +639,7 @@ export const ChatExecutionPlan = (() => {
 
   /** 当前形态是否处于「呈现中」（供 tick 判活）。 */
   function isShowing() {
+    if (workspaceSlot && hostEl?.parentNode === workspaceSlot) return !!workspaceSlot.getClientRects().length;
     if (mountedMode === 'mobile') {
       return !!(mobileBarEl && mobileBarEl.classList.contains('etl-mbar--open'));
     }
@@ -646,6 +648,29 @@ export const ChatExecutionPlan = (() => {
 
   function applyVisibility() {
     try {
+      if (workspaceSlot) {
+        const available = capabilityEnabled && !isPanelSuppressed();
+        workspaceSlot.dataset.unavailable = !available ? 'true' : 'false';
+        // The mobile work home shares the composer but has no standalone activity sheet.
+        if (available && (pageActive || document.body.dataset.page === 'work')) {
+          const previous = hostEl;
+          const panel = ensureMounted();
+          if (panel) {
+            if (panel.parentNode !== workspaceSlot) workspaceSlot.append(panel);
+            closeSheetDom();
+            document.body.classList.remove('etl-panel-open');
+            syncPetVisibility(false);
+            mobileBarEl?.classList.remove('etl-mbar--open');
+            panel.classList.remove('etl-panel--open');
+            panel.setAttribute('aria-hidden', 'false');
+            if (panel !== previous) fullRender();
+            startTick();
+            return;
+          }
+          workspaceSlot.dataset.unavailable = 'true';
+        }
+        if (hostEl?.parentNode === workspaceSlot) document.body.append(hostEl);
+      }
       // 主开关关闭时不得残留面板 DOM；计划状态仍保留，重新开启时再按需挂载。
       if (isPanelSuppressed()) {
         teardownMounts();
@@ -691,6 +716,17 @@ export const ChatExecutionPlan = (() => {
       safeWarn('applyVisibility', e);
       teardownMounts();
     }
+  }
+
+  // Reuse the live panel, including its listeners, chapter selection and shell dock.
+  // Docking must never change the user's standalone visibility preferences.
+  function setWorkspaceSlot(slot) {
+    if (!slot && workspaceSlot && hostEl?.parentNode === workspaceSlot) {
+      document.body.append(hostEl);
+      hostEl.setAttribute('aria-hidden', 'true');
+    }
+    workspaceSlot = slot;
+    applyVisibility();
   }
 
   /**
@@ -4220,7 +4256,9 @@ export const ChatExecutionPlan = (() => {
       if (!window.ChatExecutionPlanBridge
         || typeof window.ChatExecutionPlanBridge.isEnabled !== 'function'
         || !window.ChatExecutionPlanBridge.isEnabled()) return;
-      expand();
+      if (document.querySelector('[data-workspace-tool="toggle"]')) {
+        void import('./review-ui.ts').then(({showWorkspace}) => showWorkspace('execution'));
+      } else expand();
     } catch (e) {
       safeWarn('requestExpandFromPet', e);
     }
@@ -4715,6 +4753,7 @@ export const ChatExecutionPlan = (() => {
 
   return {
     setPlan,
+    setWorkspaceSlot,
     applyPatch,
     clear,
     setVisible,

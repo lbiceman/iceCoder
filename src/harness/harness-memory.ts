@@ -1,25 +1,10 @@
-/**
- * Harness 记忆集成层（v5 — CoN + JSON 结构化读取策略）。
- *
- * 优化项：
- * 1. 主代理直接写入 + 后台提取互斥（hasMemoryWritesSince）
- * 2. 记忆漂移警告（memoryFreshnessNote 已在 memory-prompt 中增强）
- * 3. 并发控制（sequential 包装 + inProgress 互斥 + trailing run）
- * 4. 锁机制（ConsolidationLock 用于 autoDream）
- * 5. 远程配置（getDynamicConfig 动态加载阈值）
- * 6. 闭包隔离（initExtractionGuard 每会话独立状态）
- * 7. 召回去重（alreadySurfaced 跨轮次去重）
- * 8. 主代理互斥（检测主代理写入记忆后跳过后台提取）
- * 9. 会话笔记连续性（SessionMemory 在压缩后保持连续性）
- * 10. 话题切换检测 — 多轮记忆注入（v3）
- * 11. 会话记忆响应验证 — 写入前校验 10-section 格式（v3）
- * 12. 被动确认 — 提取后通知用户记住了什么（v4）
- * 13. 偏好正则扩充 — 祈使句 + 否定偏好 + 风格偏好（v4）
- * 14. CoN + JSON 结构化读取 — 读取完整记忆内容，JSON 格式呈现，
- *     Chain-of-Note 指令要求先提取再推理（v5 新增，基于 LongMemEval ICLR 2025）
- */
-
+/** Coordinates request-scoped recall, session notes and long-term extraction. */
 import path from 'node:path';
+import { currentTurnMessages, sessionMemoryRuntime, type SessionMemoryRuntime } from './session-memory-runtime.js';
+import { updateSessionNotes } from './session-notes-writer.js';
+import { projectMemory, type RequestMemory } from './request-memory.js';
+import { readNotesVersion } from './notes-coverage.js';
+import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
 import { existsSync, promises as fs } from 'node:fs';
 import type { HarnessStepEvent, MemoryStepKind, StopReason } from './types.js';
 import type { UnifiedMessage } from '../llm/types.js';
@@ -29,6 +14,7 @@ import type { MemoryHeader } from '../memory/file-memory/types.js';
 import { scanMemoryFiles } from '../memory/file-memory/index.js';
 import { getScannerCache } from '../memory/file-memory/memory-scanner-cache.js';
 import { recallRelevantMemories, filterByContextRelevance, filterByBudget, invalidateRescueCache, scanRecallSources, dedupeConflictingMemories, LLM_RECALL_TIMEOUT_MS } from '../memory/file-memory/memory-recall.js';
+import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
 import { LLMMemoryExtractor } from '../memory/file-memory/memory-llm-extractor.js';
 import { MemoryDream } from '../memory/file-memory/memory-dream.js';
 import { scheduleAutoDream } from '../memory/file-memory/memory-dream-runner.js';
@@ -40,8 +26,8 @@ import {
 import type { MemoryTelemetry, RecallTelemetry } from '../memory/file-memory/memory-telemetry.js';
 import { estimateMessageTokens, estimateMessagesTokens } from '../llm/token-estimator.js';
 import {
-  clipMessagesForExtraction, countExtractionConversationMessages, countToolCallsSince, EXTRACTION_CHUNK_SIZE,
-  getLatestUserMessage, hasMemoryWritesSince, hasToolCallsInLastAssistantTurn, hasTopicShifted, selectMemoryText,
+  clipMessagesForExtraction, countToolCallsSince, EXTRACTION_CHUNK_SIZE,
+  getLatestUserMessage, hasMemoryWritesSince, hasTopicShifted, selectMemoryText,
 } from './memory-conversation.js';
 import { buildStructuredMemoryItems, filterMemoriesForExecutionIntent, fitMemoryPrompt } from './memory-recall-view.js';
 export { countExtractionConversationMessages, hasTopicShifted, isEligibleLatestUserMessageContent } from './memory-conversation.js';
@@ -52,7 +38,6 @@ import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import { evaluateMemoryExtractionGate, type MemoryExtractionGateResult } from './memory-extraction-gate.js';
 import {
   isSessionContextWriteStale,
-  sessionContextWriteEpoch,
 } from './session-context-write-gate.js';
 import {
   MEMORY_MAX_RELEVANT,
@@ -64,11 +49,9 @@ import {
 import {
   registerAgentMemoryWriteGuard,
   createRememberSignalWriteGuard,
-  resolveMessageForRememberWriteGuard,
+  declinesMemoryWrite,
   getOrCreateSessionLongTermMemoryWriteCap,
-  registerLongTermMemoryWriteCap,
-  releaseLongTermMemoryWriteCap,
-  recordLongTermMemoryWriteSuccess,
+  releaseRememberGuard,
   type LongTermMemoryWriteCap,
 } from '../memory/file-memory/memory-write-pipeline.js';
 
@@ -116,10 +99,6 @@ function emitMemoryStep(
 const COARSE_RECALL_MULTIPLIER = 6;
 /** 回退召回倍数 */
 const FALLBACK_RECALL_MULTIPLIER = 2;
-/** 会话记忆 LLM 最大输出 token */
-const SESSION_MEMORY_LLM_MAX_TOKENS = 4096;
-/** 会话记忆净化前缀消息数 */
-const SESSION_MEMORY_SANITIZED_PREFIX_LIMIT = 50;
 /** 标准召回最短间隔（毫秒）；同样 manifest + 用户问题且上轮已注入时跳过。0=禁用。ICE_STANDARD_RECALL_COOLDOWN_SEC */
 const STANDARD_RECALL_COOLDOWN_MS = (() => {
   const raw = process.env.ICE_STANDARD_RECALL_COOLDOWN_SEC;
@@ -129,23 +108,13 @@ const STANDARD_RECALL_COOLDOWN_MS = (() => {
   if (n <= 0) return 0;
   return n * 1000;
 })();
-/** 会话记忆 LLM 前：净化前缀总字符下限（非 force） */
-const SESSION_MEMORY_PREFIX_MIN_CHARS = 320;
-/** 校验失败后重试时附带上一轮草稿的最大字符（避免撑爆上下文） */
-const SESSION_MEMORY_RETRY_PREVIEW_CHARS = 8000;
-/** 会话记忆校验失败后指数退避基础/上限（毫秒） */
-const SESSION_MEMORY_BACKOFF_BASE_MS = 20_000;
-const SESSION_MEMORY_BACKOFF_MAX_MS = 300_000;
-
 function standardRecallCooldownKey(manifestHash: string, userMsg: string, topicSwitched: boolean): string {
   return `${manifestHash}\n${userMsg}\n${topicSwitched ? '1' : '0'}`;
 }
 
 import {
   sequential,
-  initExtractionGuard,
   drainExtractions,
-  type ExtractionGuardState,
   type ExtractionQueueContext,
 } from '../memory/file-memory/memory-concurrency.js';
 import {
@@ -156,18 +125,9 @@ import {
   getFeedbackConfig,
 } from '../memory/file-memory/memory-remote-config.js';
 import {
-  initSessionMemoryState,
-  shouldUpdateSessionMemory,
-  setupSessionMemoryFile,
-  buildSessionMemoryUpdatePrompt,
   getSessionMemoryContent,
   truncateSessionMemoryForCompact,
   isSessionMemoryEmpty,
-  validateSessionMemoryContent,
-  readPackageJsonTestFacts,
-  buildRuntimeEvidenceSection,
-  mergeRuntimeEvidenceIntoNotes,
-  buildTestStackContradictionWarning,
   parsePersistedRuntime,
   type SessionMemoryState,
 } from '../memory/file-memory/session-memory.js';
@@ -179,6 +139,8 @@ import type { RepoContext } from './repo-context.js';
  * HarnessMemoryIntegration 配置。
  */
 export interface HarnessMemoryConfig {
+  onNotice?: (notice: string) => void;
+  readOnly?: boolean;
   memoryDir?: string;
   fileMemoryManager?: FileMemoryManager;
   /** 会话数据目录（会话笔记） */
@@ -239,7 +201,10 @@ export class HarnessMemoryIntegration {
   private telemetry: MemoryTelemetry;
 
   // ── 闭包隔离的状态 ──
-  private extractionGuard: ExtractionGuardState;
+  private readonly runtime: SessionMemoryRuntime;
+  private readonly writeGuard = createRememberSignalWriteGuard(() => this.activeUserMessageForGate());
+  private readonly readOnly: boolean;
+  private readonly notice?: (notice: string) => void;
   private sessionMemoryState: SessionMemoryState;
 
   // ── 每次 dream 使用新实例（闭包隔离） ──
@@ -258,20 +223,22 @@ export class HarnessMemoryIntegration {
   private lastInjectionUserMessage = '';
   /** 本轮是否已注入记忆（每轮 user 消息最多注入一次） */
   private injectedForCurrentMessage = false;
-  private currentMessages: UnifiedMessage[] = [];
-  /** 上次提取时的消息索引（用于主代理互斥检测） */
-  private lastExtractionMessageIndex = 0;
-  /** 提取轮次计数器（用于节流） */
-  private extractionTurnCounter = 0;
+  private supplements: string[] = [];
   /** 记忆目录是否存在（延迟检测，避免对不存在的目录触发提取） */
   private memoryDirExists: boolean | null = null;
   /** 被动确认队列 — 提取完成后暂存摘要，下次返回时附加给用户 */
-  private _extractionNotices: string[] = [];
+  private notify(notice: string): void {
+    if (this.notice) this.notice(notice);
+    else this.runtime.notices.push(notice);
+  }
   /** 会话内去重：已注入的记忆 ID 集合（manifest 变化时清空） */
   private injectedMemoryIds = new Set<string>();
   /** 上次 manifest 指纹（用于检测记忆文件变化） */
   private lastManifestHash = '';
   private refreshPending = false;
+  private recallRows: MemoryHeader[] = [];
+  private projecting = false;
+  private recordSelected?: (rows: MemoryHeader[]) => void;
   /** 记忆目录是否有有效记忆文件（延迟检测，manifest 变化时刷新） */
   private hasMemories: boolean | null = null;
   /** 连续空召回计数（用于冷却机制） */
@@ -281,21 +248,10 @@ export class HarnessMemoryIntegration {
   private lastCoarsePreLlmMessage = '';
   /** 工作区根（package.json） */
   private workspaceRoot: string;
-  /** 最近一次被动确认的记忆信息（用于检测用户反馈） */
-  private lastConfirmedMemories: {
-    filenames: string[];
-    timestamp: number;
-    turnCount: number;
-  } | null = null;
-
   // ── sequential 包装的函数 ──
   private sequentialExtract: (ctx: ExtractionQueueContext) => Promise<void>;
   private sequentialAdjustConfidence: (filenames: string[], delta: number) => Promise<void>;
 
-  /** 连续会话记忆校验失败次数（用于退避） */
-  private sessionMemoryRejectStreak = 0;
-  /** 会话记忆 LLM 最早可重试时间 */
-  private sessionMemoryBackoffUntil = 0;
   /** 标准召回冷却：上次完成的 query+manifest 键 */
   private lastStandardRecallCooldownKey = '';
   private lastStandardRecallCompleteAt = 0;
@@ -307,13 +263,12 @@ export class HarnessMemoryIntegration {
   /** onLoopEnd 时已运行命令（ops 门控） */
   private loopEndCommandsRun: string[] = [];
   /** 本会话已成功 Extract 写盘次数（≤1） */
-  private sessionSuccessfulExtractCount = 0;
+  private get sessionSuccessfulExtractCount() { return this.runtime.successful; }
+  private set sessionSuccessfulExtractCount(n: number) { this.runtime.successful = n; }
   /** 本会话 Extract 累计写盘条数 */
   private sessionExtractWrittenCount = 0;
-  /** 本会话主代理+Extract 共用的长期记忆写配额（按 sessionId 跨 Harness 实例保留） */
+  /** Only legacy file tool writes share the automatic extraction guard. */
   private sessionMemoryWriteCap!: LongTermMemoryWriteCap;
-  /** 上次提取时的工具调用计数 cursor */
-  private toolCallsAtLastExtract = 0;
   private readonly disabled: boolean;
 
   constructor(config: HarnessMemoryConfig) {
@@ -325,29 +280,16 @@ export class HarnessMemoryIntegration {
 
     this.workspaceRoot = config.workspaceRoot ?? process.cwd();
 
-    // 闭包隔离：每个 HarnessMemoryIntegration 实例有独立状态
-    this.extractionGuard = initExtractionGuard();
-    this.sessionMemoryState = initSessionMemoryState(
-      config.sessionDir || 'data/sessions',
-      config.sessionId || 'default',
-    );
+    this.runtime = sessionMemoryRuntime(config.sessionDir, this.sessionId, this.workspaceRoot, this.memoryDir);
+    this.sessionMemoryState = this.runtime.notes;
+    this.notice = config.onNotice;
+    this.readOnly = !!config.readOnly || this.disabled;
     this.memoryDream = new MemoryDream();
     this.llmExtractor = new LLMMemoryExtractor({ enablePromptCache: true });
 
     this.sessionMemoryWriteCap = getOrCreateSessionLongTermMemoryWriteCap(this.sessionId);
-    registerLongTermMemoryWriteCap(this.sessionMemoryWriteCap);
-
-    registerAgentMemoryWriteGuard(
-      createRememberSignalWriteGuard(() => this.messageForRememberWriteGuard()),
-      this.sessionId,
-    );
-
-    // 并发控制：sequential 包装确保提取不重叠
-    this.sequentialExtract = sequential(
-      async (ctx: ExtractionQueueContext) => {
-        await this._extractMemoriesImpl(ctx);
-      },
-    );
+    if (!this.readOnly) registerAgentMemoryWriteGuard(this.writeGuard, this.sessionId);
+    this.sequentialExtract = ctx => this.runtime.enqueue('extract', () => this._extractMemoriesImpl(ctx));
     this.sequentialAdjustConfidence = sequential(
       async (filenames: string[], delta: number) => {
         await this._adjustConfidenceImpl(filenames, delta);
@@ -355,23 +297,18 @@ export class HarnessMemoryIntegration {
     );
   }
 
-  private messageForRememberWriteGuard(): string {
-    return resolveMessageForRememberWriteGuard([
-      this.triggerUserMessage,
-      getLatestUserMessage(this.currentMessages),
-      this.currentUserMessage,
-    ]);
+  /** Never allow the older task goal or injected skill text to authorize writes. */
+  private activeUserMessageForGate(): string {
+    if (isSessionContextWriteStale(this.sessionId, this.runtime.epoch)) return '';
+    return [this.triggerUserMessage, ...this.supplements].join('\n').trim();
   }
 
-  /** Extract / feedback 门控用：优先本轮 trigger，避免 sessionGoalAnchor 覆盖「记住」 */
-  private activeUserMessageForGate(): string {
-    return this.triggerUserMessage.trim()
-      || getLatestUserMessage(this.currentMessages)
-      || this.currentUserMessage;
+  addUserSupplement(text: string): void {
+    if (!this.readOnly) this.supplements.push(text);
   }
 
   get enabled(): boolean {
-    return !!(this.memoryDir || this.fileMemoryManager);
+    return !this.disabled && !!(this.memoryDir || this.fileMemoryManager);
   }
 
   // ─── 生命周期方法 ───
@@ -388,11 +325,10 @@ export class HarnessMemoryIntegration {
     options?: { triggerUserMessage?: string; messages?: UnifiedMessage[]; workspaceRoot?: string },
   ): void {
     if (options?.workspaceRoot) this.workspaceRoot = options.workspaceRoot;
+    if (!this.readOnly) registerAgentMemoryWriteGuard(this.writeGuard, this.sessionId);
     this.currentUserMessage = sessionGoalAnchor;
-    this.triggerUserMessage = options?.triggerUserMessage?.trim() || sessionGoalAnchor;
-    if (options?.messages) {
-      this.currentMessages = options.messages;
-    }
+    this.triggerUserMessage = (options?.triggerUserMessage ?? sessionGoalAnchor).trim();
+    this.supplements = [];
     this.llmAdapter = llmAdapter;
     this.injectedForCurrentMessage = false;
     this.lastCoarsePreLlmMessage = '';
@@ -404,7 +340,9 @@ export class HarnessMemoryIntegration {
     }
 
     // ── 用户反馈检测 ──
-    this.detectFeedback(this.triggerUserMessage);
+    if (!this.readOnly && !declinesMemoryWrite(this.triggerUserMessage) && !isMemoryLookupOnly(this.triggerUserMessage)) {
+      this.detectFeedback(this.triggerUserMessage);
+    }
 
     // 异步预取（fire-and-forget，记忆库为空时跳过）
     if (this.fileMemoryManager && this.memoryDirExists) {
@@ -425,7 +363,7 @@ export class HarnessMemoryIntegration {
     }
     let rows = await scanRecallSources(this.memoryDir, this.workspaceRoot);
     // Direct edits outside the memory manager do not invalidate its TTL cache.
-    const stale = await Promise.all(rows.filter(row => previous.has(row.filename)).map(async row =>
+    const stale = await Promise.all(rows.filter(row => previous.has(row.filename) || row.evidenceStrength === 'explicit').map(async row =>
       (await fs.stat(row.filePath).catch(() => null))?.mtimeMs !== (row.fileMtimeMs ?? row.mtimeMs)));
     if (stale.some(Boolean)) {
       getScannerCache().invalidate(this.memoryDir);
@@ -447,6 +385,7 @@ export class HarnessMemoryIntegration {
       this.injectedMemoryIds = retained;
       this.surfacedMemoryPaths = new Set(current.filter(row => retained.has(row.filename)).map(row => row.filePath));
     }
+    this.recallRows = current;
     this.hasMemories = current.length > 0;
     this.lastManifestHash = manifest;
   }
@@ -465,11 +404,32 @@ export class HarnessMemoryIntegration {
    */
   async injectMemoryContext(
     messages: UnifiedMessage[],
-    options?: { mode?: InjectMemoryMode; onStep?: (event: HarnessStepEvent) => void },
+    options?: { mode?: InjectMemoryMode; onStep?: (event: HarnessStepEvent) => void;
+      project?: (memory: RequestMemory) => void },
   ): Promise<void> {
     if (this.disabled) return;
     if (!this.memoryDir && !this.fileMemoryManager) return;
     await this.refreshRetainedMemories(messages);
+    if (options?.project) {
+      const view = messages.slice();
+      this.projecting = true;
+      this.recordSelected = undefined;
+      try {
+        await this.collectRecall(view, { mode: options.mode });
+        options.project(await projectMemory(getLatestUserMessage(messages), view, this.recallRows,
+          this.estimateContextWindow(), options.onStep, this.recordSelected));
+      } finally {
+        this.projecting = false;
+      }
+      return;
+    }
+    return this.collectRecall(messages, options);
+  }
+
+  private async collectRecall(
+    messages: UnifiedMessage[],
+    options?: { mode?: InjectMemoryMode; onStep?: (event: HarnessStepEvent) => void },
+  ): Promise<void> {
     if (this.hasMemories === false) return;
 
     const latestUserMsg = getLatestUserMessage(messages) || this.currentUserMessage;
@@ -550,7 +510,7 @@ export class HarnessMemoryIntegration {
         coarseK,
         prefetchedPaths,
         topicSwitched,
-        { workspaceRoot: this.workspaceRoot, sideQueryTimeoutMs: MEMORY_SIDE_QUERY_TIMEOUT_MS },
+        { workspaceRoot: this.workspaceRoot, deferAccounting: this.projecting, sideQueryTimeoutMs: MEMORY_SIDE_QUERY_TIMEOUT_MS },
       );
 
       if (recallResult.memories.length > 0) {
@@ -710,7 +670,7 @@ export class HarnessMemoryIntegration {
         topK,
         prefetchedPaths,
         false,
-        { relaxed: true, workspaceRoot: this.workspaceRoot },
+        { relaxed: true, workspaceRoot: this.workspaceRoot, deferAccounting: this.projecting },
       );
 
       if (recallResult.memories.length === 0) {
@@ -833,7 +793,8 @@ ${candidateList}`;
     options?: { stopReason?: StopReason; verified?: boolean },
   ): Promise<void> {
     // Eval mode: skip all memory extraction to save tokens
-    if (process.env.ICE_EVAL_MODE === '1') {
+    releaseRememberGuard(this.sessionId, this.writeGuard);
+    if (this.readOnly || process.env.ICE_EVAL_MODE === '1') {
       return;
     }
     if (options?.stopReason !== 'model_done') {
@@ -846,23 +807,17 @@ ${candidateList}`;
     this.loopEndTaskIntent = runtimeSnapshots?.task.intent;
     this.loopEndTotalInputTokens = totalInputTokens;
     this.loopEndCommandsRun = runtimeSnapshots?.repo.commandsRun ?? [];
-    this.currentMessages = messages;
 
     // ── 主代理互斥检测 ──
-    const conversationEndIndex = countExtractionConversationMessages(messages);
+    const turn = currentTurnMessages(messages);
+    if (turn.length) turn[0] = { role: 'user', content: this.triggerUserMessage };
     if (options?.verified === false) {
       // Session notes may be useful on resume. Do not promote an unverified claim to a long-term fact.
-      this.lastExtractionMessageIndex = Math.max(this.lastExtractionMessageIndex, conversationEndIndex);
+      await this.logExtractSkip('unverified').catch(() => {});
     } else if (hasMemoryWritesSince(
-      messages,
-      this.lastExtractionMessageIndex,
-      this.workspaceRoot,
+      turn, 0, this.workspaceRoot,
     )) {
       console.debug('[harness-memory] 跳过提取 — 主代理已直接写入记忆文件');
-      this.lastExtractionMessageIndex = Math.max(
-        this.lastExtractionMessageIndex,
-        conversationEndIndex,
-      );
       await this.logExtractSkip('agent_wrote').catch((e) =>
         console.debug('[harness-memory] 记忆后台副作用失败:', e instanceof Error ? e.message : e),
       );
@@ -870,10 +825,11 @@ ${candidateList}`;
       // 冻结门控与游标：后台提取完成前下一 Turn 不得覆盖 triggerUserMessage / 游标
       const extractCtx: ExtractionQueueContext = {
         workspaceRoot: this.workspaceRoot,
-        messages: [...messages],
+        messages: turn,
+        epoch: this.runtime.epoch,
         turnCount,
         gateUserMessage: this.activeUserMessageForGate(),
-        conversationStartIndex: this.lastExtractionMessageIndex,
+        conversationStartIndex: 0,
         taskIntent: this.loopEndTaskIntent,
         totalInputTokens: this.loopEndTotalInputTokens,
         commandsRun: [...this.loopEndCommandsRun],
@@ -885,7 +841,10 @@ ${candidateList}`;
 
     // ── 会话记忆更新（后台；单次 LLM 可达 60s+，勿阻塞 loop 返回） ──
     if (totalInputTokens !== undefined) {
-      void this.maybeUpdateSessionMemory(messages, totalInputTokens, false, runtimeSnapshots).catch((err) => {
+      const snapshot = messages.slice();
+      void this.runtime.enqueue('notes', () => this.maybeUpdateSessionMemory(
+        snapshot, estimateMessagesTokens(snapshot), false, runtimeSnapshots,
+      )).catch((err) => {
         console.debug('[harness-memory] maybeUpdateSessionMemory failed:', err instanceof Error ? err.message : err);
       });
     }
@@ -907,9 +866,11 @@ ${candidateList}`;
     repoContext: RepoContext,
     _options: { completionAuthority?: 'checkpoint' | 'legacy-notes' } = {},
   ): Promise<boolean> {
+    if (this.disabled) return false;
     const raw = await getSessionMemoryContent(this.sessionMemoryState);
-    if (!raw) return false;
-    const parsed = parsePersistedRuntime(raw);
+    const notes = raw && readNotesVersion(raw, this.workspaceRoot);
+    if (!notes) return false;
+    const parsed = parsePersistedRuntime(notes.body);
     if (!parsed) return false;
     taskState.applySnapshot(parsed.task);
     repoContext.applySnapshot(parsed.repo);
@@ -921,10 +882,13 @@ ${candidateList}`;
    * 获取会话笔记内容（用于上下文压缩后注入，保持连续性）。
    */
   async getSessionMemoryForCompact(): Promise<string | null> {
+    if (this.disabled) return null;
     const content = await getSessionMemoryContent(this.sessionMemoryState);
-    if (!content || isSessionMemoryEmpty(content)) return null;
-    const { truncatedContent } = truncateSessionMemoryForCompact(content);
-    return truncatedContent;
+    const notes = content && readNotesVersion(content, this.workspaceRoot);
+    if (!notes || isSessionMemoryEmpty(notes.body)) return null;
+    const { truncatedContent } = truncateSessionMemoryForCompact(notes.body);
+    const stamp = content!.startsWith('<!-- ice-notes-v1 ') ? content!.split('\n', 1)[0] + '\n' : '';
+    return stamp + truncatedContent;
   }
 
   /**
@@ -934,8 +898,7 @@ ${candidateList}`;
    * 返回格式示例：["💾 已记住：你偏好 TypeScript + Vitest"]
    */
   flushExtractionNotices(): string[] {
-    const notices = [...this._extractionNotices];
-    this._extractionNotices = [];
+    const notices = this.runtime.notices.splice(0);
     return notices;
   }
 
@@ -943,15 +906,12 @@ ${candidateList}`;
    * 清理资源。
    */
   dispose(): void {
-    registerAgentMemoryWriteGuard(null, this.sessionId);
-    releaseLongTermMemoryWriteCap(this.sessionMemoryWriteCap);
-    this.currentMessages = [];
+    releaseRememberGuard(this.sessionId, this.writeGuard);
+    this.supplements = [];
     this.surfacedMemoryPaths.clear();
     this.injectedMemoryIds.clear();
     this.lastManifestHash = '';
-    this.lastConfirmedMemories = null;
     this.llmAdapter = null;
-    this._extractionNotices = [];
     this.lastCoarsePreLlmMessage = '';
   }
 
@@ -959,7 +919,7 @@ ${candidateList}`;
    * 等待所有进行中的提取完成（用于优雅关闭）。
    */
   async drain(timeoutMs?: number): Promise<void> {
-    await drainExtractions(this.extractionGuard, timeoutMs);
+    await drainExtractions({ inFlightExtractions: this.runtime.pending }, timeoutMs);
   }
 
   // ─── 私有方法 ───
@@ -970,7 +930,14 @@ ${candidateList}`;
     recallPhase: NonNullable<RecallTelemetry['recallPhase']>,
     selectedMemories: MemoryHeader[],
     dedupCount: number,
+    confirmed = false,
   ): Promise<void> {
+    if (this.projecting && !confirmed) {
+      this.recordSelected = rows => {
+        void this.logRecallTelemetry(recallResult, latestUserMsg, recallPhase, rows, dedupCount, true);
+      };
+      return;
+    }
     await this.telemetry.logRecall({
       candidateCount: (recallResult?.memories.length ?? 0) + this.surfacedMemoryPaths.size,
       selectedCount: selectedMemories.length,
@@ -989,15 +956,15 @@ ${candidateList}`;
    * 超时重置：超过 maxTurnsToFeedback 轮未反馈则清除。
    */
   private detectFeedback(userMessage: string): void {
-    if (!this.lastConfirmedMemories) return;
+    if (!this.runtime.lastConfirmed) return;
 
     const fbCfg = getFeedbackConfig();
     if (!fbCfg.enabled) return;
 
     // 超时检查
-    this.lastConfirmedMemories.turnCount++;
-    if (this.lastConfirmedMemories.turnCount > fbCfg.maxTurnsToFeedback) {
-      this.lastConfirmedMemories = null;
+    this.runtime.lastConfirmed.turnCount++;
+    if (this.runtime.lastConfirmed.turnCount > fbCfg.maxTurnsToFeedback) {
+      this.runtime.lastConfirmed = null;
       return;
     }
 
@@ -1005,25 +972,30 @@ ${candidateList}`;
     const msg = userMessage.trim();
     if (msg.length > 50) return;
 
-    const msgLower = msg.toLowerCase();
+    const msgLower = msg.toLowerCase().replace(/[。！!.]+$/, '');
+    // A substring like “对” in “对比这两个文件” is not confirmation.
+    if (Date.now() - this.runtime.lastConfirmed.timestamp > 5 * 60_000) {
+      this.runtime.lastConfirmed = null;
+      return;
+    }
 
     // 否定检测
-    const isNegative = fbCfg.negativeKeywords.some(kw => msgLower.includes(kw.toLowerCase()));
+    const isNegative = fbCfg.negativeKeywords.some(kw => msgLower === kw.toLowerCase());
     if (isNegative) {
-      const filenames = this.lastConfirmedMemories.filenames;
+      const filenames = this.runtime.lastConfirmed.filenames;
       console.debug(`[harness-memory] 用户否定反馈: ${filenames.join(', ')}`);
       this.sequentialAdjustConfidence(filenames, -0.5).catch((e) => console.debug('[harness-memory] 负反馈置信度调整失败:', e instanceof Error ? e.message : e));
-      this.lastConfirmedMemories = null;
+      this.runtime.lastConfirmed = null;
       return;
     }
 
     // 肯定检测
-    const isPositive = fbCfg.positiveKeywords.some(kw => msgLower.includes(kw.toLowerCase()));
+    const isPositive = fbCfg.positiveKeywords.some(kw => msgLower === kw.toLowerCase());
     if (isPositive) {
-      const filenames = this.lastConfirmedMemories.filenames;
+      const filenames = this.runtime.lastConfirmed.filenames;
       console.debug(`[harness-memory] 用户肯定反馈: ${filenames.join(', ')}`);
       this.sequentialAdjustConfidence(filenames, 0.2).catch((e) => console.debug('[harness-memory] 正反馈置信度调整失败:', e instanceof Error ? e.message : e));
-      this.lastConfirmedMemories = null;
+      this.runtime.lastConfirmed = null;
       return;
     }
   }
@@ -1036,10 +1008,12 @@ ${candidateList}`;
    */
   private async _adjustConfidenceImpl(filenames: string[], delta: number): Promise<void> {
     for (const filename of filenames) {
-      const filePath = path.join(this.memoryDir, filename);
+      const filePath = path.resolve(this.memoryDir, filename);
+      const dir = path.dirname(filePath);
+      if (![path.resolve(this.memoryDir), resolveUserMemoryDir()].includes(dir)) continue;
       try {
         const content = await fs.readFile(filePath, 'utf-8');
-        const match = content.match(/confidence:\s*([\d.]+)/);
+        const match = content.match(/^confidence:\s*([\d.]+)/m);
         if (!match) continue;
 
         const current = parseFloat(match[1]);
@@ -1057,10 +1031,12 @@ ${candidateList}`;
         newConfidence = Math.round(newConfidence * 100) / 100;
 
         const updated = content.replace(
-          /confidence:\s*[\d.]+/,
+          /^confidence:\s*[\d.]+/m,
           `confidence: ${newConfidence}`,
         );
-        await fs.writeFile(filePath, updated, 'utf-8');
+        await writeFileAtomic(filePath, updated, 'utf-8', () =>
+          !isSessionContextWriteStale(this.sessionId, this.runtime.epoch));
+        getScannerCache().invalidate(dir);
 
         // 使扫描缓存失效（文件内容已变更）
         getScannerCache().invalidate(this.memoryDir);
@@ -1076,8 +1052,9 @@ ${candidateList}`;
   /** Replace older recall only when a fresh, relevant result actually fits. */
   private fitRecall(messages: UnifiedMessage[], items: StructuredMemoryItem[], method: string) {
     const windowSize = this.estimateContextWindow();
-    const nonMemory = estimateMessagesTokens(messages.filter(m => !isMemoryPrompt(m)));
-    const budget = Math.min(memoryPromptBudget(windowSize), Math.floor(windowSize * 0.85) - nonMemory);
+    const nonMemory = this.projecting ? 0 : estimateMessagesTokens(messages.filter(m => !isMemoryPrompt(m)));
+    const budget = this.projecting ? memoryPromptBudget(windowSize)
+      : Math.min(memoryPromptBudget(windowSize), Math.floor(windowSize * 0.85) - nonMemory);
     const fitted = fitMemoryPrompt(items, method, budget);
     if (fitted.prompt) {
       const cost = estimateMessageTokens({ role: 'user', content: fitted.prompt });
@@ -1107,15 +1084,14 @@ ${candidateList}`;
     const cfg = getExtractionConfig();
     const casualCfg = getCasualExtractionConfig();
     const totalToolCalls = countToolCallsSince(ctx.messages, 0);
-    const toolCallsSince = Math.max(0, totalToolCalls - this.toolCallsAtLastExtract);
 
     const gate = evaluateMemoryExtractionGate({
       turnCount: ctx.turnCount,
       currentUserMessage: gateUserMessage,
       totalInputTokens: ctx.totalInputTokens,
       sessionHasToolCalls: totalToolCalls > 0,
-      toolCallsSinceLastExtract: toolCallsSince,
-      extractionTurnCounter: this.extractionTurnCounter,
+      toolCallsSinceLastExtract: totalToolCalls,
+      extractionTurnCounter: this.runtime.throttle,
       sessionSuccessfulExtractCount: this.sessionSuccessfulExtractCount,
       sessionExtractWrittenCount: this.sessionExtractWrittenCount,
       sessionLongTermWriteCount: this.sessionMemoryWriteCap.writtenBasenames.size,
@@ -1127,7 +1103,7 @@ ${candidateList}`;
 
     if (gate.allow) {
       if (gate.resetTurnCounter) {
-        this.extractionTurnCounter = 0;
+        this.runtime.throttle = 0;
       }
       return gate;
     }
@@ -1140,7 +1116,7 @@ ${candidateList}`;
       || gate.reason === 'no_tool_calls'
       || gate.reason === 'tool_call_interval'
     ) {
-      this.extractionTurnCounter++;
+      this.runtime.throttle++;
     }
 
     if (gate.reason) {
@@ -1184,39 +1160,15 @@ ${candidateList}`;
       return;
     }
 
-    // inProgress 互斥
-    if (this.extractionGuard.inProgress) {
-      // 暂存为 trailing run
-      this.extractionGuard.pendingContext = { ...ctx, messages: [...ctx.messages] };
-      console.debug('[harness-memory] 提取进行中 — 暂存为尾随请求');
-      return;
-    }
-
-    this.extractionGuard.inProgress = true;
-    const p = this._doExtract(ctx);
-    this.extractionGuard.inFlightExtractions.add(p);
-
-    try {
-      await p;
-    } finally {
-      this.extractionGuard.inFlightExtractions.delete(p);
-      this.extractionGuard.inProgress = false;
-
-      // 执行尾随提取（如果有暂存的请求）
-      const trailing = this.extractionGuard.pendingContext;
-      this.extractionGuard.pendingContext = null;
-      if (trailing) {
-        console.debug('[harness-memory] 执行尾随提取');
-        await this._extractMemoriesImpl(trailing);
-      }
-    }
+    await this._doExtract(ctx);
   }
 
   /** 提取新消息。分块容量和会话写入上限共同限制单次工作量。 */
   private async _doExtract(ctx: ExtractionQueueContext): Promise<void> {
     if (!this.llmAdapter) return;
-    const epoch = sessionContextWriteEpoch(this.sessionId);
-    if (isSessionContextWriteStale(this.sessionId, epoch)) return;
+    const epoch = ctx.epoch ?? this.runtime.epoch;
+    const active = () => !this.readOnly && !isSessionContextWriteStale(this.sessionId, epoch);
+    if (!active()) return;
 
     const { messages, conversationStartIndex } = ctx;
 
@@ -1254,7 +1206,7 @@ ${candidateList}`;
       // 分块：每会话仅 1 块，且写盘条数受 SESSION_MAX_EXTRACT_WRITES 约束
       const CHUNK_SIZE = EXTRACTION_CHUNK_SIZE;
       const MAX_CHUNKS = EXTRACTION_MAX_CHUNKS_PER_RUN;
-      const writeBudget = Math.max(0, SESSION_MAX_EXTRACT_WRITES - this.sessionExtractWrittenCount);
+      const writeBudget = SESSION_MAX_EXTRACT_WRITES;
       if (writeBudget <= 0) {
         await this.logExtractSkip('session_extract_cap');
         return;
@@ -1285,7 +1237,9 @@ ${candidateList}`;
           this.llmAdapter,
           undefined,
           ctx.workspaceRoot ?? this.workspaceRoot,
+          active,
         );
+        if (!active()) return;
 
         totalWritten += result.writtenPaths.length;
         totalDuration += result.duration;
@@ -1299,12 +1253,6 @@ ${candidateList}`;
         maxMemories: DEFAULT_LLM_EXTRACTION_CONFIG.maxMemories,
       });
 
-      // 推进 cursor：对齐 user/assistant 轴，且不低于入队前已处理位置
-      this.lastExtractionMessageIndex = Math.max(
-        this.lastExtractionMessageIndex,
-        allConversation.length,
-      );
-
       await this.telemetry.logExtract({
         messageCount: newMessages.length,
         extractedCount: totalWritten,
@@ -1316,12 +1264,8 @@ ${candidateList}`;
       }).catch((e) => console.debug('[harness-memory] 记忆后台副作用失败:', e instanceof Error ? e.message : e));
 
       if (totalWritten > 0) {
-        for (const writtenPath of allWrittenPaths) {
-          recordLongTermMemoryWriteSuccess(writtenPath, this.sessionId);
-        }
         this.sessionSuccessfulExtractCount++;
         this.sessionExtractWrittenCount += totalWritten;
-        this.toolCallsAtLastExtract = countToolCallsSince(messages, 0);
         const cacheNote = usedPromptCache
           ? `(cache ${cacheActuallyHit ? 'HIT' : 'MISS'})`
           : '';
@@ -1340,11 +1284,11 @@ ${candidateList}`;
         const summary = filenames
           .map(f => f.replace(/^(user|feedback|project|reference)_/, '').replace(/_/g, ' '))
           .join(', ');
-        this._extractionNotices.push(`💾 已记住：${summary}`);
+        this.notify(`💾 已记住：${summary}`);
 
         // 记录最近确认的记忆（用于反馈检测）
-        this.lastConfirmedMemories = {
-          filenames,
+        this.runtime.lastConfirmed = {
+          filenames: allWrittenPaths,
           timestamp: Date.now(),
           turnCount: 0,
         };
@@ -1358,8 +1302,8 @@ ${candidateList}`;
       if (allContradictions.length > 0) {
         for (const c of allContradictions) {
           const oldName = c.contradictsFile.replace(/\.md$/, '').replace(/_/g, ' ');
-          this._extractionNotices.push(
-            `⚠️ 检测到矛盾：新信息 "${c.newSummary}" 与已有记忆 "${oldName}" 冲突。旧记忆已保留，新信息已记录为候选。如需更新旧记忆请确认。`,
+          this.notify(
+            `⚠️ 检测到矛盾：新信息 "${c.newSummary}" 与已有记忆 "${oldName}" 冲突。旧记忆已保留，新信息尚未保存。如需更新旧记忆请确认。`,
           );
         }
       }
@@ -1461,170 +1405,7 @@ ${candidateList}`;
     force = false,
     runtimeSnapshots?: { task: TaskStateSnapshot; repo: RepoContextSnapshot },
   ): Promise<void> {
-    if (!this.llmAdapter) return;
-    const epoch = sessionContextWriteEpoch(this.sessionId);
-
-    const toolCallsSince = countToolCallsSince(messages, this.sessionMemoryState.lastProcessedIndex);
-    const hasToolCalls = hasToolCallsInLastAssistantTurn(messages);
-
-    if (!shouldUpdateSessionMemory(
-      this.sessionMemoryState,
-      currentTokenCount,
-      toolCallsSince,
-      hasToolCalls,
-      force,
-    )) {
-      return;
-    }
-
-    if (Date.now() < this.sessionMemoryBackoffUntil) {
-      console.debug('[harness-memory] 会话记忆退避中，跳过 LLM 更新');
-      return;
-    }
-
-    const prePrefix = selectMemoryText(messages, 18_000);
-    const preChars = prePrefix.reduce(
-      (acc, m) => acc + (typeof m.content === 'string' ? m.content.length : 0),
-      0,
-    );
-    if (!force && preChars < SESSION_MEMORY_PREFIX_MIN_CHARS) {
-      console.debug(
-        `[harness-memory] 会话记忆预检：净化前缀过短 (${preChars} < ${SESSION_MEMORY_PREFIX_MIN_CHARS})，跳过`,
-      );
-      return;
-    }
-
-    this.sessionMemoryState.extractionInProgress = true;
-    try {
-      const currentNotes = await setupSessionMemoryFile(this.sessionMemoryState);
-      const prompt = buildSessionMemoryUpdatePrompt(currentNotes, this.sessionMemoryState.notesPath);
-
-      // 使用 LLM 更新会话笔记（清理 toolCalls；reasoningContent 由 finalizeMessagesForApi 剥离）
-      const sanitizedPrefix = prePrefix.slice(-SESSION_MEMORY_SANITIZED_PREFIX_LIMIT);
-      const baseChatMessages: UnifiedMessage[] = [
-        ...sanitizedPrefix,
-        { role: 'user', content: prompt },
-      ];
-
-      let response = await this.llmAdapter.chat(baseChatMessages, {
-        maxTokens: SESSION_MEMORY_LLM_MAX_TOKENS,
-        temperature: 0,
-        usageSource: 'memory_extract',
-      });
-
-      let sessionRetried = false;
-      let validation = response.content
-        ? validateSessionMemoryContent(response.content)
-        : { valid: false as const, reason: 'empty LLM response' };
-
-      if (!validation.valid && response.content) {
-        const preview =
-          response.content.length > SESSION_MEMORY_RETRY_PREVIEW_CHARS
-            ? `${response.content.slice(0, SESSION_MEMORY_RETRY_PREVIEW_CHARS)}\n\n…(truncated)`
-            : response.content;
-        const missingHint = validation.missingSections?.length
-          ? `Include EVERY missing section header exactly as in the template. Missing or incomplete: ${validation.missingSections.slice(0, 12).join('; ')}. `
-          : '';
-        const retryUser = `${missingHint}Your previous draft failed: ${validation.reason}. Output the COMPLETE session notes markdown again with all 11 section headers (# Session Title … # Worklog) plus # Runtime Evidence (auto).`;
-        response = await this.llmAdapter.chat(
-          [
-            ...baseChatMessages,
-            { role: 'assistant', content: preview },
-            { role: 'user', content: retryUser },
-          ],
-          { maxTokens: SESSION_MEMORY_LLM_MAX_TOKENS, temperature: 0, usageSource: 'memory_extract' },
-        );
-        sessionRetried = true;
-        validation = response.content
-          ? validateSessionMemoryContent(response.content)
-          : { valid: false as const, reason: 'empty LLM response' };
-      }
-
-      // v3 改进：写入前验证响应格式
-      if (response.content) {
-        if (validation.valid) {
-          const pkg = await readPackageJsonTestFacts(this.workspaceRoot);
-          const runtimeInput = runtimeSnapshots
-            ? { task: runtimeSnapshots.task, repo: runtimeSnapshots.repo }
-            : {
-                task: {
-                  goal: '',
-                  intent: 'question',
-                  phase: 'intent',
-                  filesRead: [],
-                  filesChanged: [],
-                  commandsRun: [],
-                },
-                repo: {
-                  filesRead: [],
-                  filesChanged: [],
-                  commandsRun: [],
-                  testCommands: [],
-                  recentDiagnostics: [],
-                },
-              };
-          let evidenceMd = buildRuntimeEvidenceSection(runtimeInput, pkg);
-          const warn = buildTestStackContradictionWarning(response.content, pkg);
-          if (warn) {
-            evidenceMd += `\n\n${warn}`;
-          }
-          let finalNotes = mergeRuntimeEvidenceIntoNotes(response.content, evidenceMd);
-          if (isSessionContextWriteStale(this.sessionId, epoch)) {
-            console.debug('[harness-memory] 会话记忆更新已作废 — 消息已删除');
-            return;
-          }
-          const { promises: fsPromises } = await import('node:fs');
-          await fsPromises.writeFile(this.sessionMemoryState.notesPath, finalNotes, 'utf-8');
-          // 只有写盘成功才推进游标；失败时靠 backoff 节流，之后仍会重新覆盖这段消息。
-          this.sessionMemoryState.tokensAtLastExtraction = currentTokenCount;
-          this.sessionMemoryState.lastProcessedIndex = messages.length;
-          await this.telemetry.logSessionMemory({
-            wrote: true,
-            evidenceAnchored: !!pkg,
-            contradictionWarning: !!warn,
-            retried: sessionRetried,
-          }).catch((e) => console.debug('[harness-memory] 记忆后台副作用失败:', e instanceof Error ? e.message : e));
-          this.sessionMemoryRejectStreak = 0;
-          this.sessionMemoryBackoffUntil = 0;
-          console.debug('[harness-memory] 会话记忆已更新');
-        } else {
-          this.sessionMemoryRejectStreak = Math.min(this.sessionMemoryRejectStreak + 1, 8);
-          const backoff = Math.min(
-            SESSION_MEMORY_BACKOFF_MAX_MS,
-            SESSION_MEMORY_BACKOFF_BASE_MS * 2 ** (this.sessionMemoryRejectStreak - 1),
-          );
-          this.sessionMemoryBackoffUntil = Date.now() + backoff;
-          await this.telemetry.logSessionMemory({
-            wrote: false,
-            rejectReason: validation.reason,
-            evidenceAnchored: false,
-            contradictionWarning: false,
-            retried: sessionRetried,
-          }).catch((e) => console.debug('[harness-memory] 记忆后台副作用失败:', e instanceof Error ? e.message : e));
-          console.debug(
-            `[harness-memory] 会话记忆更新被拒绝 — ${validation.reason}` +
-            (validation.missingSections ? ` (缺失: ${validation.missingSections.join(', ')})` : ''),
-          );
-        }
-      } else {
-        this.sessionMemoryRejectStreak = Math.min(this.sessionMemoryRejectStreak + 1, 8);
-        const backoff = Math.min(
-          SESSION_MEMORY_BACKOFF_MAX_MS,
-          SESSION_MEMORY_BACKOFF_BASE_MS * 2 ** (this.sessionMemoryRejectStreak - 1),
-        );
-        this.sessionMemoryBackoffUntil = Date.now() + backoff;
-        await this.telemetry.logSessionMemory({
-          wrote: false,
-          rejectReason: 'empty LLM response',
-          evidenceAnchored: false,
-          contradictionWarning: false,
-          retried: sessionRetried,
-        }).catch((e) => console.debug('[harness-memory] 记忆后台副作用失败:', e instanceof Error ? e.message : e));
-      }
-    } catch (err) {
-      console.debug('[harness-memory] session memory update failed:', err instanceof Error ? err.message : err);
-    } finally {
-      this.sessionMemoryState.extractionInProgress = false;
-    }
+    if (!this.readOnly) await updateSessionNotes(this.runtime, this.llmAdapter, this.workspaceRoot, this.telemetry,
+      messages, currentTokenCount, force, runtimeSnapshots);
   }
 }

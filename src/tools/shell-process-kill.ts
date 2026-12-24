@@ -47,7 +47,7 @@ function startWindowsCimFallback(rootPid: number, powershell: string): void {
  * Windows：异步发起递归终止进程树。
  * taskkill 成功即结束；启动失败或非零退出时异步启动 CIM 扫描兜底。
  */
-export function killWindowsProcessTree(rootPid: number): void {
+export function killWindowsProcessTree(rootPid: number, releasePty?: () => void): void {
   if (isProtectedHostPid(rootPid)) {
     console.warn(`[shell-kill] 拒绝终止宿主进程 pid=${rootPid}`);
     return;
@@ -66,22 +66,26 @@ export function killWindowsProcessTree(rootPid: number): void {
       settled = true;
       console.warn(`[shell-kill] taskkill 启动失败 pid=${rootPid}: ${err.message}`);
       startWindowsCimFallback(rootPid, powershell);
+      releasePty?.();
     });
     killer.once('close', (code) => {
       if (settled) return;
       settled = true;
       if (code === 0) {
         console.log(`[shell-kill] taskkill /T /F 成功 pid=${rootPid}`);
+        releasePty?.();
         return;
       }
       console.warn(`[shell-kill] taskkill 失败 pid=${rootPid}: exit code ${code}`);
       startWindowsCimFallback(rootPid, powershell);
+      releasePty?.();
     });
     killer.unref();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`[shell-kill] taskkill 启动失败 pid=${rootPid}: ${msg}`);
     startWindowsCimFallback(rootPid, powershell);
+    releasePty?.();
   }
 }
 

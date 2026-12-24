@@ -15,12 +15,10 @@ export const ChatPetBridge = (() => {
   let lastIsStreaming = false;
   let lastWsProcessing = false;
   let lastToolProgressHint = '';
-  let memoryNoticeResetTimer = null;
-  const MEMORY_NOTICE_MS = 5200;
-  let mcpReadyResetTimer = null;
-  const MCP_READY_NOTICE_MS = 5200;
-  let tunnelReadyResetTimer = null;
-  const TUNNEL_READY_NOTICE_MS = 5200;
+  let noticeTimer = null;
+  let awaitingConfirmation = false;
+  let toolInFlight = false;
+  let runtime = 'idle';
   let userCheckpointNoticeActive = false;
   function userCheckpointBubble() { return t('pet.checkpointBubble'); }
   function userCheckpointTurn() { return t('pet.turnPaused'); }
@@ -31,25 +29,61 @@ export const ChatPetBridge = (() => {
   let lastUserPrompt = '';
   const USER_PROMPT_MAX_CHARS = 30;
   let turnHadToolCall = false;
-  const petViewBySession = {};
+  const petViewBySession = new Map();
 
-  /** 忙碌回落：本轮已用工具且仍在跑 → 扳手；处理中 → 速度线；真正写回复 → 流式 */
   function busyPetState(isStreaming, wsProcessing) {
-    if (turnHadToolCall && wsProcessing) return 'tool_calling';
-    if (isStreaming && !wsProcessing) return 'streaming';
-    if (wsProcessing) return 'running';
+    if (toolInFlight && wsProcessing) return 'tool_calling';
     if (isStreaming) return 'streaming';
-    return 'idle';
+    return wsProcessing ? 'running' : 'idle';
   }
 
   function isToolUseActive() {
-    return !!(turnHadToolCall && lastWsProcessing
-      && !userCheckpointNoticeActive && !modelDoneNoticeActive);
+    return toolInFlight && lastWsProcessing && !userCheckpointNoticeActive && !modelDoneNoticeActive;
+  }
+
+  function cancelNotice() {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+
+  function applyHarnessState(state) {
+    if (!sessionPet || userCheckpointNoticeActive || modelDoneNoticeActive || awaitingConfirmation) return;
+    if (!['idle','running','planning','executing','streaming','tool_calling','recovering','restoring','cancelling'].includes(state)) return;
+    // A generic busy update must not erase the more specific step already on screen.
+    if (state === 'running' && runtime !== 'idle') return;
+    if (state === 'idle' && noticeTimer) return;
+    cancelNotice();
+    runtime = state;
+    if (state === 'idle') {
+      toolInFlight = false;
+      sessionPet.setBubbleText('');
+    }
+    sessionPet.setState(state);
+  }
+
+  function confirmTool(pending) {
+    awaitingConfirmation = pending;
+    if (!sessionPet || userCheckpointNoticeActive || modelDoneNoticeActive) return;
+    cancelNotice();
+    sessionPet.setState(pending ? 'tool_confirm' : busyPetState(lastIsStreaming,lastWsProcessing));
+    sessionPet.setBubbleText(pending ? t('confirm.danger') : '');
+  }
+
+  function temporary(state, text) {
+    if (!sessionPet || awaitingConfirmation || userCheckpointNoticeActive || modelDoneNoticeActive) return;
+    cancelNotice();
+    sessionPet.setState(state);
+    sessionPet.setBubbleText(text);
+    noticeTimer = setTimeout(() => {
+      noticeTimer = null;
+      sessionPet.setState('idle');
+      sessionPet.setBubbleText('');
+    }, 5200);
   }
 
   /** 记录最近一次用户提示词（用于任务完成通知摘要）。 */
   function setLastUserPrompt(text) {
-    lastUserPrompt = String(text || '').replace(/\s+/g, ' ').trim();
+    lastUserPrompt = String(text || '').split(/(?:^|\n)(?:【引用内容】|\[References\])\r?\n/)[0].replace(/\s+/g, ' ').trim();
   }
 
   /** 用户提示词摘要：取开头 N 字，超出加省略号。 */
@@ -104,28 +138,26 @@ export const ChatPetBridge = (() => {
 
   function captureSnapshot(sessionId) {
     if (!sessionId) return;
-    petViewBySession[sessionId] = {
-      lastUserPrompt,
-      currentTurnCount,
-      lastToolProgressHint,
-      lastIsStreaming,
-      lastWsProcessing,
-      turnHadToolCall,
-    };
+    petViewBySession.delete(sessionId);
+    petViewBySession.set(sessionId,{lastUserPrompt,turnHadToolCall,userCheckpointNoticeActive});
+    if (petViewBySession.size > 64) petViewBySession.delete(petViewBySession.keys().next().value);
   }
 
-  function restoreSnapshot(sessionId) {
-    const snap = sessionId ? petViewBySession[sessionId] : null;
-    if (!snap) {
-      resetToIdle();
+  function restoreSnapshot(sessionId, runningTurn) {
+    const snap = petViewBySession.get(sessionId);
+    petViewBySession.delete(sessionId);
+    resetToIdle();
+    if (!runningTurn?.isProcessing) {
+      if (snap?.userCheckpointNoticeActive) applyUserCheckpointNotice();
       return;
     }
-    lastUserPrompt = snap.lastUserPrompt || '';
-    currentTurnCount = snap.currentTurnCount || 0;
-    lastToolProgressHint = snap.lastToolProgressHint || '';
-    lastIsStreaming = !!snap.lastIsStreaming;
-    lastWsProcessing = !!snap.lastWsProcessing;
-    turnHadToolCall = !!snap.turnHadToolCall;
+    lastUserPrompt = snap?.lastUserPrompt || '';
+    turnHadToolCall = !!snap?.turnHadToolCall || !!runningTurn.toolTimeline?.length;
+    petUiSessionActive = lastWsProcessing = true;
+    runtime = runningTurn.petState || 'running';
+    toolInFlight = runtime === 'tool_calling';
+    if (runtime === 'user_checkpoint') applyUserCheckpointNotice();
+    else sessionPet?.setState(runtime);
   }
 
   function resetToIdle() {
@@ -137,18 +169,10 @@ export const ChatPetBridge = (() => {
     userCheckpointNoticeActive = false;
     petUiSessionActive = false;
     clearModelDoneNotice();
-    if (memoryNoticeResetTimer) {
-      clearTimeout(memoryNoticeResetTimer);
-      memoryNoticeResetTimer = null;
-    }
-    if (mcpReadyResetTimer) {
-      clearTimeout(mcpReadyResetTimer);
-      mcpReadyResetTimer = null;
-    }
-    if (tunnelReadyResetTimer) {
-      clearTimeout(tunnelReadyResetTimer);
-      tunnelReadyResetTimer = null;
-    }
+    lastUserPrompt = '';
+    runtime = 'idle';
+    awaitingConfirmation = toolInFlight = false;
+    cancelNotice();
     if (!sessionPet) return;
     sessionPet.setState('idle');
     sessionPet.setBubbleText('');
@@ -247,6 +271,10 @@ export const ChatPetBridge = (() => {
   }
 
   function showThinking(withFile) {
+    cancelNotice();
+    awaitingConfirmation = toolInFlight = false;
+    lastToolProgressHint = '';
+    runtime = 'running';
     userCheckpointNoticeActive = false;
     clearModelDoneNotice();
     turnHadToolCall = false;
@@ -279,9 +307,11 @@ export const ChatPetBridge = (() => {
     petUiSessionActive = false;
     lastIsStreaming = !!isStreaming;
     lastWsProcessing = !!wsProcessing;
-    if (memoryNoticeResetTimer) {
-      clearTimeout(memoryNoticeResetTimer);
-      memoryNoticeResetTimer = null;
+    runtime = 'idle';
+    awaitingConfirmation = toolInFlight = false;
+    if (noticeTimer) {
+      sessionPet?.setTurnLabel('');
+      return;
     }
     if (!sessionPet) return;
     if (userCheckpointNoticeActive) {
@@ -298,6 +328,8 @@ export const ChatPetBridge = (() => {
   }
 
   function applyUserCheckpointNotice() {
+    cancelNotice();
+    clearModelDoneNotice();
     userCheckpointNoticeActive = true;
     if (!sessionPet) return;
     sessionPet.setVisible(true);
@@ -307,7 +339,7 @@ export const ChatPetBridge = (() => {
   }
 
   function updateStatusText(text, isStreaming, wsProcessing) {
-    if (!sessionPet) return;
+    if (!sessionPet || awaitingConfirmation || modelDoneNoticeActive || userCheckpointNoticeActive) return;
     if (!petUiSessionActive && !wsProcessing && !isStreaming) return;
     sessionPet.setBubbleText(text || '');
   }
@@ -325,6 +357,13 @@ export const ChatPetBridge = (() => {
     lastIsStreaming = !!isStreaming;
     lastWsProcessing = !!wsProcessing;
     if (userCheckpointNoticeActive && step.type !== 'final') return;
+    if (modelDoneNoticeActive && ['memory_event','execution_plan_update'].includes(step.type)) return;
+    if (awaitingConfirmation && !['final','tool_result','tool_denied'].includes(step.type)) return;
+    if (step.type === 'final') awaitingConfirmation = toolInFlight = false;
+    if (['thinking','tool_call','tool_progress','compaction','execution_plan_init','memory_event','final','stream_retry_discard'].includes(step.type)) {
+      cancelNotice();
+      if (step.type !== 'final') clearModelDoneNotice();
+    }
 
     function recoverThinkingOrIdle() {
       sessionPet.setState(busyPetState(isStreaming, wsProcessing));
@@ -341,12 +380,19 @@ export const ChatPetBridge = (() => {
     }
 
     switch (step.type) {
+      case 'stream_retry_discard':
+        runtime = 'recovering';
+        sessionPet.setState(runtime);
+        break;
       case 'thinking':
-        sessionPet.setState(busyPetState(isStreaming, wsProcessing));
+        runtime = toolInFlight ? 'tool_calling' : 'running';
+        sessionPet.setState(runtime);
         if (step.content) bubble(step.content);
         break;
       case 'tool_call':
-        turnHadToolCall = true;
+        toolInFlight = turnHadToolCall = true;
+        runtime = 'tool_calling';
+        lastToolProgressHint = '';
         sessionPet.setState('tool_calling');
         {
           let toolHint = step.toolName || '';
@@ -363,6 +409,8 @@ export const ChatPetBridge = (() => {
         }
         break;
       case 'tool_result':
+        toolInFlight = awaitingConfirmation = false;
+        runtime = 'running';
         if (step.toolOutcome === 'policy_block') {
           sessionPet.setState('cancelling');
           bubble(step.toolError || step.content || t('pet.blocked'));
@@ -376,74 +424,58 @@ export const ChatPetBridge = (() => {
         }
         break;
       case 'tool_denied':
+        toolInFlight = awaitingConfirmation = false;
         sessionPet.setState('error');
         bubble(step.content || t('pet.denied'));
         break;
       case 'tool_confirm':
+        runtime = 'tool_confirm';
         sessionPet.setState('tool_confirm');
         bubble(step.content || t('pet.confirm'));
         break;
       case 'tool_progress':
+        toolInFlight = true;
+        runtime = 'tool_calling';
         sessionPet.setState('tool_calling');
         bubble(step.content || '');
         break;
       case 'compaction':
+        runtime = 'restoring';
         sessionPet.setState('restoring');
         bubble(step.content || t('pet.compacting'));
         break;
       case 'final':
         {
           const notice = taskStopNotice(step);
-          if (notice) {
-            sessionPet.setState('error');
-            bubble(notice.summary);
-            break;
-          }
           const sr = step.stopReason;
           const cs = step.completionStatus;
-          if (step.completionReason === 'verification_failed') {
-            sessionPet.setState('error');
-            bubble(t('etl.verificationFailed'));
-          } else if (cs === 'failed') {
-            sessionPet.setState('error');
-            bubble(step.content || t('pet.notDone'));
-          } else if (cs === 'paused') {
-            sessionPet.setState('idle');
-            bubble(step.content || t('pet.paused'));
-          } else if (cs === 'completed_unverified') {
-            sessionPet.setState('idle');
-            bubble(t('pet.doneUnverified'));
-          } else if (sr === 'error') {
-            sessionPet.setState('error');
-            bubble(step.content || t('pet.error'));
-          } else if (sr === 'circuit_breaker') {
-            sessionPet.setState('error');
-            bubble(step.content || t('pet.circuit'));
-          } else if (sr === 'user_abort') {
-            recoverThinkingOrIdle();
-            sessionPet.setBubbleText('');
-          } else if (sr === 'token_budget' || sr === 'max_output_tokens' || sr === 'timeout' || sr === 'max_rounds' || sr === 'completion_paused' || sr === 'completion_failed') {
-            sessionPet.setState('error');
-            if (step.content) bubble(step.content);
-          } else if (sr === 'task_recovery') {
-            sessionPet.setState('recovering');
-            if (step.content) bubble(step.content);
-          } else if (sr === 'user_checkpoint') {
+          runtime = 'idle';
+          if (sr === 'user_checkpoint') {
             applyUserCheckpointNotice();
-          } else if (sr === 'stop_hook') {
-            sessionPet.setState('error');
-            if (step.content) bubble(step.content);
+          } else if (sr === 'task_recovery') {
+            temporary('recovering', step.content || '');
+          } else if (sr === 'user_abort') {
+            temporary('cancelling','');
+          } else if (notice || cs === 'failed' || step.completionReason === 'verification_failed'
+            || ['error','circuit_breaker','token_budget','max_output_tokens','timeout','max_rounds','completion_failed','stop_hook'].includes(sr)) {
+            temporary('error', notice?.summary || step.content || t('pet.error'));
+          } else if (cs === 'paused' || sr === 'completion_paused') {
+            temporary('idle', step.content || t('pet.paused'));
+          } else if (cs === 'completed_unverified') {
+            temporary('idle', t('pet.doneUnverified'));
           } else if (sr === 'model_done') {
             applyModelDoneNotice();
           } else {
-            sessionPet.setState('clap');
-            if (step.content) bubble(step.content);
+            temporary('clap', step.content || modelDoneBubble());
           }
         }
         break;
       case 'stream_delta':
       case 'reasoning_stream_delta':
-        sessionPet.setState(busyPetState(isStreaming, wsProcessing));
+        if (!modelDoneNoticeActive && !noticeTimer) {
+          runtime = toolInFlight ? 'tool_calling' : step.type === 'stream_delta' ? 'streaming' : 'running';
+          sessionPet.setState(runtime);
+        }
         break;
       case 'tool_output':
         break;
@@ -457,11 +489,9 @@ export const ChatPetBridge = (() => {
             recall_skipped: t('pet.recallSkipped'),
             session_hydrate: t('pet.hydrated'),
           };
-          if (mk === 'recall_hit' || mk === 'recall_coarse_hit'
+          if (mk === 'recall_hit' || mk === 'recall_coarse_hit' || mk === 'recall_empty'
             || (typeof step.memoryDetail === 'string' && step.memoryDetail.includes('记忆并入'))) {
             sessionPet.setState('memory');
-          } else if (mk === 'recall_empty') {
-            sessionPet.setState('cancelling');
           } else if (mk === 'recall_skipped') {
             sessionPet.setState('idle');
           } else if (mk === 'session_hydrate') {
@@ -475,7 +505,8 @@ export const ChatPetBridge = (() => {
         break;
       case 'execution_plan_init':
         {
-          sessionPet.setState('planning');
+          runtime = 'planning';
+          sessionPet.setState(runtime);
           const planIntent = step.plan && step.plan.intent;
           const planIntros = {
             edit: t('pet.planEdit'),
@@ -496,8 +527,9 @@ export const ChatPetBridge = (() => {
             sessionPet.setState('error');
             if (sp.error) bubble(sp.error);
           } else if (sp && sp.status === 'running') {
-            sessionPet.setState('tool_calling');
-          } else if (typeof patch.progress === 'number' && patch.progress === 100) {
+            runtime = toolInFlight ? 'tool_calling' : 'executing';
+            sessionPet.setState(runtime);
+          } else if (typeof patch?.progress === 'number' && patch.progress === 100) {
             sessionPet.setState('clap');
             bubble(t('pet.planDone'));
             syncExecPlanFoot();
@@ -519,109 +551,38 @@ export const ChatPetBridge = (() => {
     return petUiSessionActive;
   }
 
-  /**
-   * MCP 后台加载完成（WebSocket mcp_ready）：表情 + 气泡，数秒后复原
-   */
+  // Background readiness announcements must not interrupt an active run or linger into the next one.
+  function canAnnounce(ctx) {
+    return sessionPet && !noticeTimer && !petUiSessionActive && !ctx?.wsProcessing && !ctx?.isStreaming && runtime === 'idle'
+      && !modelDoneNoticeActive && !userCheckpointNoticeActive && !awaitingConfirmation;
+  }
+
   function applyMcpReadyToPet(payload, ctx) {
-    if (userCheckpointNoticeActive) return;
-    if (!sessionPet) return;
-    ctx = ctx || {};
-    if (mcpReadyResetTimer) {
-      clearTimeout(mcpReadyResetTimer);
-      mcpReadyResetTimer = null;
-    }
-    sessionPet.setVisible(true);
-    const ok = payload && payload.ok !== false;
-    const n = payload && typeof payload.toolCount === 'number' ? payload.toolCount : 0;
-    let bubble;
-    if (!ok) {
-      sessionPet.setState('error');
-      const err = payload && payload.errorMessage ? String(payload.errorMessage) : '';
-      bubble = err ? t('pet.mcpFailed', { message: err.slice(0, 22) }) : t('pet.mcpLoadFailed');
-    } else if (n > 0) {
-      sessionPet.setState('clap');
-      bubble = t('pet.mcpReady', { n });
-    } else {
-      sessionPet.setState('idle');
-      bubble = t('pet.mcpReadyEmpty');
-    }
-    sessionPet.setBubbleText(bubble);
-    const wsProcessing = !!ctx.wsProcessing;
-    const isStreaming = !!ctx.isStreaming;
-    mcpReadyResetTimer = setTimeout(() => {
-      mcpReadyResetTimer = null;
-      if (!sessionPet || !sessionPet.isVisible()) return;
-      sessionPet.setState(busyPetState(isStreaming, wsProcessing));
-      sessionPet.setBubbleText('');
-    }, MCP_READY_NOTICE_MS);
+    if (!canAnnounce(ctx)) return;
+    if (!payload || payload.ok === false) {
+      const err = String(payload?.errorMessage || '');
+      temporary('error',err ? t('pet.mcpFailed',{message:err.slice(0,22)}) : t('pet.mcpLoadFailed'));
+    } else if (payload.toolCount > 0) temporary('clap',t('pet.mcpReady',{n:payload.toolCount}));
+    else temporary('idle',t('pet.mcpReadyEmpty'));
   }
 
-  /**
-   * Cloudflare Quick Tunnel 就绪（WebSocket tunnel_ready）
-   */
   function applyTunnelReadyToPet(payload, ctx) {
-    if (userCheckpointNoticeActive) return;
-    if (!sessionPet || !payload || !payload.url) return;
-    ctx = ctx || {};
-    if (tunnelReadyResetTimer) {
-      clearTimeout(tunnelReadyResetTimer);
-      tunnelReadyResetTimer = null;
-    }
-    sessionPet.setVisible(true);
-    sessionPet.setState('clap');
-    let hostHint = '';
-    try {
-      const u = new URL(String(payload.url));
-      hostHint = u.hostname;
-      if (hostHint.length > 26) hostHint = `${hostHint.slice(0, 24)}…`;
-    } catch (_e) {
-      hostHint = String(payload.url).slice(0, 26);
-    }
-    sessionPet.setBubbleText(t('pet.tunnelReady', { host: hostHint }));
-    const wsProcessing = !!ctx.wsProcessing;
-    const isStreaming = !!ctx.isStreaming;
-    tunnelReadyResetTimer = setTimeout(() => {
-      tunnelReadyResetTimer = null;
-      if (!sessionPet || !sessionPet.isVisible()) return;
-      sessionPet.setState(busyPetState(isStreaming, wsProcessing));
-      sessionPet.setBubbleText('');
-    }, TUNNEL_READY_NOTICE_MS);
+    if (!canAnnounce(ctx) || !payload?.url) return;
+    let host;
+    try { host = new URL(String(payload.url)).hostname; } catch { return; }
+    temporary('clap',t('pet.tunnelReady',{host}));
   }
 
-  /**
-   * 回合结束 passive 记忆提取（WebSocket memory_notice）：表情 + 气泡，数秒后复原
-   */
   function applyMemoryNoticesToPet(notices, ctx) {
-    if (userCheckpointNoticeActive || modelDoneNoticeActive) return;
-    if (!sessionPet || !notices || !notices.length) return;
-    ctx = ctx || {};
-    const isStreaming = !!ctx.isStreaming;
-    const wsProcessing = !!ctx.wsProcessing;
-    if (memoryNoticeResetTimer) {
-      clearTimeout(memoryNoticeResetTimer);
-      memoryNoticeResetTimer = null;
-    }
-    sessionPet.setVisible(true);
-    const first = String(notices[0] || '');
-    if (/💾|记住|已记录|已更新记忆/.test(first)) {
-      sessionPet.setState('memory');
-    } else {
-      sessionPet.setState('idle');
-    }
-    // 回合结束才推送，此时会话活跃标志往往已清空，仍应展示摘要气泡
-    if (ctx.showBubble !== false) {
-      sessionPet.setBubbleText(first || t('pet.memoryUpdated'));
-    }
-    memoryNoticeResetTimer = setTimeout(() => {
-      memoryNoticeResetTimer = null;
-      if (!sessionPet || !sessionPet.isVisible()) return;
-      sessionPet.setState(busyPetState(isStreaming, wsProcessing));
-      sessionPet.setBubbleText('');
-    }, MEMORY_NOTICE_MS);
+    if (!canAnnounce(ctx) || !notices?.length) return;
+    temporary('memory',ctx?.showBubble === false ? '' : String(notices[0] || t('pet.memoryUpdated')));
   }
 
   return {
     init,
+    applyHarnessState,
+    confirmTool,
+    showError(text) { temporary('error', text); },
     showThinking,
     updateTurnCounter,
     removeThinking,

@@ -1,3 +1,4 @@
+import { sessionContextWriteEpoch } from '../../harness/session-context-write-gate.js';
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -7,11 +8,12 @@ import { getMemoryTelemetry } from '../../memory/file-memory/memory-telemetry.js
 import { validatePathWithSymlink } from '../../memory/file-memory/memory-security.js';
 import { workspaceMemoryPrefix } from '../../memory/file-memory/memory-workspace-filter.js';
 import { writeFileAtomic } from '../../memory/file-memory/atomic-write.js';
-import { afterSuccessfulMemoryMarkdownWrite, assertAgentMemoryWriteAllowed,
+import { afterMemoryMarkdownWritten, assertAgentMemoryWriteAllowed,
   sanitizeMemoryContentBeforeWrite } from '../../memory/file-memory/memory-write-pipeline.js';
 
 /** Application storage only. No caller-controlled directory, filename, frontmatter or shell. */
 export function createRememberProjectTool(workspace: string, sessionId: string): RegisteredTool {
+  const topics = new Set<string>();
   return {
     definition: {
       name: 'remember_project',
@@ -39,14 +41,19 @@ export function createRememberProjectTool(workspace: string, sessionId: string):
         'confidence: 1', 'evidenceStrength: explicit', 'createdAt: ' + new Date().toISOString(),
         '---', '', fact, '',
       ].join('\n');
-      const denied = assertAgentMemoryWriteAllowed(path.join(dir, name), { sessionId, content });
+      const epoch = sessionContextWriteEpoch(sessionId);
+      const checkGuard = () => assertAgentMemoryWriteAllowed(path.join(dir, name), { sessionId, content, explicitProjectTool: true });
+      const denied = checkGuard();
       if (denied) return fail(denied);
+      if (!topics.has(name) && topics.size >= 4) return fail('Only four distinct topics can be saved in one turn.');
+      topics.add(name);
       signal?.throwIfAborted();
       await fs.mkdir(dir, { recursive: true });
       const dest = await validatePathWithSymlink(name, dir);
       signal?.throwIfAborted();
-      await writeFileAtomic(dest, content, 'utf-8');
-      await afterSuccessfulMemoryMarkdownWrite(dest, content, sessionId);
+      await writeFileAtomic(dest, content, 'utf-8', () => !signal?.aborted
+        && epoch === sessionContextWriteEpoch(sessionId) && !checkGuard());
+      await afterMemoryMarkdownWritten(dest, content);
       await getMemoryTelemetry().logStore(Date.now() - started).catch(() => {});
       return {success: true, effect: 'local_change', output: 'Saved workspace memory. No project files modified.',
         receipt: {target: name, summary:'Workspace memory saved'}};

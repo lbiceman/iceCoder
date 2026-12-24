@@ -3,6 +3,7 @@
  * 提供文件读取、写入、追加、删除、列目录等操作。
  */
 
+import { readVersion } from '../../harness/file-read-freshness.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { RegisteredTool } from '../types.js';
@@ -146,6 +147,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
           }
         }
         const encoding = (args.encoding || 'utf-8') as BufferEncoding;
+        const version = await readVersion(resolvedPath);
         const content = await fs.readFile(resolvedPath, encoding);
         const capTokens = getReadFileMaxTokens();
         const allLines = content.split('\n');
@@ -178,7 +180,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
             };
           }
           markFileRead(workDir, rawPath, sessionId);
-          return { success: true, output: page.output, readRange: page.range };
+          return { success: true, output: page.output, readRange: { ...page.range, readVersion: version } };
         }
 
         if (estimateStringTokens(content) <= capTokens) {
@@ -188,6 +190,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
             output: content,
             readRange: {
               path: rawPath,
+              readVersion: version,
               startLine: 1,
               endLine: totalLines,
               requestedEnd: totalLines,
@@ -201,7 +204,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
 
         const page = formatReadFileCappedPage(rawPath, allLines, 1, totalLines, capTokens);
         markFileRead(workDir, rawPath, sessionId);
-        return { success: true, output: page.output, readRange: page.range };
+        return { success: true, output: page.output, readRange: { ...page.range, readVersion: version } };
       },
     },
 
@@ -344,7 +347,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
       definition: {
         name: 'edit_file',
         // 查找替换。search 必须精确匹配现有内容。多处修改用 batch_edit_file。大段修改用 patch_file。
-        description: 'Find and replace in existing file. search matches exactly or with fuzzy whitespace/line trim. Keep search short and unique. Pass path, search, replace as top-level fields (alias: filePath). For multiple changes use batch_edit_file. For large/multi-hunk changes prefer patch_file. For new files use write_file.',
+        description: 'Find and replace in an existing file after read_file in the current turn. search matches exactly or with fuzzy whitespace/line trim. Keep search short and unique. Pass path, search, replace as top-level fields (alias: filePath). For multiple changes use batch_edit_file. For large/multi-hunk changes prefer patch_file. For new files use write_file.',
         parameters: {
           type: 'object',
           properties: {

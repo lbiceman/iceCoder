@@ -332,22 +332,7 @@ export const ChatPage = (() => {
     } else {
       UI.setComposerAction('stop');
     }
-    if (sessionPet && !(Pet.isUserCheckpointActive && Pet.isUserCheckpointActive())) {
-      if (busy) {
-        if (Pet.isToolUseActive && Pet.isToolUseActive()) {
-          sessionPet.setState('tool_calling');
-        } else if (isStreaming && !(WS && WS.isProcessing && WS.isProcessing())) {
-          sessionPet.setState('streaming');
-        } else {
-          sessionPet.setState('running');
-        }
-      } else if (
-        !userStopped
-        && !(Pet.isModelDoneNoticeActive && Pet.isModelDoneNoticeActive())
-      ) {
-        sessionPet.setState('idle');
-      }
-    }
+    // Composer keystrokes are not harness events. The pet bridge owns the current action.
     syncWelcomeState();
   }
 
@@ -489,10 +474,11 @@ export const ChatPage = (() => {
 
   // ---- 发送/停止 ----
   function getComposerText() {
-    return buildComposerTextWithBody(getComposerBody());
+    return buildComposerTextWithBody([getComposerBody(), window.WorkspaceReferences?.text()].filter(Boolean).join('\n\n'));
   }
 
   function clearComposerInput() {
+    window.WorkspaceReferences?.clear();
     if (Skills && typeof Skills.clearInput === 'function') Skills.clearInput(elInput);
     else if (elInput) elInput.value = '';
     if (FileRef && typeof FileRef.clearInput === 'function') FileRef.clearInput(elInput);
@@ -528,6 +514,11 @@ export const ChatPage = (() => {
     if (FileRef) FileRef.hide();
 
     const composerBody = getComposerBody();
+    const attached = window.WorkspaceReferences?.text();
+    if (attached && (isActiveSessionShellCollab() || /^(?:~|\/(?:shell|open|also)\b)/i.test(composerBody))) {
+      notifyUser(t('chat.refsCommand'), 'warning');
+      return;
+    }
     const fullText = getComposerText().trim();
     let referencePaths = [];
     if (FileRef && typeof FileRef.getSelectedRefs === 'function') {
@@ -536,7 +527,7 @@ export const ChatPage = (() => {
     const uploadedFiles = File && typeof File.getUploadedFiles === 'function' ? File.getUploadedFiles() : [];
     const pendingImages = File && typeof File.getPendingImages === 'function' ? File.getPendingImages() : [];
     const nextStrip = stripNextPrefix(composerBody);
-    const taskBody = nextStrip.text;
+    const taskBody = [nextStrip.text, attached].filter(Boolean).join('\n\n');
     const busyAtSend = isWorkloadActive();
     // 直接发送与 /next 同一套：空闲出气泡并 kickoff；忙碌只入队，气泡等执行时再出。
     const appendUserMessageNow = !busyAtSend;
@@ -672,7 +663,7 @@ export const ChatPage = (() => {
       window.MobileWorkPage?.syncChatActivity?.();
       Session.saveMessages();
       syncWelcomeState();
-      const titlePrompt = String(taskBody || '').replace(/\s+/g, ' ').trim();
+      const titlePrompt = String(nextStrip.text || '').replace(/\s+/g, ' ').trim();
       if (titlePrompt && window.ChatSessionStore && typeof window.ChatSessionStore.maybeAutoTitleFromPrompt === 'function') {
         let textCount = 0;
         const allMsgs = Session.getMessages();
@@ -787,6 +778,7 @@ export const ChatPage = (() => {
     WS.sendStop();
 
     Pet.removeThinking(isStreaming, WS.isProcessing());
+    Pet.applyHarnessState?.('cancelling');
     UI.clearReasoningStream();
     foldLiveToolsIntoHistory();
     if (UI.clearLiveToolRoundDom) UI.clearLiveToolRoundDom();
@@ -987,6 +979,7 @@ export const ChatPage = (() => {
       ? File.getComposerSnapshot()
       : { uploadedFiles: [], pendingImages: [] };
     window.ChatSessionStore.setComposerDraft(sessionId, {
+      workspaceRefs: window.WorkspaceReferences?.snapshot(),
       text: elInput && elInput.value != null ? elInput.value : '',
       skills: Skills && typeof Skills.getSelectedSkills === 'function' ? Skills.getSelectedSkills() : [],
       fileRefs: FileRef && typeof FileRef.getSelectedRefs === 'function' ? FileRef.getSelectedRefs() : [],
@@ -1003,6 +996,7 @@ export const ChatPage = (() => {
       ? window.ChatSessionStore.getComposerDraft(sessionId)
       : null;
     if (elInput) elInput.value = draft && draft.text ? draft.text : '';
+    window.WorkspaceReferences?.restore(draft?.workspaceRefs);
     if (Skills && typeof Skills.setSelectedSkills === 'function') {
       Skills.setSelectedSkills(draft && draft.skills ? draft.skills : []);
     }
@@ -1031,11 +1025,12 @@ export const ChatPage = (() => {
     }
   }
 
+  let taskDoneListenerBound = false;
   function bindTaskDoneNotifyClick() {
     if (!window.iceDesktop || typeof window.iceDesktop.onTaskDoneNotifyClick !== 'function') return;
-    if (window.iceDesktop._iceTaskDoneNotifyClickBound) return;
-    window.iceDesktop._iceTaskDoneNotifyClickBound = true;
+    if (taskDoneListenerBound) return;
     window.iceDesktop.onTaskDoneNotifyClick(openSession);
+    taskDoneListenerBound = true;
   }
 
   function openSession(sessionId) {
@@ -1114,12 +1109,8 @@ export const ChatPage = (() => {
       window.ChatExecutionPlanBridge.notifySessionSwitched();
     }
     resetTokenUsage();
-    if (runningTurn && runningTurn.isProcessing) {
-      restoreFromRunningTurn(runningTurn);
-    } else {
-      restoreFromRunningTurn(null);
-      if (Pet && typeof Pet.resetToIdle === 'function') Pet.resetToIdle();
-    }
+    restoreFromRunningTurn(runningTurn, sessionId);
+    if (!runningTurn?.isProcessing) Pet?.applyHarnessState?.(options.harnessState);
     syncComposerActionState();
     Session.fetchServerMessages((serverMsgs, result) => {
       const fetchOk = !result || result.ok !== false;
@@ -1228,7 +1219,10 @@ export const ChatPage = (() => {
    * 这里把流式文本、工具时间线、冰豆、按钮、token、计划重放一遍，使 UI 看起来「跟没断过」。
    * 多次调用安全。runningTurn 为空时退化为 no-op（并把 isStreaming 复位）。
    */
-  function restoreFromRunningTurn(runningTurn) {
+  function restoreFromRunningTurn(runningTurn, switchedSessionId) {
+    if (switchedSessionId || runningTurn?.isProcessing || !Pet?.isUserCheckpointActive?.()) {
+      Pet?.restoreSnapshot?.(switchedSessionId || Session.getActiveId?.(), runningTurn);
+    }
     if (!runningTurn || !runningTurn.isProcessing) {
       // 无服务端 runningTurn 时清掉上一会话残留的流式思考 UI
       UI.clearReasoningStream();
@@ -1242,11 +1236,6 @@ export const ChatPage = (() => {
       UI.setStreamingState(false);
       if (UI.clearLiveToolRoundDom) UI.clearLiveToolRoundDom();
       if (Session.clearLiveToolBatch) Session.clearLiveToolBatch();
-      if (sessionPet) {
-        sessionPet.setState('idle');
-        sessionPet.setBubbleText('');
-        sessionPet.setTurnLabel('');
-      }
       return;
     }
 
@@ -1295,7 +1284,6 @@ export const ChatPage = (() => {
     // 5. 冰豆状态 & 气泡
     if (sessionPet) {
       sessionPet.setVisible(true);
-      if (runningTurn.petState) sessionPet.setState(runningTurn.petState);
       if (runningTurn.petBubble) sessionPet.setBubbleText(runningTurn.petBubble);
       else if (runningTurn.petStatusText) sessionPet.setBubbleText(runningTurn.petStatusText);
     }
@@ -1683,6 +1671,7 @@ export const ChatPage = (() => {
   }
 
   function composerHasDraft() {
+    if (window.WorkspaceReferences?.text()) return true;
     if (getComposerBody()) return true;
     if (Skills && typeof Skills.getSelectedSkills === 'function' && Skills.getSelectedSkills().length) return true;
     if (FileRef && typeof FileRef.getSelectedRefs === 'function' && FileRef.getSelectedRefs().length) return true;
@@ -2423,7 +2412,7 @@ export const ChatPage = (() => {
         '<div class="chat-messages" id="chat-messages"><div class="chat-messages-anchor" id="chat-anchor"></div></div>' +
         '<div class="session-pet-indicator" id="agent-status-bar">' +
           '<div class="pet-bubble" id="pet-bubble" role="status" aria-live="polite"></div>' +
-          '<canvas class="pet-canvas" id="pet-canvas" width="96" height="96" role="img" aria-label="' +
+          '<canvas class="pet-canvas" id="pet-canvas" width="48" height="48" tabindex="0" role="button" aria-label="' +
           t('chat.petCanvas', { name: window.SESSION_PET_DISPLAY_NAME || t('pet.name') }) +
           '" title="' +
           t('chat.petTitle', { name: window.SESSION_PET_DISPLAY_NAME || t('pet.name') }) +
@@ -2441,6 +2430,7 @@ export const ChatPage = (() => {
               '<div class="input-wrapper">' +
                 '<div id="skill-chips-bar" class="skill-chips-bar hidden" role="listbox" aria-label="' + t('chat.skillsPicked') + '"></div>' +
                 '<div id="file-ref-chips-bar" class="file-ref-chips-bar hidden" role="listbox" aria-label="' + t('chat.filesPicked') + '"></div>' +
+                '<div class="workspace-refs" id="workspace-ref-bar" hidden></div>' +
                 '<textarea id="chat-input" rows="2" placeholder="' + t('chat.placeholder') + '"></textarea>' +
               '</div>' +
             '</div>' +
@@ -2478,6 +2468,9 @@ export const ChatPage = (() => {
                   '<span class="composer-workspace-label">' + t('chat.workspace') + '</span>' +
                   '<span class="composer-workspace-text"></span>' +
                 '</div>' +
+                '<button type="button" class="btn-icon btn-icon-ghost composer-preview" data-workspace-tool="toggle" title="' + t('chat.workbench') + ' · ' + t('chat.quickOpen') + ' Ctrl / ⌘ K" aria-label="' + t('chat.workbench') + '">' +
+                  '<svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="2.5"/><path d="M12 3v14"/></svg>' +
+                '</button>' +
                 '<div class="cmd-palette-anchor">' +
                   '<button class="btn-icon btn-cmd-plus" id="btn-cmd-plus" type="button" title="' + t('chat.commands') + '" aria-label="' + t('chat.commands') + '">' +
                     (window.AppIcon ? window.AppIcon.html('command-list', { width: 16 }) : '') +
@@ -2635,18 +2628,11 @@ export const ChatPage = (() => {
 
     // 初始化冰豆（会话指示器）
     if (window.SessionPet) {
-      sessionPet = window.SessionPet.create(elStatusBar);
+      sessionPet?.dispose?.();
+      sessionPet = window.SessionPet.create(elStatusBar, {
+        open() { window.ChatExecutionPlan?.requestExpandFromPet?.(); },
+      });
       if (Pet && typeof Pet.init === 'function') Pet.init(sessionPet);
-      const petCanvas = container.querySelector('#pet-canvas');
-      if (petCanvas) {
-        petCanvas.addEventListener('dblclick', (e) => {
-          e.preventDefault();
-          if (window.ChatExecutionPlan
-            && typeof window.ChatExecutionPlan.requestExpandFromPet === 'function') {
-            window.ChatExecutionPlan.requestExpandFromPet();
-          }
-        });
-      }
     }
 
     // 初始化会话：先从 localStorage 载入（本地页与远程页都需要内存里有消息再绘制）

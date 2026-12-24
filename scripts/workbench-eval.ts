@@ -26,21 +26,52 @@ try{
       page.setDefaultTimeout(7000);
       const errors: string[] = [];
       const demo = width === 390 || width === 1280;
+      let harness: (state:string) => void;
       let overviews = 0;
+      if (width === 1280) {
+        // Electron's contextBridge freezes the exposed object.
+        await page.addInitScript(() => {
+          (window as any).iceDesktop = Object.freeze({
+            onTaskDoneNotifyClick() { (window as any).notifyBound = true; },
+          });
+        });
+      }
       page.on('pageerror', e => errors.push(e.message));
       await page.routeWebSocket('**/*', ws => {
-        if (demo) ws.send(JSON.stringify({ type:'connected',activeSessionId:'default',
+        if (new URL(ws.url()).pathname === '/api/workspace/terminal') {
+          ws.send(JSON.stringify({ready:true,cwd:'D:/projects/checkout',shell:'test'}));
+          ws.send(JSON.stringify({data:'Listening on http://127.0.0.1:52123/\r\n'}));
+          return;
+        }
+        harness = state => ws.send(JSON.stringify({type:'harness_state',sessionId:'default',state}));
+        if (demo) ws.send(JSON.stringify({ type:'connected',activeSessionId:'default',features:{executionPlan:true},
           workspaceRoot:'D:/projects/checkout',defaultWorkDir:'D:/projects/checkout' }));
       });
       await page.route('**/*', route => {
         const url = new URL(route.request().url());
+        if (url.origin === 'http://127.0.0.1:52123') {
+          if (url.pathname === '/entry.js') return route.fulfill({contentType:'text/javascript',body:
+            'localStorage.setItem("preview-demo","ok"); document.querySelector("main").textContent="Local module loaded";'});
+          return route.fulfill({contentType:'text/html',body:'<main></main><script type="module" src="/entry.js"></script>'});
+        }
         if (url.origin !== spaOrigin) return route.abort();
+        if (url.pathname === '/api/workspace/search') return route.fulfill({json:{
+          entries:[{relativePath:'index.ts', name:'index.ts',isDirectory:false}],
+        }});
+        if (url.pathname === '/api/workspace/browse') return route.fulfill({json:{
+          workspaceRoot:'D:/projects/checkout', entries:[{name:'index.ts',path:'D:/projects/checkout/index.ts',isDirectory:false}],
+        }});
+        if (url.pathname === '/api/workspace/text') {
+          assert(['index.ts', 'src/index.ts'].includes(route.request().postDataJSON().path));
+          return route.fulfill({json:{text:'one\ntwo',bytes:7,truncated:false}});
+        }
         if (demo && url.pathname === '/api/sessions') return route.fulfill({json:{
           activeSessionId:'default',defaultWorkDir:'D:/projects/checkout',
           sessionRunStates:[{sessionId:'monitor',phase:'running'}],
           sessions:[
             {id:'default',title:'New',messageCount:0,updatedAt:3},
-            {id:'recent',title:'核对结算结果',messageCount:4,updatedAt:2},
+            {id:'recent',title:'核对结算结果',messageCount:0,lastActivityAt:2,updatedAt:2},
+            {id:'empty',title:'无消息的会话',messageCount:0,lastActivityAt:0,updatedAt:5},
             {id:'monitor',title:'运行集成测试',messageCount:6,updatedAt:1},
           ],
         }});
@@ -49,7 +80,12 @@ try{
             overviews++;
             return route.fulfill({json:{branch:'fix/validation',changed:2}});
           }
-          return route.fulfill({json:{branch:'fix/validation',files:[],head:'abc',revision:'rev1'}});
+          if (url.searchParams.has('path')) {
+            return route.fulfill({json:{header:'diff --git a/index.ts b/index.ts',hunks:['@@ -1,1 +1,2 @@\n one\n+two\n'], writable:false}});
+          }
+          return route.fulfill({json:{branch:'fix/validation',files:[
+            {path:'index.ts', staged:false, status:'M'}, {path:'src/index.ts',staged:false,status:'M'},
+          ],head:'abc',revision:'rev1'}});
         }
         if (url.pathname.startsWith('/api/')) return route.fulfill({json: url.pathname === '/api/sessions' ? { sessions: [] } : {}});
         return route.continue();
@@ -67,13 +103,196 @@ try{
       if (demo) {
         const project = page.locator('.ice-current-project:visible').filter({hasText:'fix/validation'}).first();
         await project.waitFor();
+        if (width === 1280) {
+          const pet = page.locator('#pet-canvas');
+          await pet.waitFor();
+          const box = (await pet.boundingBox())!;
+          const x = box.x+box.width/2, y = box.y+box.height/2;
+          harness!('planning');
+          await page.locator('#pet-canvas[data-action=planning]').waitFor();
+          await page.mouse.move(x,y);
+          await page.mouse.down();
+          await page.mouse.move(x-130,y-70,{steps:6});
+          await page.locator('#pet-canvas[data-action=walk][data-facing=left]').waitFor();
+          harness!('executing');
+          await page.locator('#agent-status-bar[data-state=executing]').waitFor();
+          await page.mouse.move(x-60,y-90,{steps:4});
+          await page.locator('#pet-canvas[data-action=walk][data-facing=right]').waitFor();
+          await page.mouse.up();
+          await page.locator('#pet-canvas[data-action=executing]').waitFor();
+          await page.locator('#chat-input').fill('草稿');
+          assert.equal(await pet.getAttribute('data-action'),'executing');
+          await page.locator('#chat-input').fill('');
+          await pet.press('Home');
+          assert.equal(await page.locator('.session-pet-indicator--placed').count(),0);
+          harness!('idle');
+          await page.locator('#pet-canvas[data-action=rest]').waitFor();
+          console.log('PASS',width,'pixel character, drag direction, live harness updates and position reset');
+        }
         await page.locator('.ice-recent:visible button').first().filter({hasText:'运行集成测试'}).waitFor();
+        const home = page.locator('.chat-welcome-inner:visible').first();
+        assert.equal(await home.locator('h1').innerText(), 'checkout');
+        assert.equal(await home.locator('.ice-recent button').count(), 2);
+        assert((await home.locator('.ice-recent').innerText()).includes('核对结算结果'));
+        await home.locator('[data-home-search]').click();
+        await page.locator('.workspace-quick input').waitFor();
+        await page.keyboard.press('Escape');
+        await page.locator('.workspace-quick').waitFor({state:'detached'});
         assert.equal(overviews,1);
         if (dir) await page.screenshot({path:path.join(dir,'project-'+width+'.png')});
         await project.click();
-        await page.locator('dialog.ice-review .ir-branch').filter({hasText:'fix/validation'}).waitFor();
-        await page.locator('dialog.ice-review .ir-close').click();
-        await page.locator('dialog.ice-review').waitFor({state:'detached'});
+        await page.locator('.workspace-review .ir-branch').filter({hasText:'fix/validation'}).waitFor();
+        assert.equal(await page.locator('dialog.ice-review').count(),0);
+        await page.locator('.workspace-dock .preview-tab .preview-icon').click();
+        await page.locator('.workspace-review').waitFor({state:'detached'});
+        const dock = page.locator('.app-preview');
+        const address = dock.locator('input');
+        await page.locator('.ice-start-actions:visible [data-app-preview]').first().click();
+        await address.fill('127.0.0.1:52123');
+        await address.press('Enter');
+        await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
+        assert.equal(await page.locator('dialog.ice-review').count(), 0);
+        if (width === 1280) {
+          const before = (await dock.boundingBox())!;
+          const composer = page.locator('#chat-input');
+          const bounds = (await composer.boundingBox())!;
+          assert(bounds.x + bounds.width <= before.x);
+          await composer.fill('保留输入');
+          await dock.getByRole('separator').press('ArrowLeft');
+          assert.equal((await dock.boundingBox())!.width, before.width + 24);
+          await page.locator('.composer-preview').click();
+          await dock.waitFor({state:'hidden'});
+          assert.equal(await composer.inputValue(),'保留输入');
+          await page.locator('.composer-preview').click();
+          await dock.waitFor();
+          // Simulate a rendered assistant link and verify that re-opening it reuses the same frame.
+          await page.locator('#chat-messages').evaluate(messages => {
+            const link = document.createElement('a');
+            link.href = 'http://127.0.0.1:52123/orders';
+            link.textContent = 'Order preview';
+            messages.append(link);
+          });
+          const local = page.getByRole('link',{name:'Order preview'});
+          await local.click();
+          await local.click();
+          assert.equal(await dock.getByRole('tab').count(), 2);
+          assert.equal(await dock.locator('[aria-selected=true]').textContent(),'orders · 52123');
+          await dock.getByRole('button',{name:/插入对话|Insert preview/}).click();
+          assert.equal(await composer.inputValue(), '保留输入 http://127.0.0.1:52123/orders ');
+          await local.evaluate(el=>el.remove());
+          await dock.getByRole('tab').last().press('Delete');
+        } else {
+          assert.equal((await dock.boundingBox())!.width, width);
+        }
+        await dock.getByRole('button',{name:/关闭标签页|Close tab/}).click();
+        await dock.waitFor({state:'detached'});
+        if (width === 1280) assert.equal(await page.evaluate(() => (window as any).notifyBound),true);
+        await page.locator('.ice-start-actions:visible [data-workspace-tool=files]').first().click();
+        await dock.locator('.workspace-file').first().click();
+        await dock.locator('[data-line="2"]').click();
+        await dock.locator('[data-tool=terminal]').click();
+        await dock.locator('.workspace-open-app').click();
+        await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
+        assert.equal(await dock.getByRole('tab').count(),4);
+        await dock.getByRole('tab',{name:'index.ts'}).click();
+        assert.equal(await dock.locator('.workspace-source .is-current').textContent(), 'two');
+        await dock.locator('[data-tool=files]').click();
+        await dock.locator('.workspace-file').first().click();
+        assert.equal(await dock.getByRole('tab').count(),4);
+        const tool = (name:string) => dock.locator('[data-tool="'+name+'"]');
+        await tool('terminal').click();
+        await tool('preview').click();
+        assert.equal(await dock.getByRole('tab').count(),4);
+        await tool('review').click();
+        await dock.locator('.ir-file').first().click();
+        await dock.getByRole('button',{name:/下一个改动文件|Next changed file/}).click();
+        await dock.locator('.ir-toolbar strong').filter({hasText:'src/index.ts'}).waitFor();
+        if (width === 1280) {
+          await dock.locator('.ir-add .ir-comment').first().click();
+          const ref = page.locator('.workspace-ref').filter({hasText:'src/index.ts:2'});
+          await ref.locator('.workspace-ref-label').click();
+          assert.match(await page.locator('#workspace-ref-bar pre').innerText(),/> two/);
+          await ref.getByRole('button',{name:/移除引用|Remove reference/}).click();
+          assert.equal(await page.locator('#chat-input').inputValue(),'保留输入 http://127.0.0.1:52123/orders ');
+        }
+        assert.equal(await dock.locator('.ir-meta').isVisible(),false);
+        await dock.locator('.ir-toggle-meta').click();
+        await dock.locator('.ir-meta').waitFor();
+        await page.keyboard.press('Escape');
+        const filter = dock.locator('.ir-filter');
+        await filter.fill('src/');
+        await filter.press('Enter');
+        await dock.locator('.ir-open-line').filter({hasText:'2'}).click();
+        const source = dock.locator('.workspace-page:visible');
+        await source.locator('.is-current[data-line="2"]').waitFor();
+        assert.equal(await dock.getByRole('tab',{name:'src/index.ts',exact:true}).count(),1);
+        await page.keyboard.press('Control+f');
+        await page.keyboard.insertText('o');
+        await source.locator('mark').waitFor();
+        await page.keyboard.press('Shift+Enter');
+        assert.equal(await source.locator('.is-current').textContent(),'two');
+        await page.keyboard.press('Escape');
+        assert.equal(await source.getByRole('searchbox').inputValue(),'');
+        const picker = dock.locator('.workspace-tab-picker select');
+        if (width === 390) {
+          await picker.waitFor();
+          await picker.selectOption({label:'index.ts'});
+          assert.equal(await dock.locator('[role="tab"][aria-selected="true"]').textContent(),'index.ts');
+          await tool('review').click();
+          await dock.getByRole('tab',{name:'src/index.ts',exact:true}).click();
+        }
+        await dock.getByRole('tab',{name:'src/index.ts',exact:true}).press('Delete');
+        await dock.locator('.ir-detail:visible').waitFor();
+        await tool('execution').click();
+        await dock.locator('.etl-workbench').waitFor().catch(async error => {
+          console.log('Execution panel', await dock.locator('.workspace-page:visible').innerText(), errors);
+          throw error;
+        });
+        await dock.locator('[data-flow-tab=scene]').click();
+        await tool('review').click();
+        await tool('execution').click();
+        await dock.locator('[data-flow-tab=scene].is-active').waitFor();
+        assert.equal(await page.locator('#etl-chapter-timeline').count(), 1);
+        const quick = page.locator('.workspace-quick');
+        if (width === 1280) await page.locator('#chat-input').focus();
+        await page.keyboard.press('Control+p');
+        await quick.locator('input').fill('index.ts:1');
+        await quick.locator('input').press('Enter');
+        await dock.getByRole('tab',{name:'index.ts',exact:true,selected:true}).waitFor();
+        await dock.locator('.workspace-page:visible .is-current[data-line="1"]').waitFor();
+        await page.keyboard.press('Control+f');
+        await dock.locator('.workspace-page:visible .workspace-search:focus').waitFor();
+        await page.keyboard.press('Control+Shift+p');
+        await quick.locator('input').fill('terminal');
+        await quick.locator('input').press('Enter');
+        await dock.locator('.workspace-console:visible').waitFor();
+        await dock.getByRole('tab',{name:'index.ts',exact:true}).click();
+        await dock.locator('.workspace-page:visible [data-line="2"]').click();
+        await dock.getByRole('button',{name:/引用文件或选中的代码|Attach file or selected code/}).click();
+        await page.locator('.workspace-ref-label').filter({hasText:'index.ts:2'}).waitFor();
+        await page.getByRole('button',{name:/移除引用|Remove reference/}).click();
+        assert.equal(await page.locator('.workspace-ref').count(),0);
+        if (!await dock.isVisible()) await page.locator('.composer-preview:visible').first().click();
+        console.log('PASS',width,'live panel reuse, command search, removable context');
+        console.log('PASS',width,'workspace reuse, filtered review, source navigation, keyboard search and tab history');
+        await dock.getByRole('button',{name:/收起工作区|Hide workspace/}).click();
+        await dock.waitFor({state:'hidden'});
+        if (width === 1280) {
+          const draft = page.locator('#chat-input');
+          const savedDraft = await draft.inputValue();
+          const count = await dock.locator('.preview-tab').count();
+          await page.setViewportSize({width:390,height:844});
+          await page.locator('.narrow-session-toggle').click();
+          await page.locator('.chat-session-sidebar.is-narrow-open').waitFor();
+          await page.keyboard.press('Escape');
+          await page.locator('.chat-session-sidebar').waitFor({state:'hidden'});
+          assert((await draft.boundingBox())!.width > 230);
+          await page.setViewportSize({width,height:844});
+          await page.locator('.chat-session-sidebar').waitFor();
+          assert.equal(await draft.inputValue(),savedDraft);
+          assert.equal(await dock.locator('.preview-tab').count(),count);
+          console.log('PASS desktop resize to 390 and back keeps draft and tabs');
+        }
       }
       assert.deepEqual(errors, []);
       if (dir) await page.screenshot({path:path.join(dir, 'startup-' + width + '.png')});
@@ -115,7 +334,7 @@ try{
       await page.route('**/*',async route=>{
         const req=route.request();
         const url=new URL(req.url());
-        if(url.origin==='http://127.0.0.1:52123')return route.fulfill({contentType:'text/html',body:'<main>Local fixture</main>'});
+        if(url.origin==='http://127.0.0.1:52123')return route.fulfill({contentType:'text/html',body:'<main>Local fixture</main><input aria-label="draft">'});
         if(url.origin!==origin)return route.abort();
         if(url.pathname==='/workbench-test')return route.fulfill({contentType:'text/html',body:
           '<!doctype html><html lang="zh-CN" data-theme="'+(width>720?'dark':'light')+'" data-shell="'+(width>720?'desktop':'mobile')+'"><meta charset="utf-8"><link rel="stylesheet" href="/css/style.css"><textarea id="chat-input"></textarea>'+
@@ -159,11 +378,11 @@ try{
         return route.continue();
       });
       await page.goto(origin+'/workbench-test');
-      const panel=page.locator('dialog.ice-review');
+      const panel=page.locator('.workspace-review');
       await panel.locator('.ir-delivery input').fill('Fix validation');
       await panel.locator('.ir-delivery textarea').fill('Rechecked totals');
       const reopen = async (tab: string) => {
-        await panel.locator('.ir-close').click();
+        await page.locator('.workspace-dock .preview-tab .preview-icon').click();
         await panel.waitFor({state:'detached'});
         await page.evaluate(t => (window as any).review(t), tab);
       };
@@ -213,21 +432,48 @@ try{
       assert(await panel.evaluate(e=>e.scrollWidth<=e.clientWidth+1));
       if(dir)await page.screenshot({path:path.join(dir,'delivery-'+width+'.png')});
       await panel.getByRole('button',{name:/带回对话|Investigate/}).click();
+      // 交付面板会异步复核远端状态，完成后保留审查标签。
+      await page.waitForFunction(() => (document.querySelector('#chat-input') as HTMLTextAreaElement).value.includes('boundary cases'));
+      assert.equal(await panel.count(), 1);
       const draft=await page.locator('#chat-input').inputValue();
-      await panel.waitFor({state:'detached'});
       assert(draft.includes('boundary cases') && draft.includes('Integration tests') && draft.includes(head));
       await page.evaluate(()=> (window as any).review('preview'));
-      const input=panel.locator('.ir-preview input');
+      const dock = page.locator('.app-preview');
+      const input=dock.locator('.preview-address input:visible');
       await input.fill('https://remote.invalid');
       await input.press('Enter');
-      assert.equal(await panel.locator('iframe').isVisible(),false);
+      await dock.getByRole('alert').waitFor();
+      assert.equal(await dock.locator('iframe').count(),0);
       await input.fill('http://127.0.0.1:52123');
       await input.press('Enter');
-      await panel.frameLocator('iframe').getByText('Local fixture').waitFor();
-      await panel.getByRole('button',{name:/390px/}).click();
-      assert((await panel.locator('iframe').boundingBox())!.width<=390);
+      const loaded = dock.frameLocator('iframe:visible');
+      await loaded.getByText('Local fixture').waitFor();
+      await loaded.getByLabel('draft').fill('keep me');
+      await dock.getByRole('button',{name:/390px/}).click();
+      assert((await dock.locator('iframe').boundingBox())!.width<=390);
+      await dock.getByRole('button',{name:/新建预览|New preview/}).click();
+      await input.fill('127.0.0.1:52123/second');
+      await input.press('Enter');
+      await loaded.getByText('Local fixture').waitFor();
+      assert.equal(await dock.locator('iframe').count(),2);
+      assert.equal(await loaded.getByLabel('draft').inputValue(),'');
+      await dock.getByRole('tab').nth(1).click();
+      assert.equal(await loaded.getByLabel('draft').inputValue(),'keep me');
+      await dock.getByRole('button',{name:/收起工作区|Hide workspace/}).click();
+      await dock.waitFor({state:'hidden'});
+      await page.evaluate(async()=>{ const path='/js/workspace-dock.ts'; (await import(path)).openWorkspace('toggle'); });
+      await dock.waitFor();
+      assert.equal(await loaded.getByLabel('draft').inputValue(),'keep me');
+      await dock.getByRole('tab').nth(1).press('Delete');
+      assert.equal(await dock.locator('iframe').count(),1);
       await page.evaluate(()=>{(window as any).sid='s2';(window as any).changed();});
-      await panel.waitFor({state:'detached'});
+      await dock.waitFor({state:'detached'});
+      await page.evaluate(()=>{(window as any).sid='s1';(window as any).changed();});
+      await dock.waitFor();
+      await loaded.getByText('Local fixture').waitFor();
+      assert.equal(await input.inputValue(),'http://127.0.0.1:52123/second');
+      await page.evaluate(()=>{(window as any).sid='s2';(window as any).changed();});
+      await dock.waitFor({state:'detached'});
       await page.evaluate(async()=>{
         const app=window as any;
         app.ChatSession={getActiveId:app.ChatSessionStore.getActiveSessionId};

@@ -4,14 +4,6 @@
  * 进程在写大文件（MEMORY.md / dream 状态 / 召回元数据等）中途崩溃时，
  * 直接 `fs.writeFile` 会留下半截损坏文件；rename 在同一文件系统上是原子操作，
  * 要么旧内容、要么完整新内容，避免文件损坏（P1-14）。
- */
-
-/**
- * 原子写工具：写临时文件 + rename 覆盖目标。
- *
- * 进程在写大文件（MEMORY.md / dream 状态 / 召回元数据等）中途崩溃时，
- * 直接 `fs.writeFile` 会留下半截损坏文件；rename 在同一文件系统上是原子操作，
- * 要么旧内容、要么完整新内容，避免文件损坏（P1-14）。
  *
  * Windows：若目标文件 ACL/只读导致 rename 失败（EPERM），会先 unlink 再重试。
  */
@@ -52,6 +44,7 @@ export async function writeFileAtomic(
   filePath: string,
   data: string | Uint8Array,
   encoding: BufferEncoding = 'utf-8',
+  canCommit?: () => boolean,
 ): Promise<void> {
   const dir = path.dirname(filePath);
   await fs.mkdir(dir, { recursive: true });
@@ -62,7 +55,14 @@ export async function writeFileAtomic(
     } else {
       await fs.writeFile(tmp, data);
     }
-    await renameOverwrite(tmp, filePath);
+    // Check immediately before publishing, after staging the full payload. A cancelled
+    // transaction must never unlink the live destination on a Windows retry.
+    if (canCommit) {
+      if (!canCommit()) throw new Error('stale_memory_commit');
+      await fs.rename(tmp, filePath);
+    } else {
+      await renameOverwrite(tmp, filePath);
+    }
   } catch (err) {
     await fs.unlink(tmp).catch(() => {});
     throw err;
