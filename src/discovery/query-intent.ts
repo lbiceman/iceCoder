@@ -1,19 +1,25 @@
 import { actions, features, readActions, subjects, writeActions } from './terms.js';
 
-const negation = /不要|不用|请勿|禁止|避免|切勿|而不是|不许|不得|排除|不含|除了|不能|不允许|不(?:做|进行)?(?=修改|删除|写入|移动|创建|改名|更改|上传|发送)|(?<![识区分性特])别(?!名)|\b(?:do not|don['’]t|never|without|not|instead of|exclude|excluding|except|no)\b/i;
+const negation = /不要|不用|请勿|禁止|避免|切勿|而不是|不许|不得|排除|不含|除了|不能|不允许|不(?:做|进行)?(?=修改|删除|写入|移动|创建|改名|更改|改动|变更|上传|发送)|(?<![识区分性特])别(?!名)|\b(?:do not|don['’]t|never|without|not|instead of|exclude|excluding|except|no)\b/i;
+const changeVerb = /^(?:做|进行)?(?:任何)?(?:修改|更改|改动|更动|变更|写入|碰|动(?!态|画|作|物)|改(?!名|成|为|写|一下))/;
 
 // Keep negated actions and nouns out of the positive query, including during fallback.
 function splitIntent(raw: string) {
   const blocked = new Set<string[]>();
   const inherited = new Set<string[]>();
   const blockedTerms = new Set<string>();
-  if (!negation.test(raw)) return { positive: raw, blocked, inherited, blockedTerms };
+  let forbidChanges = false;
+  if (!negation.test(raw)) return { positive: raw, blocked, inherited, blockedTerms, forbidChanges };
   const clauses = raw.split(/[,，。;；.!！?？\n]|但是|而是|(?=[只仅][需要列查看读])|\b(?:but|just)\b/i);
   const positive = clauses.map(clause => {
     const match = negation.exec(clause);
     if (!match) return clause;
-    const body = clause.slice(match.index + match[0].length).trim()
-      .replace(/^删(?!掉|除)/, '删除').replace(/^(?:动|碰)(?=文件|目录|内容|数据|原件|它|任何)/,'修改');
+    let body = clause.slice(match.index + match[0].length).trim().replace(/^删(?!掉|除)/, '删除');
+    // “不要改动日程” forbids an action. “查看代码改动” still names a resource.
+    if (!/^(?:排除|除了|不含|而不是)$/.test(match[0]) && changeVerb.test(body)) {
+      forbidChanges = true;
+      body = body.replace(changeVerb, '修改');
+    }
     const { has, tokens } = features(normalizeIntent(body));
     const excluded = actions.filter(has);
     const objects = subjects.filter(has);
@@ -28,7 +34,7 @@ function splitIntent(raw: string) {
     if (excluded.length) for (const group of objects) inherited.add(group);
     return clause.slice(0, match.index);
   }).join(' ').trim();
-  return { positive, blocked, inherited, blockedTerms };
+  return { positive, blocked, inherited, blockedTerms, forbidChanges };
 }
 
 function normalizeIntent(text: string) {
@@ -39,7 +45,9 @@ function normalizeIntent(text: string) {
     .replace(/回到(?=.{0,32}(?:快照|备份|还原点))/g, 'restore ')
     .replace(/(?:调整|调一下|更改|更换)(?=.{0,32}(?:排班|值班|轮值|班次))/g, 'override ')
     .replace(/\b(?:fetch|save|copy)\b(?=.{0,72}\bto (?:disk|a local file|my computer)\b)/gi, 'download')
-    .replace(/(?:有哪(?:些|几种|几个)|都有啥|有什么)/g, ' list ')
+    .replace(/有哪些|哪几[种个条次项份封场张笔组台]|都有啥|有什么/g, ' list ')
+    .replace(/(?:最近|最新|过去)\s*(?:[2-9]|[1-9]\d+|[二两三四五六七八九十几]+)\s*[条次项份封场张笔组]/g, ' list ')
+    .replace(/截(?:一?[张幅个]|一下)(?:全屏|屏幕|长)?图/g, '截图')
     .replace(/(软件包|依赖包|版本|制品)(?:给我)?发(?:布)?出去/g, '$1发布')
     .replace(/发(?:一条|个|一封|送一条)(?=.{0,24}(?:消息|通知|邮件|评论))/g, '发送')
     .replace(/\b(?:make|build)\s+(?:a |an )?new\b/gi, 'create')
@@ -72,14 +80,19 @@ function normalizeIntent(text: string) {
 }
 
 export function parseQuery(raw: string) {
-  const { positive, blocked, blockedTerms, inherited } = splitIntent(raw.normalize('NFKC'));
-  const query = features(normalizeIntent(positive));
-  const verbs = actions.filter(query.has);
+  const { positive, blocked, blockedTerms, inherited, forbidChanges } = splitIntent(raw.normalize('NFKC'));
+  let normalized = normalizeIntent(positive);
+  if (/日程|日历|会议|例会|周会|晨会|站会|行事历/.test(normalized)) {
+    normalized = normalized.replace(/(?:挪|移|推迟|提前|顺延|延后|改)(?:到|至)|改期|改时间/g, '修改');
+  }
+  const query = features(normalized);
+  // “看下…哪几条” asks for a collection. A generic “看下” must not win over the list action.
+  const list = query.matches('list');
+  const verbs = actions.filter(g => query.has(g) && !(g[0] === 'get' && list));
   const nouns = subjects.filter(query.has);
   if (!nouns.length && verbs.length) nouns.push(...inherited);
-  const readOnly = /[只仅](?:读|看|查|列出|显示|获取|浏览|检索)|\bread[ -]?only\b/i.test(normalizeIntent(positive))
-    || /(?:别|不要|请勿|禁止)(?:动|碰)(?:文件|目录|内容|数据|原件|它|任何)/.test(raw)
-    || /(?:不要|不许|禁止|不得|不做|不能|不允许|不进行)(?:做|进行)?(?:任何)?(?:修改|更改|写入|改动|变更)|\b(?:no|without)\s+(?:any\s+)?(?:changes?|writes?|modifications?)\b/i.test(raw);
+  const readOnly = forbidChanges || /[只仅](?:读|看|查|列出|显示|获取|浏览|检索)|\bread[ -]?only\b/i.test(normalized)
+    || /\b(?:no|without)\s+(?:any\s+)?(?:changes?|writes?|modifications?)\b/i.test(raw);
   const question = /^(?:what|which|when|where|how (?:many|long|much)|who)\b/i.test(positive)
     || /^(?:请|帮我|麻烦|想)?(?:查|看看|列一下|看一?下)|有哪些|多少|有几|是谁|谁(?:在|值|当|负责)|想知道|给我看|怎么[看查]/.test(positive);
   const inspecting = readOnly || ((question || verbs.some(g => readActions.includes(g))) &&

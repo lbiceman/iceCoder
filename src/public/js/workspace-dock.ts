@@ -91,6 +91,9 @@ function createDock() {
     tools.append(group);
   }
   const collapse = action('hide', tr('收起工作区，保留标签页', 'Hide workspace and keep tabs'), hide);
+  collapse.classList.add('workspace-collapse');
+  collapse.setAttribute('aria-expanded', 'true');
+  collapse.setAttribute('aria-controls', panel.id);
   const search = action('search', tr('搜索文件、命令和会话', 'Search files, commands and sessions') + ' · Ctrl / ⌘ K', () => openQuickSearch());
   tools.append(search, collapse);
   panel.append(tools, strip.strip, pages);
@@ -308,6 +311,7 @@ function createDock() {
     }
     if (!panel.contains(document.activeElement)) previousFocus = document.activeElement as HTMLElement;
     layout.show();
+    if (target === 'toggle' && previousFocus?.matches('.workspace-expand')) collapse.focus({ preventScroll: true });
     if (target === 'toggle' && active) return activate(active);
     const tool = target === 'toggle' ? 'execution' : target === 'git' || target === 'trees' ||
       target === 'context' || target === 'delivery' ? 'review' : target;

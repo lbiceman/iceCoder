@@ -1,7 +1,7 @@
 /** Shared query and metadata normalization. Keep actions separate from objects:
  * a release can be inspected without deploying anything. */
 const reads = [
-  'download|下载', 'search|find|lookup|look up|搜索|查询|查找|找一下',
+  'download|下载', 'search|find|lookup|look up|搜索|查询|查找|找一下|找找|搜一下|搜一搜|搜搜|搜下',
   'list|列出|罗列|列表|列一下|列举|列出来', 'get|view|show|fetch|查看|获取|显示|看看|看一下|看下|查询',
   'read|reads|reading|retrieve|读取|读出|查阅|读一下|读一读', 'describe|inspect|描述|检查结构', 'explain|解释|说明执行',
   'browse|enumerate|浏览|遍历|枚举', 'preview|预览|预先查看',
@@ -29,17 +29,17 @@ const topics = [
   'pull request|pull requests|merge request|merge requests|pr|mr|合并请求|拉取请求', 'check|checks|检查|校验',
   'build|builds|构建|编译', 'artifact|artifacts|产物|制品', 'log|logs|日志|记录日志',
   'issue|issues|ticket|tickets|议题|问题|工单', 'customer|customers|客户',
-  'calendar|日历|日程', 'event|events|日程|活动|事件', 'meeting|meetings|会议',
+  'calendar|日历|日程|行事历', 'event|events|日程|活动|事件|会议|例会|周会|晨会|站会', 'meeting|meetings|会议|例会|周会|晨会|站会',
   'repository|repositories|repo|仓库', 'branch|branches|分支', 'commit|commits|提交',
   'pipeline|pipelines|ci|流水线|持续集成', 'test|tests|testing|测试',
   'review|reviews|审查|评审',
-  'document|documents|docs|文档', 'database|databases|db|数据库', 'email|emails|mail|邮件|邮箱',
+  'document|documents|docs|文档', 'database|databases|db|数据库', 'email|emails|mail|inbox|邮件|邮箱|收件箱|信箱',
   'invoice|invoices|发票', 'message|messages|消息', 'file|files|文件|档案',
   'text|plaintext|文本|纯文字', 'media|image|images|音视频|多媒体|媒体|图片|图像',
   'multiple|many|多个|多份|多文件|批量读取', 'tree|hierarchy|目录树|树状|层级|目录结构',
   'allowed|permitted|获准|允许|授权范围|可访问|准许', 'content|contents|正文|内容',
   'package|packages|软件包|包名', 'dependency|dependencies|依赖项|依赖包|依赖关系',
-  'image|images|图片|图像|镜像', 'screenshot|截图|截屏|截个图|截一张图', 'browser|浏览器', 'project|projects|项目',
+  'image|images|图片|图像|镜像', 'screenshot|screenshots|screen shot|截图|截屏|截个屏|截下图', 'browser|浏览器', 'project|projects|项目',
   'chat|聊天', 'comment|comments|评论', 'user|users|用户', 'folder|directory|directories|目录|文件夹',
   // Files and development
   'append|追加|末尾添加', 'overwrite|覆盖写', 'undo|撤销|撤回', 'batch|批量',

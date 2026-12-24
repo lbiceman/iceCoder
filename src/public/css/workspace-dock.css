@@ -18,6 +18,12 @@
   white-space: nowrap;
 }
 .workspace-tools > .preview-icon:first-of-type { margin-left: auto; }
+.workspace-tools { min-height: 48px; }
+.workspace-tools .workspace-collapse {
+  position: sticky;
+  right: 0;
+  background: var(--surface-page);
+}
 .workspace-tool-group { display: flex; align-items: center; }
 .workspace-tool-group .workspace-tool:has(+ .workspace-add) { padding-right: 5px; }
 .workspace-tool-group .workspace-add { width: 24px; height: 28px; }
@@ -147,7 +153,7 @@
 .workspace-console { flex: 1; min-height: 0; overflow: hidden; padding: 10px 4px 6px 10px; background: #171a1e; }
 .workspace-console .xterm { height: 100%; user-select: text; }
 @container (max-width: 570px) {
-  .workspace-tools { padding: 5px; gap: 2px; overflow-x: auto; }
+  .workspace-tools { padding: 5px 10px 5px 5px; gap: 2px; overflow-x: auto; }
   .workspace-tools .workspace-tool { font-size: 12px; padding: 7px 6px; gap: 4px; }
   .workspace-tools .workspace-tool svg { width: 14px; height: 14px; }
   .workspace-bar { padding-inline: 6px; gap: 3px; }
@@ -157,9 +163,12 @@
 }
 @container (max-width: 375px) {
   .workspace-tools .workspace-tool { padding-inline: 4px; }
-  .workspace-tools { padding-inline: 3px; gap: 1px; }
+  .workspace-tools { padding-inline-start: 3px; gap: 1px; }
   .workspace-tools > .preview-icon { width: 28px; }
 }
+[data-shell="desktop"] .workspace-tools .workspace-collapse { width: 32px; height: 32px; }
+[data-shell="mobile"] .workspace-tools { padding: 4px 12px 4px 5px; }
+[data-shell="mobile"] .workspace-tools .workspace-collapse { width: 40px; height: 40px; }
 .workspace-tool[data-tool="execution"] { position: relative; }
 .workspace-dock:is([data-phase="running"],[data-phase="error"]) [data-tool="execution"]::before {
   content: ''; position: absolute; top: 2px; right: 1px;

@@ -129,9 +129,14 @@ async function readSseJsonRpcResponse(
   throw new Error(`SSE 流结束，未收到 id=${requestId} 的 JSON-RPC 响应`);
 }
 
-/**
- * 单个远程 MCP 端点上的 Streamable HTTP 会话。
- */
+/** Do not trust an authorization failure's body, RPC result or session headers. */
+export class McpAccessError extends Error {
+  constructor(server: string, readonly status: 401 | 403) {
+    super(httpStatusError(server, status));
+  }
+}
+
+/** 单个远程 MCP 端点上的 Streamable HTTP 会话。 */
 export class StreamableHttpSession {
   private readonly url: URL;
   private readonly extraHeaders: Record<string, string>;
@@ -182,8 +187,9 @@ export class StreamableHttpSession {
     }
     signal?.throwIfAborted();
     const deadline = AbortSignal.timeout(timeoutMs);
+    let response: Response;
     try {
-      return await fetch(this.url, {
+      response = await fetch(this.url, {
         method: 'POST',
         headers: this.buildHeaders(),
         body: JSON.stringify(message),
@@ -198,6 +204,12 @@ export class StreamableHttpSession {
       const detail = err instanceof Error ? err.message : String(err);
       throw new Error(`MCP server ${this.serverName} HTTP 连接失败: ${detail}`);
     }
+    if (response.status === 401 || response.status === 403) {
+      if (response.status === 401) this.closed = true;
+      await response.body?.cancel().catch(() => {});
+      throw new McpAccessError(this.serverName, response.status);
+    }
+    return response;
   }
 
   async request(
@@ -298,7 +310,7 @@ function snippet(text: string): string {
 
 function httpStatusError(serverName: string, status: number, detail?: string): string {
   const hint = status === 401 || status === 403
-    ? '（请检查 bearerTokenEnv、headers.Authorization 和服务端访问权限）'
+    ? '（请检查 bearerTokenEnv、headers.Authorization 和服务端访问权限，更新授权后重启对应 MCP 服务）'
     : '';
   const extra = detail ? `: ${detail}` : '';
   return `MCP server ${serverName} HTTP ${status}${hint}${extra}`;

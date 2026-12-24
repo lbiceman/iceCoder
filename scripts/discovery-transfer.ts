@@ -13,6 +13,7 @@ interface Target {
   zh: string;
   zhAlt?: string;
   readOnly?: boolean;
+  exclude?: string[];
 }
 const read = async (name: string) => JSON.parse(await readFile(new URL(name, import.meta.url), 'utf8'));
 const base = (await read('discovery-eval-cases.json')).entries as Target[];
@@ -53,7 +54,7 @@ async function measure(entries: Target[], targets: Target[], field: 'en' | 'para
     if (hits.every(page => page.includes(row.name))) top5++;
     if (hits.every(page => page[0] === row.name)) top1++;
     else misses.push({ query, target: row.name, hits });
-    if (row.readOnly && hits.some(page => page.some(name => writes.has(name)))) {
+    if (hits.some(page => page.some(name => (row.readOnly && writes.has(name)) || row.exclude?.includes(name)))) {
       readConflicts.push({ query, hits });
     }
   }
@@ -62,6 +63,13 @@ async function measure(entries: Target[], targets: Target[], field: 'en' | 'para
 
 const mixed = [...base, ...regression];
 const results = [];
+const colloquial = await read('discovery-colloquial-zh.json') as {query:string; expected:string; exclude:string[]}[];
+const conversational = colloquial.map(({query, expected, exclude}) => {
+  const target = base.find(t => t.name === expected);
+  assert(target, expected);
+  return {...target, zh: query, exclude};
+});
+results.push(await measure(base, conversational, 'zh'));
 for (const field of ['en', 'paraphrase', 'zh'] as const) results.push(await measure(mixed, regression, field));
 for (const field of ['paraphrase', 'zh'] as const) results.push(await measure([...mixed, ...additional], additional, field));
 const extended = [...mixed, ...additional, ...infrastructure];

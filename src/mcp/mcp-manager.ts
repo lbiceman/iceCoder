@@ -11,6 +11,7 @@
 
 import { promises as fs } from 'node:fs';
 import { MCPClient } from './mcp-client.js';
+import { McpAccessError } from './mcp-streamable-http.js';
 import { registeredDefinition, selectServerTools, validateToolPolicy } from './tool-catalog.js';
 import type {
   MCPServerConfig,
@@ -48,6 +49,9 @@ interface ServerRecord {
   config: MCPServerConfig;
   /** 未启动的项（如 config.disabled）为 null */
   client: MCPClient | null;
+  accessDenied?: boolean;
+  deniedTools?: Set<string>;
+  refreshedNames?: Set<string>;
   status: MCPServerStatus;
   tools: MCPToolDefinition[];
   error?: string;
@@ -159,7 +163,8 @@ export class MCPManager {
       await client.start();
       let pending = false;
       let fetching = true;
-      const current = () => this.servers.get(name) === record && record.client === client && !record.config.disabled;
+      const current = () => this.servers.get(name) === record && record.client === client &&
+        !record.config.disabled && !record.accessDenied;
       const refresh = async () => {
         pending = true;
         if (fetching || !current()) return;
@@ -169,10 +174,12 @@ export class MCPManager {
             pending = false;
             const next = await client.listTools();
             if (!current()) return;
-            record.tools = selectServerTools(config, next);
+            record.tools = selectServerTools(config, next).filter(t => !record.deniedTools?.has(t.name));
+            record.refreshedNames = new Set(record.tools.map(t => t.name));
             this.notifyCatalogChanged();
           }
         } catch (err) {
+          if (err instanceof McpAccessError) return this.revokeAccess(record, err);
           console.warn('[mcp] Keeping previous catalog for', name, err);
         } finally {
           fetching = false;
@@ -191,6 +198,7 @@ export class MCPManager {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       record.status = 'error';
+      record.accessDenied = err instanceof McpAccessError;
       record.error = message;
       console.error(`[mcp-manager] 服务器 ${name} 启动失败: ${message}`);
       // 防止僵尸进程：spawn 可能已成功但 initialize()/listTools() 失败，
@@ -230,7 +238,7 @@ export class MCPManager {
 
     for (const [serverName, record] of this.servers) {
       // 进程仍存活但曾被工具级 JSON-RPC 错误误标为 error 时自动恢复
-      if (record.status === 'error' && record.client?.isReady) {
+      if (record.status === 'error' && !record.accessDenied && record.client?.isReady) {
         record.status = 'ready';
         record.error = undefined;
       }
@@ -242,9 +250,11 @@ export class MCPManager {
           ? ' Screenshots are returned as in-memory image data (not workspace files); after capture, use the saved path from the tool result with image_read — do not guess paths like {name}.png in the project root.'
           : '';
 
+        const available = () => this.servers.get(serverName) === record && !record.config.disabled &&
+          !record.accessDenied && !record.deniedTools?.has(mcpTool.name) && record.refreshedNames?.has(mcpTool.name) !== false;
         tools.push({
-          definition: registeredDefinition(serverName, record.config, mcpTool, baseDescription + screenshotNote),
-          handler: this.createToolHandler(serverName, mcpTool.name),
+          definition: registeredDefinition(serverName, record.config, mcpTool, baseDescription + screenshotNote, available),
+          handler: this.createToolHandler(serverName, mcpTool.name, available),
         });
       }
     }
@@ -252,11 +262,25 @@ export class MCPManager {
     return tools;
   }
 
-  /**
-   * 创建 MCP 工具的处理器函数。
-   */
+  // Denials are not transient transport failures. Keep stale handlers from
+  // reconnecting with the same credentials or replaying a rejected write.
+  private revokeAccess(record: ServerRecord, error: McpAccessError, tool?: string) {
+    if (this.servers.get(record.name) !== record || record.config.disabled || record.accessDenied) return;
+    if (error.status === 403 && tool) {
+      (record.deniedTools ??= new Set()).add(tool);
+      record.tools = record.tools.filter(t => t.name !== tool);
+    } else {
+      record.accessDenied = true;
+      record.status = 'error';
+      record.error = error.message;
+      record.tools = [];
+    }
+    this.notifyCatalogChanged();
+  }
+
   private async ensureServerReady(serverName: string): Promise<ServerRecord | null> {
-    let record = this.servers.get(serverName);
+    const record = this.servers.get(serverName);
+    if (record?.accessDenied) return record;
     if (record?.status === 'ready' && record.client && record.client.isReady !== false) return record;
     if (record?.status === 'disabled') return record;
 
@@ -274,10 +298,11 @@ export class MCPManager {
     return this.servers.get(serverName) ?? null;
   }
 
-  private createToolHandler(serverName: string, toolName: string): ToolHandler {
+  private createToolHandler(serverName: string, toolName: string, available: () => boolean): ToolHandler {
     return async (args, _onOutput, signal): Promise<ToolResult> => {
       const cancelled = {success: false, output: '', error: 'MCP tool call cancelled'};
       if (signal?.aborted) return cancelled;
+      if (!available()) return { success: false, output: '', error: 'MCP tool is no longer available. Refresh the tool catalog.' };
       const record = await this.ensureServerReady(serverName);
       if (signal?.aborted) return cancelled;
       if (!record || record.status !== 'ready' || !record.client) {
@@ -304,6 +329,10 @@ export class MCPManager {
           error: result.isError ? output : undefined,
         };
       } catch (err) {
+        if (err instanceof McpAccessError) {
+          this.revokeAccess(record, err, toolName);
+          return { success: false, output: '', error: err.message };
+        }
         // One cancelled turn must not restart the shared server or detach a browser session.
         if (signal?.aborted) return cancelled;
         const message = err instanceof Error ? err.message : String(err);
@@ -398,6 +427,7 @@ export class MCPManager {
     record.status = 'disabled';
     record.tools = [];
     record.error = undefined;
+    this.notifyCatalogChanged();
     console.log(`[mcp-manager] 服务器 ${name} 已停止（disabled: true 已写入配置）`);
   }
 
@@ -419,6 +449,7 @@ export class MCPManager {
     }
 
     await this.startServer(name, record.config);
+    this.notifyCatalogChanged();
   }
 
   /**

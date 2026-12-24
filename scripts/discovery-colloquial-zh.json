@@ -1,0 +1,18 @@
+[
+  {"query":"帮我看看这个仓库目前都有哪些开发分支，别做删除操作","expected":"mcp_github_list_branches","exclude":["mcp_github_delete_branch"]},
+  {"query":"把最近五次提交的记录给我看看","expected":"mcp_github_list_commits","exclude":[]},
+  {"query":"帮我在 GitHub 上查一下第 318 号工单的详细内容，别改它","expected":"mcp_github_get_issue","exclude":["mcp_github_update_issue"]},
+  {"query":"翻翻 GitHub 的历史工单，找一下有没有人报过白屏","expected":"mcp_github_search_issues","exclude":[]},
+  {"query":"这个仓库目前有哪些还没合并的 PR？","expected":"mcp_github_list_pull_requests","exclude":[]},
+  {"query":"查一下 PR 42 的检查结果，哪些还没通过？","expected":"mcp_github_get_pull_request_checks","exclude":[]},
+  {"query":"把 PR 下面大家的审查意见列出来","expected":"mcp_github_list_pull_request_reviews","exclude":[]},
+  {"query":"看下 GitLab 最近跑了哪几条流水线","expected":"mcp_gitlab_list_pipelines","exclude":[]},
+  {"query":"把这次 GitLab 流水线的日志调出来","expected":"mcp_gitlab_get_pipeline_logs","exclude":[]},
+  {"query":"帮忙看一下单测挂掉那次的测试日志","expected":"mcp_ci_get_test_logs","exclude":[]},
+  {"query":"这次构建都打出了哪些产物？只列清单，不要下载","expected":"mcp_ci_list_build_artifacts","exclude":["mcp_ci_download_build_artifact"]},
+  {"query":"翻一下收件箱，搜搜上周采购发来的报价单","expected":"mcp_mail_search_emails","exclude":[]},
+  {"query":"明天下午日历上有什么安排？只看，不要改动日程","expected":"mcp_calendar_list_events","exclude":["mcp_calendar_update_event"]},
+  {"query":"把周五的例会挪到下周一上午十点","expected":"mcp_calendar_update_event","exclude":[]},
+  {"query":"给当前网页截张图，保留出错画面","expected":"mcp_browser_take_screenshot","exclude":[]},
+  {"query":"去文档库找一下新同事入职手册","expected":"mcp_docs_search_documents","exclude":[]}
+]

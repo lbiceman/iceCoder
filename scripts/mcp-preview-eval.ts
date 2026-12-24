@@ -1,6 +1,7 @@
 /** Browser + real settings router, with a small offline registry and no provider calls. */
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import express from 'express';
 import { createServer } from 'vite';
@@ -10,11 +11,15 @@ import { registeredDefinition } from '../src/mcp/tool-catalog.js';
 import type { MCPManager } from '../src/mcp/mcp-manager.js';
 
 const server = 'team_docs';
+const read = async (file: string) => JSON.parse(await readFile(new URL(file, import.meta.url), 'utf8'));
+const base: {entries: {name:string; description:string}[]} = await read('discovery-eval-cases.json');
+const colloquial: {query:string; expected:string; exclude:string[]}[] = await read('discovery-colloquial-zh.json');
 const config = {command:'fixture', toolAliases:{get_release_notes:['迭代周报']}};
 const tools = [
   {name:'get_release_notes',description:'Read release notes for a version'},
   {name:'publish_release',description:'Publish a release'},
   {name:'deploy',description:'Deploy to production'},
+  ...base.entries.map(t => ({...t, name:t.name.slice(4)})),
 ].map(t => ({...t, inputSchema:{type:'object' as const}}));
 let calls = 0;
 const manager = {
@@ -68,6 +73,14 @@ try {
       await input.fill('迭代周报');
       await page.locator('.mcp-search button:visible').click();
       assert.equal(await first.innerText(), 'mcp_team_docs_get_release_notes');
+      for (const {query, expected, exclude} of colloquial) {
+        await input.fill(query);
+        await input.press('Enter');
+        assert.equal(await first.innerText(), 'mcp_' + server + '_' + expected.slice(4), query);
+        const matches = await page.locator('.mcp-search ol li:visible').allInnerTexts();
+        for (const name of exclude) assert(!matches.includes('mcp_' + server + '_' + name.slice(4)),query);
+      }
+      console.log('PASS', width, colloquial.length, 'Chinese queries and exclusions in settings');
       await input.fill('天气预报');
       await input.press('Enter');
       await page.locator('.mcp-search [role=status]').filter({hasText:'toolAliases'}).waitFor();

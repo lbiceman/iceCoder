@@ -27,11 +27,13 @@ try{
       const errors: string[] = [];
       const demo = width === 390 || width === 1280;
       let harness: (state:string) => void;
+      let sendMode: (data: object) => void;
       let overviews = 0;
       if (width === 1280) {
         // Electron's contextBridge freezes the exposed object.
         await page.addInitScript(() => {
           (window as any).iceDesktop = Object.freeze({
+            windowMinimize() {},
             onTaskDoneNotifyClick() { (window as any).notifyBound = true; },
           });
         });
@@ -44,6 +46,7 @@ try{
           return;
         }
         harness = state => ws.send(JSON.stringify({type:'harness_state',sessionId:'default',state}));
+        sendMode = data => ws.send(JSON.stringify({sessionId:'default',idempotent:true,...data}));
         if (demo) ws.send(JSON.stringify({ type:'connected',activeSessionId:'default',features:{executionPlan:true},
           workspaceRoot:'D:/projects/checkout',defaultWorkDir:'D:/projects/checkout' }));
       });
@@ -103,6 +106,60 @@ try{
       if (demo) {
         const project = page.locator('.ice-current-project:visible').filter({hasText:'fix/validation'}).first();
         await project.waitFor();
+        const expand = page.getByRole('button', {name:/展开右侧工作区|Show side workspace/});
+        const collapse = page.getByRole('button', {name:/收起工作区|Hide workspace/});
+        const dock = page.locator('.app-preview');
+        const shellChip = page.locator('.composer-toolbar-end #shell-collab-indicator');
+        const agentChip = page.locator('#agent-mode-indicator');
+        assert.equal(await page.locator('#shell-mode-chip-bar').count(), 0);
+        sendMode!({type:'agent_mode_entered',agent:{id:'writer',name:'Writer'}});
+        await agentChip.waitFor();
+        sendMode!({type:'shell_collab_entered',shellCollabActive:true});
+        await shellChip.waitFor();
+        assert.equal(await shellChip.innerText(), 'Shell');
+        assert.equal(await agentChip.isVisible(), false);
+        assert.equal(await shellChip.locator('button').count(), 0);
+        const chipBounds = (await shellChip.boundingBox())!;
+        const sendBounds = (await page.locator('#btn-send').boundingBox())!;
+        assert(chipBounds.x >= 0 && chipBounds.x + chipBounds.width < sendBounds.x && sendBounds.x + sendBounds.width <= width);
+        assert(Math.abs(chipBounds.y - sendBounds.y) < 6);
+        if (dir) await page.screenshot({path:path.join(dir,'shell-chip-'+width+'.png')});
+        sendMode!({type:'shell_collab_entered',shellCollabActiveBySession:{other:true}});
+        await agentChip.waitFor();
+        assert.equal(await shellChip.isVisible(), false);
+        sendMode!({type:'agent_mode_exited',agentModeActive:false});
+        await agentChip.waitFor({state:'hidden'});
+        console.log('PASS',width,'Shell and agent chips share the bottom toolbar');
+        assert.equal(await page.locator('.composer-toolbar [data-workspace-tool=toggle]').count(), 0);
+        const corner = (await expand.boundingBox())!;
+        assert(corner.y >= 0 && corner.y < 60 && corner.x + corner.width >= width - 18);
+        if (width === 390) {
+          const theme = (await page.locator('.mobile-top-bar-theme-btn').boundingBox())!;
+          assert(theme.x + theme.width <= corner.x);
+        } else {
+          const caption = (await page.locator('.window-caption').boundingBox())!;
+          assert(corner.y >= caption.y + caption.height);
+        }
+        if (dir) await page.screenshot({path:path.join(dir,'collapsed-'+width+'.png')});
+        await expand.click();
+        await dock.locator('[data-tool=execution]').waitFor();
+        assert.equal(await dock.getAttribute('data-active'),'execution');
+        assert.equal(await expand.isVisible(), false);
+        const openCorner = (await collapse.boundingBox())!;
+        if (dir) await page.screenshot({path:path.join(dir,'expanded-'+width+'.png')});
+        const dx = (openCorner.x + openCorner.width / 2) - (corner.x + corner.width / 2);
+        const dy = (openCorner.y + openCorner.height / 2) - (corner.y + corner.height / 2);
+        assert(Math.abs(dx) <= 1 && Math.abs(dy) <= 1, JSON.stringify({corner,openCorner}));
+        await collapse.click();
+        await expand.waitFor();
+        if (width === 1280) await page.locator('#pet-canvas').dblclick();
+        else await expand.press('Enter');
+        await dock.waitFor();
+        assert.equal(await dock.getAttribute('data-active'),'execution');
+        assert.equal(await dock.locator('.preview-tab').count(),1);
+        await dock.locator('.preview-tab .preview-icon').click();
+        await dock.waitFor({state:'detached'});
+        console.log('PASS',width,'top-right workspace toggle, execution tab and return to chat');
         if (width === 1280) {
           const pet = page.locator('#pet-canvas');
           await pet.waitFor();
@@ -145,7 +202,6 @@ try{
         assert.equal(await page.locator('dialog.ice-review').count(),0);
         await page.locator('.workspace-dock .preview-tab .preview-icon').click();
         await page.locator('.workspace-review').waitFor({state:'detached'});
-        const dock = page.locator('.app-preview');
         const address = dock.locator('input');
         await page.locator('.ice-start-actions:visible [data-app-preview]').first().click();
         await address.fill('127.0.0.1:52123');
@@ -160,10 +216,10 @@ try{
           await composer.fill('保留输入');
           await dock.getByRole('separator').press('ArrowLeft');
           assert.equal((await dock.boundingBox())!.width, before.width + 24);
-          await page.locator('.composer-preview').click();
+          await collapse.click();
           await dock.waitFor({state:'hidden'});
           assert.equal(await composer.inputValue(),'保留输入');
-          await page.locator('.composer-preview').click();
+          await expand.click();
           await dock.waitFor();
           // Simulate a rendered assistant link and verify that re-opening it reuses the same frame.
           await page.locator('#chat-messages').evaluate(messages => {
@@ -272,7 +328,7 @@ try{
         await page.locator('.workspace-ref-label').filter({hasText:'index.ts:2'}).waitFor();
         await page.getByRole('button',{name:/移除引用|Remove reference/}).click();
         assert.equal(await page.locator('.workspace-ref').count(),0);
-        if (!await dock.isVisible()) await page.locator('.composer-preview:visible').first().click();
+        if (!await dock.isVisible()) await expand.click();
         console.log('PASS',width,'live panel reuse, command search, removable context');
         console.log('PASS',width,'workspace reuse, filtered review, source navigation, keyboard search and tab history');
         await dock.getByRole('button',{name:/收起工作区|Hide workspace/}).click();

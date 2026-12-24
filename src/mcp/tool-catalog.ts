@@ -28,13 +28,14 @@ export function selectServerTools(config: MCPServerConfig, tools: MCPToolDefinit
 interface LocalMetadata {
   server: string;
   operation: string;
+  available?: () => boolean;
   aliases?: string[];
   destructive: boolean;
 }
 const metadata = new WeakMap<ToolDefinition, LocalMetadata>();
 
 export function registeredDefinition(server: string, config: MCPServerConfig, tool: MCPToolDefinition,
-  description: string): ToolDefinition {
+  description: string, available?: () => boolean): ToolDefinition {
   const definition = {
     name: 'mcp_' + server + '_' + tool.name,
     description: '[MCP:' + server + '] ' + description,
@@ -42,11 +43,16 @@ export function registeredDefinition(server: string, config: MCPServerConfig, to
   };
   const aliases = config.toolAliases;
   metadata.set(definition, {
-    server, operation: tool.name,
+    server, operation: tool.name, available,
     destructive: tool.annotations?.destructiveHint === true || tool.annotations?.readOnlyHint === false,
     aliases: aliases && Object.hasOwn(aliases, tool.name) ? aliases[tool.name] : undefined,
   });
   return definition;
+}
+
+/** A run may lose access to an existing tool, but never gains tools from a different snapshot. */
+export function isToolAvailable(tool: ToolDefinition): boolean {
+  return metadata.get(tool)?.available?.() ?? true;
 }
 
 export function namespaceOf(tool: ToolDefinition) {

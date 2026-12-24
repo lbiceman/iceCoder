@@ -1551,43 +1551,7 @@
   height: 28px;
 }
 
-/* Shell 协作模式：跟在模型与推理强度后面，属于工具栏左侧一组 */
-.shell-collab-indicator {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px 0 7px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-color));
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
-  color: color-mix(in srgb, var(--accent) 82%, var(--text-primary));
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  line-height: 1;
-  user-select: none;
-  cursor: help;
-}
-
-.shell-collab-indicator.hidden {
-  display: none;
-}
-
-.shell-collab-indicator .app-icon,
-.shell-collab-indicator svg {
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
-  opacity: 0.92;
-}
-
-.shell-collab-label {
-  white-space: nowrap;
-}
-
-/* 规划模式：与 Shell 协作芯片同一槽位，跟在推理强度后面 */
+/* Shell 与 Agent 共用输入栏底部的模式标识。 */
 .plan-mode-indicator {
   flex-shrink: 0;
   display: inline-flex;
@@ -1608,6 +1572,15 @@
 
 .plan-mode-indicator.hidden {
   display: none;
+}
+
+.shell-collab-indicator {
+  gap: 5px;
+  padding: 0 9px 0 7px;
+  border-color: var(--chip-shell-border);
+  background: var(--chip-shell-bg);
+  color: var(--chip-shell-fg);
+  cursor: help;
 }
 
 .agent-mode-indicator {
@@ -3655,82 +3628,6 @@ body.pane-resizing * {
   flex-direction: column;
   position: relative;
   overflow: hidden;
-}
-
-.plan-mode-chip-bar,
-.shell-mode-chip-bar {
-  position: fixed;
-  top: 12px;
-  right: 16px;
-  z-index: 30;
-  display: flex;
-  align-items: center;
-  width: auto;
-  padding: 0;
-  background: transparent;
-}
-.plan-mode-chip-bar.hidden,
-.shell-mode-chip-bar.hidden {
-  display: none;
-}
-[data-shell="mobile"] .plan-mode-chip-bar,
-[data-shell="mobile"] .shell-mode-chip-bar {
-  top: calc(48px + env(safe-area-inset-top, 0px) + 8px);
-  right: 12px;
-}
-.plan-mode-chip,
-.shell-mode-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  border-radius: 999px;
-  font-size: 13px;
-  line-height: 1.5;
-  user-select: none;
-  white-space: nowrap;
-}
-.plan-mode-chip {
-  padding: 2px 4px 2px 10px;
-  color: var(--chip-plan-fg);
-  background: var(--chip-plan-bg);
-  border: 1px solid var(--chip-plan-border);
-}
-.shell-mode-chip {
-  padding: 2px 10px;
-  color: var(--chip-shell-fg);
-  background: var(--chip-shell-bg);
-  border: 1px solid var(--chip-shell-border);
-}
-.plan-mode-chip-label,
-.shell-mode-chip-label {
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-.plan-mode-chip-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 18px;
-  height: 18px;
-  margin: 0;
-  padding: 0;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: inherit;
-  font-family: inherit;
-  font-size: 15px;
-  font-weight: 400;
-  line-height: 1;
-  opacity: 0.65;
-  cursor: pointer;
-}
-.plan-mode-chip-remove:hover,
-.plan-mode-chip-remove:focus-visible {
-  opacity: 1;
-  background: color-mix(in srgb, var(--chip-plan-fg) 22%, transparent);
-  outline: none;
 }
 
 /* 用户上滑阅读历史时显示，点击恢复贴底 */

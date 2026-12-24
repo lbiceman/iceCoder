@@ -828,7 +828,6 @@ export const ChatPage = (() => {
   // also_rejected / shell_collab_entered 事件 handler 已拆分至 chat-ws-bg-task-handlers.js。
 
   let elShellCollabIndicator = null;
-  let elShellModeChipBar = null;
   let elAgentModeIndicator = null;
   function defaultComposerPlaceholder() { return t('chat.placeholder'); }
 
@@ -842,19 +841,9 @@ export const ChatPage = (() => {
     return !!(Store && Store.getShellCollabActive && Store.getShellCollabActive(sid));
   }
 
-  function syncShellCollabIndicator() {
-    const active = isActiveSessionShellCollab();
-    if (elShellModeChipBar) {
-      elShellModeChipBar.classList.toggle('hidden', !active);
-      elShellModeChipBar.setAttribute('aria-hidden', active ? 'false' : 'true');
-    }
-    if (elShellCollabIndicator) {
-      elShellCollabIndicator.classList.toggle('hidden', !active);
-      elShellCollabIndicator.setAttribute('aria-hidden', active ? 'false' : 'true');
-    }
-  }
-
   function activeSessionAgent() {
+    // Shell takes precedence over any saved agent, just as it does for the turn.
+    if (isActiveSessionShellCollab()) return null;
     const Store = getShellCollabStore();
     const sid = Session.getActiveId ? Session.getActiveId() : 'default';
     if (!Store || typeof Store.getAgentMode !== 'function') return null;
@@ -869,6 +858,11 @@ export const ChatPage = (() => {
   }
 
   function syncAgentModeChip() {
+    if (elShellCollabIndicator) {
+      const shell = isActiveSessionShellCollab();
+      elShellCollabIndicator.classList.toggle('hidden', !shell);
+      elShellCollabIndicator.setAttribute('aria-hidden', String(!shell));
+    }
     const agent = activeSessionAgent();
     const active = !!(agent && agent.id);
     if (elAgentModeIndicator) {
@@ -893,7 +887,7 @@ export const ChatPage = (() => {
     } else if (data && data.sessionId && typeof data.shellCollabActive === 'boolean' && Store.setShellCollabActive) {
       Store.setShellCollabActive(data.sessionId, data.shellCollabActive);
     }
-    syncShellCollabIndicator();
+    syncAgentModeChip();
     if (window.ChatSessionSidebar && typeof window.ChatSessionSidebar.renderList === 'function') {
       window.ChatSessionSidebar.renderList();
     }
@@ -1142,7 +1136,6 @@ export const ChatPage = (() => {
       window.ChatSessionSidebar.renderList();
     }
     if (window.ChatShellDock) window.ChatShellDock.hydrate(sessionId, options.bgTasks);
-    syncShellCollabIndicator();
     syncAgentModeChip();
     syncComposerWorkspace();
   }
@@ -2404,11 +2397,9 @@ export const ChatPage = (() => {
     container.innerHTML =
       '<div class="chat-page">' +
         '<div class="chat-main">' +
-        '<div id="shell-mode-chip-bar" class="shell-mode-chip-bar hidden" role="status" aria-label="' + t('session.shellMode') + '">' +
-          '<span class="shell-mode-chip" title="' + t('chat.shellTitle') + '">' +
-            '<span class="shell-mode-chip-label">Shell</span>' +
-          '</span>' +
-        '</div>' +
+        '<button type="button" class="workspace-expand" data-workspace-tool="toggle" aria-expanded="false" title="' + t('chat.workbench') + '" aria-label="' + t('chat.workbench') + '">' +
+          '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M15 4v16M10 9l-3 3 3 3"/></svg>' +
+        '</button>' +
         '<div class="chat-messages" id="chat-messages"><div class="chat-messages-anchor" id="chat-anchor"></div></div>' +
         '<div class="session-pet-indicator" id="agent-status-bar">' +
           '<div class="pet-bubble" id="pet-bubble" role="status" aria-live="polite"></div>' +
@@ -2452,14 +2443,14 @@ export const ChatPage = (() => {
                   '<span class="reasoning-stepper-track" aria-hidden="true"></span>' +
                   '<span class="reasoning-stepper-label" aria-hidden="true"></span>' +
                 '</div>' +
-                '<span class="shell-collab-indicator hidden" id="shell-collab-indicator" '
+              '</div>' +
+              '<div class="composer-toolbar-end">' +
+                '<span class="plan-mode-indicator shell-collab-indicator hidden" id="shell-collab-indicator" role="status" '
                 + 'title="' + t('chat.shellTitle') + '" '
                 + 'aria-label="' + t('session.shellMode') + '">'
                 + (window.AppIcon ? window.AppIcon.html('terminal', { width: 13 }) : '')
-                + '<span class="shell-collab-label">' + t('chat.shellChip') + '</span>'
+                + '<span class="plan-mode-indicator-label">' + t('chat.shellChip') + '</span>'
                 + '</span>' +
-              '</div>' +
-              '<div class="composer-toolbar-end">' +
                 '<span class="plan-mode-indicator agent-mode-indicator hidden" id="agent-mode-indicator" role="status">' +
                   '<span class="plan-mode-indicator-label agent-mode-indicator-label"></span>' +
                   '<button type="button" class="plan-mode-indicator-remove" id="btn-agent-mode-exit" title="' + t('chat.exitAgent') + '" aria-label="' + t('chat.exitAgent') + '">×</button>' +
@@ -2468,9 +2459,6 @@ export const ChatPage = (() => {
                   '<span class="composer-workspace-label">' + t('chat.workspace') + '</span>' +
                   '<span class="composer-workspace-text"></span>' +
                 '</div>' +
-                '<button type="button" class="btn-icon btn-icon-ghost composer-preview" data-workspace-tool="toggle" title="' + t('chat.workbench') + ' · ' + t('chat.quickOpen') + ' Ctrl / ⌘ K" aria-label="' + t('chat.workbench') + '">' +
-                  '<svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="2" y="3" width="16" height="14" rx="2.5"/><path d="M12 3v14"/></svg>' +
-                '</button>' +
                 '<div class="cmd-palette-anchor">' +
                   '<button class="btn-icon btn-cmd-plus" id="btn-cmd-plus" type="button" title="' + t('chat.commands') + '" aria-label="' + t('chat.commands') + '">' +
                     (window.AppIcon ? window.AppIcon.html('command-list', { width: 16 }) : '') +
@@ -2501,7 +2489,6 @@ export const ChatPage = (() => {
     elStatusTurn = container.querySelector('#status-turn');
     elCmdPlusBtn = container.querySelector('#btn-cmd-plus');
     elShellCollabIndicator = container.querySelector('#shell-collab-indicator');
-    elShellModeChipBar = container.querySelector('#shell-mode-chip-bar');
     elAgentModeIndicator = container.querySelector('#agent-mode-indicator');
     const agentExit = container.querySelector('#btn-agent-mode-exit');
     if (agentExit) {
@@ -2716,7 +2703,6 @@ export const ChatPage = (() => {
       }
     }
 
-    syncShellCollabIndicator();
     syncAgentModeChip();
     syncComposerWorkspace();
     if (window.ChatSessionStore && typeof window.ChatSessionStore.onChange === 'function') {

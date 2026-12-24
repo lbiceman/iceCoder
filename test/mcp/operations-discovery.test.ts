@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import base from '../../scripts/discovery-eval-cases.json';
+import colloquial from '../../scripts/discovery-colloquial-zh.json';
 import transfer from '../../scripts/discovery-transfer.json';
 import fixture from '../../scripts/discovery-operations.json';
 import { createMcpSearch, MCP_SEARCH_NAME, McpDiscoveryExecutor } from '../../src/mcp/tool-discovery.js';
@@ -16,6 +17,36 @@ const catalog = [
   name, description, parameters: { type: 'object' as const, properties: {} },
 }));
 const writes = new Set(operations.filter(row => !row.readOnly).map(row => row.name));
+
+it('keeps colloquial Chinese queries at rank one in both the 52 and 128 tool catalogs', () => {
+  for (const items of [catalog.slice(0, base.entries.length), catalog]) {
+    for (const order of [items, [...items].reverse()]) {
+      const search = createMcpSearch(order);
+      for (const {query, expected, exclude} of colloquial) {
+        const names = search(query, '', order.length).ranked.map(t => t.name);
+        expect(names[0], query).toBe(expected);
+        for (const blocked of exclude) expect(names, query).not.toContain(blocked);
+      }
+    }
+  }
+});
+
+it.each([
+  ['只读找一下本月日程，别动日程', 'calendar_list_events'],
+  ['查一下明天的日程，可别变更日程', 'calendar_list_events'],
+  ['不要改动日程，只列一下', 'calendar_list_events'],
+  ['查一下 GitLab 最近三条流水线', 'gitlab_list_pipelines'],
+  ['GitLab 最新一条流水线的详情', 'gitlab_get_pipeline'],
+  ['去收件箱找找上个月的报销单', 'mail_search_emails'],
+  ['给浏览器截一张全屏图', 'browser_take_screenshot'],
+  ['把明早的站会推迟到十一点', 'calendar_update_event'],
+])('handles related wording in %s', (query, operation) => {
+  const hits = createMcpSearch(catalog)(query, '', catalog.length).ranked.map(t => t.name);
+  expect(hits[0]).toBe('mcp_' + operation);
+  if (operation === 'calendar_list_events') {
+    expect(hits.some(name => /^mcp_calendar_(cancel|delete|create|update)/.test(name))).toBe(false);
+  }
+});
 
 it('keeps both Chinese phrasings and English at rank one as the catalog reaches 128 tools', () => {
   expect(new Set(catalog.map(t => t.name)).size).toBe(128);

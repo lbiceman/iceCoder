@@ -15,15 +15,56 @@ body.preview-open[data-page="chat"]:has(.app-preview:not(.is-full)) .app-main {
   margin-right: var(--preview-width);
 }
 body.preview-open[data-page="chat"] .chat-messages.has-welcome { padding-inline: 26px; }
-body.preview-open[data-page="chat"] :is(.plan-mode-chip-bar, .shell-mode-chip-bar) {
-  right: calc(var(--preview-width) + 16px);
-  top: calc(var(--window-caption-height) + 12px);
+/* Anchor to the chat pane so the window caption and session bar stay clear. */
+.workspace-expand {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  z-index: 30;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: var(--surface-page);
+  color: var(--text-secondary);
+  cursor: pointer;
 }
-body.preview-open .composer-preview {
-  color: var(--accent);
-  background: var(--bg-active);
+.workspace-expand:hover { background: var(--bg-hover); color: var(--text-primary); }
+.workspace-expand:focus-visible, .workspace-collapse:focus-visible {
+  outline: 2px solid var(--focus-ring-color, var(--accent));
+  outline-offset: 1px;
 }
-.composer-preview { flex: none; }
+.workspace-expand svg, .workspace-tools .workspace-collapse svg {
+  width: 19px;
+  height: 19px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+body.preview-open .workspace-expand { display: none; }
+@media (max-width: 768px) {
+  [data-shell="desktop"] .workspace-expand {
+    position: fixed;
+    top: calc(var(--window-caption-height) + 4px);
+    background: var(--surface-sidebar);
+  }
+}
+[data-shell="mobile"] .workspace-expand {
+  position: fixed;
+  top: calc(4px + env(safe-area-inset-top, 0px));
+  right: 12px;
+  width: 40px;
+  height: 40px;
+  background: transparent;
+}
+[data-shell="mobile"] body:is([data-page="work"], [data-page="workChat"]) .mobile-top-bar-right {
+  padding-right: 42px;
+}
 @container (max-width: 460px) {
   .composer-workspace { display: none; }
   .composer-toolbar-end { margin-left: 0; }

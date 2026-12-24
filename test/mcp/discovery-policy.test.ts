@@ -29,7 +29,7 @@ function setup(catalog: ToolDefinition[], contextTokens?: number) {
   return {execute, executor, search};
 }
 
-it('uses translations only after a miss, retaining the Chinese restrictions and server scope', async () => {
+it('uses translations after a miss, retaining the Chinese restrictions and server scope', async () => {
   const {search, executor} = setup([tool('mcp_lab_read_pollen'), tool('mcp_lab_delete_pollen'), tool('mcp_else_read_pollen')]);
   const page = await search({server:'lab',query:'只读，不要删除，花粉粒度', alternatives:['pollen']});
   expect(page.matchedQuery).toBe('pollen');
@@ -40,6 +40,21 @@ it('uses translations only after a miss, retaining the Chinese restrictions and 
   expect(direct.matchedQuery).toBeUndefined();
   const invalid = await executor.executeTool({name:MCP_SEARCH_NAME,id:'bad',arguments:{query:'a',alternatives:[1]}});
   expect(invalid.success).toBe(false);
+});
+
+it('refines a server-only match without crossing servers or weakening the original exclusions', async () => {
+  const {search} = setup([
+    tool('mcp_acme_get_rain'), tool('mcp_acme_list_pollen'), tool('mcp_acme_update_pollen'),
+    tool('mcp_other_list_pollen'), tool('mcp_acme_get_pollen_logs'),
+  ]);
+  await search({query:'mcp_acme_update_pollen'});
+  const refined = await search({query:'只读看一下 Acme 的花粉浓度，不要日志', alternatives:['pollen']});
+  expect(refined.matchedQuery).toBe('pollen');
+  expect(refined.names).toEqual(['mcp_acme_list_pollen']);
+  expect(refined.offered).not.toContain('mcp_acme_update_pollen');
+  const specific = await search({query:'get acme rain', alternatives:['pollen']});
+  expect(specific.matchedQuery).toBeUndefined();
+  expect(specific.names[0]).toBe('mcp_acme_get_rain');
 });
 
 it('scopes by exact server, does not publish alias metadata and can browse after a miss', async () => {

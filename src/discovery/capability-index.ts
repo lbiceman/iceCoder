@@ -131,10 +131,9 @@ export function createCapabilityIndex<T>(entries: readonly T[], fields: (entry: 
   for (const [term, count] of idf) idf.set(term, Math.log(1 + (docs.length - count + 0.5) / (count + 0.5)));
   const meanLength = length / docs.length || 1;
 
-  function search(raw: string, limit: number, scope?: (entry: T) => boolean) {
-    const text = raw.trim().slice(0, 4096);
-    if (!text) return (scope ? entries.filter(scope) : entries).slice(0, limit);
-    const intent = parseQuery(text);
+  function search(raw: string | SearchIntent, limit: number, scope?: (entry: T) => boolean) {
+    if (typeof raw === 'string' && !raw.trim()) return (scope ? entries.filter(scope) : entries).slice(0, limit);
+    const intent = typeof raw === 'string' ? parseQuery(raw.trim().slice(0, 4096)) : raw;
     if (!intent.positive) return [];
     const ranked = [];
     for (const doc of docs) {
@@ -146,12 +145,22 @@ export function createCapabilityIndex<T>(entries: readonly T[], fields: (entry: 
       .slice(0, limit).map(row => row.entry);
   }
   const lookup = new Map(docs.map(doc => [doc.entry, doc]));
-  function retentionFilter(raw: string) {
-    const intent = parseQuery(raw.trim().slice(0, 4096));
+  function retentionFilter(raw: string | SearchIntent) {
+    const intent = typeof raw === 'string' ? parseQuery(raw.trim().slice(0, 4096)) : raw;
     return (entry: T) => {
       const doc = lookup.get(entry);
       return !!doc && !excluded(doc, intent);
     };
   }
-  return { search, retentionFilter };
+  // A provider's name shared by every operation is weak evidence for an
+  // unfamiliar object. Preserve known subjects, aliases and specific tokens.
+  function matchesOnlyNamespace(entry: T, intent: SearchIntent, namespace: string) {
+    const doc = lookup.get(entry);
+    if (!doc || !namespace || intent.nouns.length || doc.aliases.some(a => intent.query.matches(a))) return false;
+    const context = features(namespace);
+    if (!context.tokens.size || ![...context.tokens].every(t => intent.query.tokens.has(t))) return false;
+    const rest = [...intent.query.tokens].filter(t => !context.tokens.has(t));
+    return rest.length > 0 && rest.every(t => !doc.terms.has(t));
+  }
+  return { search, retentionFilter, matchesOnlyNamespace };
 }
