@@ -1,6 +1,7 @@
 import { current, el, tr } from './review-ui.ts';
 import { action, mark } from './views/preview-controls.ts';
 import { createTabStrip, fileTabLabel } from './views/workspace-tabs.ts';
+import { createWorkspaceSwitch } from './views/workspace-switch.ts';
 import { previewAddress, previewLabel } from './models/preview-url.ts';
 import { installPreviewLayout } from './preview-layout.ts';
 import { mountPreview } from './app-preview.ts';
@@ -52,6 +53,10 @@ export function openWorkspace(target: WorkspaceTarget, value?: string, line?: nu
   live.open(target, value, line);
 }
 
+export function hideWorkspace() {
+  live?.hide();
+}
+
 function createDock() {
   const key = scope();
   const session = current();
@@ -90,12 +95,9 @@ function createDock() {
     }
     tools.append(group);
   }
-  const collapse = action('hide', tr('收起工作区，保留标签页', 'Hide workspace and keep tabs'), hide);
-  collapse.classList.add('workspace-collapse');
-  collapse.setAttribute('aria-expanded', 'true');
-  collapse.setAttribute('aria-controls', panel.id);
+  const { group: switches, detail: collapse } = createWorkspaceSwitch('detail', hide);
   const search = action('search', tr('搜索文件、命令和会话', 'Search files, commands and sessions') + ' · Ctrl / ⌘ K', () => openQuickSearch());
-  tools.append(search, collapse);
+  tools.append(search, switches);
   panel.append(tools, strip.strip, pages);
   document.body.append(panel);
   // Refresh mounted readers only. The preview and terminal own live user state.
@@ -129,6 +131,7 @@ function createDock() {
     active.view.deactivate?.();
   }
   function hide() {
+    if (panel.hidden) return;
     park();
     layout.hide();
     const returnTo = previousFocus?.getClientRects().length ? previousFocus : document.querySelector<HTMLElement>('#chat-input');
@@ -384,5 +387,5 @@ function createDock() {
     panel.remove();
     live = undefined;
   }
-  return { key, open, restore, saveAndDispose, updatePhase };
+  return { key, open, hide, restore, saveAndDispose, updatePhase };
 }

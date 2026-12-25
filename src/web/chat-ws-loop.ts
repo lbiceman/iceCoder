@@ -104,8 +104,14 @@ function applyUnattendedMode(runSid: string, pending: PendingChatMessage): void 
 }
 
 export async function publishTaskQueueState(sessionId: string): Promise<void> {
-  const items = await getTaskQueueManager(SESSIONS_DIR).list(sessionId);
-  broadcastToSession(sessionId, { type: 'task_queue_updated', sessionId, items });
+  // A refresh failure after dequeue must not strand a claimed task.
+  try {
+    const items = await getTaskQueueManager(SESSIONS_DIR).list(sessionId);
+    broadcastToSession(sessionId, { type: 'task_queue_updated', sessionId, items });
+  } catch (err) {
+    console.warn('[chat-ws] Failed to refresh task queue', sessionId, err);
+    broadcastToSession(sessionId, { type: 'error', sessionId, message: '任务队列刷新失败，请核对队列文件。' });
+  }
 }
 
 export async function notifyTaskQueueUpdated(sessionId: string): Promise<void> {
@@ -397,7 +403,11 @@ export async function runSessionMessageLoop(
     // 否则人在别的会话里只能等到下一条结束，看不到这次命令失败。
     let relayed = false;
     if (shouldRelayQueuedTask(terminalReason)) {
-      const next = await claimNextQueuedTask(runSid, ws, true);
+      const next = await claimNextQueuedTask(runSid, ws, true).catch(err => {
+        console.warn('[chat-ws] Failed to relay task', runSid, err);
+        broadcastToSession(runSid, { type: 'error', sessionId: runSid, message: '读取下一条任务失败，已暂停队列。请先核对任务记录。' });
+        return null;
+      });
       if (next) {
         if (terminalPhase === 'error') {
           publishRunState(runSid, terminalPhase, terminalReason, terminalCompletion);

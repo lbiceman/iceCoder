@@ -124,6 +124,40 @@ function makePlan(stepCount = 1) {
 }
 
 describe('phase 8 — 执行透明层 Observer 红线', () => {
+  it('长会话跳转只渲染选中项和最近记录，键盘展开后保留失败与重试', async () => {
+    const page = await loadPanel();
+    await page.evaluate(() => {
+      const panel = (window as any).ChatExecutionPlan;
+      const chapters = Array.from({ length: 2000 }, (_, i) => ({
+        messageId: 'check-' + i, preview: '工作 ' + i, status: 'done', startTs: 10000 + i,
+        rounds: i ? [] : [{ iteration: 1, status: 'done', tools: ['failed', 'done', 'done'].map((status, j) => ({
+          toolName: 'read_file', preview: 'src/app.ts', toolCallId: 'call-' + j, status,
+        })) }],
+      }));
+      (window as any).EtlChronicle = { assemble: () => ({ chapters }) };
+      (window as any).ChatUI = { scrollToToolCall(id: string) { document.body.dataset.jump = id; } };
+      panel.setVisible(true);
+      panel.hydrateFromStructured([], []);
+      panel.revealChapter('check-0');
+      panel.revealChapter('removed');
+    });
+    const chosen = page.locator('.etl-chapter-node.is-selected');
+    expect(await chosen.getAttribute('data-message-id')).toBe('check-0');
+    expect(await page.locator('.etl-chapter-node').count()).toBe(31);
+    const round = page.locator('.etl-round-node[data-frozen="1"]');
+    const trigger = round.locator('.etl-round-row');
+    expect(await round.locator('.etl-round-action').count()).toBe(0);
+    await trigger.press('Enter');
+    expect(await round.locator('.etl-round-action').count()).toBe(2);
+    expect(await round.locator('.status-done .etl-round-action-name').textContent()).toContain('×2');
+    await round.locator('.etl-round-action.status-failed').press('Space');
+    expect(await page.locator('body').getAttribute('data-jump')).toBe('call-0');
+    await trigger.press('Space');
+    expect(await trigger.getAttribute('aria-expanded')).toBe('false');
+    await trigger.click();
+    expect(await round.locator('.etl-round-action').count()).toBe(2);
+  });
+
   it('主开关关闭时不残留面板 DOM', async () => {
     const page = await loadPanel(false);
     const petHidden = await page.evaluate((plan) => {

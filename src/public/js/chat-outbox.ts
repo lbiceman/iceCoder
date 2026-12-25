@@ -1,4 +1,4 @@
-import { RECEIPT_WINDOW_MS, type ChatPayload, type Delivery, type DeliveryAck } from '../../contracts/chat-delivery.ts';
+import { RECEIPT_WINDOW_MS, type ChatPayload, type Delivery, type DeliveryAck, type DeliveryCheck } from '../../contracts/chat-delivery.ts';
 
 interface Entry {
   createdAt: number;
@@ -35,6 +35,7 @@ export class ChatOutbox {
   private session = '';
   private server = '';
   private flight?: string;
+  private checked = new Set<string>();
 
   constructor(private readonly capacity = 64, private readonly tab?: TabStorage) {
     if (!tab) return;
@@ -49,7 +50,10 @@ export class ChatOutbox {
             || row.createdAt > now || now-row.createdAt >= RECEIPT_WINDOW_MS) continue;
         // Never turn storage into a send queue. The user must first inspect the
         // conversation and explicitly restore the text into the composer.
-        this.items.push({id:uuid(),session:row.session,createdAt:row.createdAt,attempts:0,
+        const sent = typeof row.id === 'string' && /^[\da-f-]{36}$/i.test(row.id)
+          && typeof row.server === 'string' && /^[\w-]{1,128}$/.test(row.server);
+        this.items.push({id:sent ? row.id : uuid(),session:row.session,createdAt:row.createdAt,
+          server:sent ? row.server : undefined, attempts:sent ? 1 : 0,
           uncertain:true,payload:{type:'message',content:row.content}});
       }
     } catch { /* Fall back to memory on corrupt data or denied access. */ }
@@ -60,11 +64,11 @@ export class ChatOutbox {
     if (!this.tab) return;
     const rows = [];
     let remaining = maxChars - 2;
-    for (const {payload,session,createdAt} of this.items) {
+    for (const {payload,session,createdAt,id,server} of this.items) {
       if (!payload.content || payload.content.length > remaining || payload.images?.length ||
           payload.referencePaths?.length || payload.skills?.length || payload.command ||
           Date.now()-createdAt >= RECEIPT_WINDOW_MS) continue;
-      const row = JSON.stringify({session,createdAt,content:payload.content});
+      const row = JSON.stringify({session,createdAt,content:payload.content,...(server ? {id,server} : {})});
       if (row.length + 1 > remaining) continue;
       remaining -= row.length + 1;
       rows.push(row);
@@ -92,6 +96,7 @@ export class ChatOutbox {
     this.session = session;
     this.server = server;
     this.flight = undefined;
+    this.checked.clear();
   }
 
   disconnect() { this.subscribe('', ''); }
@@ -107,8 +112,20 @@ export class ChatOutbox {
 
   snapshot(session: string) {
     const first = this.items.find(e => e.session === session);
+    const awaiting = !!first && this.flight === first.id;
     return { count: this.count(session), elsewhere: this.items.length - this.count(session),
-      uncertain: !!first?.uncertain, awaiting: !!first && this.flight === first.id };
+      uncertain: !!first?.uncertain && !awaiting, awaiting };
+  }
+
+  /** Once per connection, resolve an ambiguous send by ID only. Never replay stored text. */
+  nextPacket(canCheck: boolean, now = Date.now()): Delivery | DeliveryCheck | undefined {
+    const packet = this.next(now);
+    if (packet || !canCheck || this.flight || !this.session || !this.server) return packet;
+    const first = this.items.find(e => e.session === this.session);
+    if (!first?.uncertain || !first.server || first.server === 'legacy' || this.checked.has(first.id)) return;
+    this.checked.add(first.id);
+    this.flight = first.id;
+    return { type:'delivery_check', deliveryId:first.id, sessionId:first.session, serverId:first.server };
   }
 
   next(now = Date.now()): Delivery | undefined {
@@ -122,7 +139,10 @@ export class ChatOutbox {
     }
     first.attempts++;
     first.firstSent ??= now;
-    first.server = this.server;
+    if (!first.server) {
+      first.server = this.server;
+      this.save();
+    }
     this.flight = first.id;
     return { ...first.payload, deliveryId: first.id, sessionId: first.session, serverId: this.server };
   }
@@ -146,7 +166,7 @@ export class ChatOutbox {
   }
 
   takeUncertain(session: string) {
-    const index = this.items.findIndex(e => e.session === session && e.uncertain);
+    const index = this.items.findIndex(e => e.session === session && e.uncertain && e.id !== this.flight);
     if (index >= 0) {
       const [entry] = this.items.splice(index, 1);
       this.save();

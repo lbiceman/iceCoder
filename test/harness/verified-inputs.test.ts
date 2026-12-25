@@ -54,6 +54,20 @@ it('keeps a stable digest across scans but includes the index even with identica
   expect(await scanInputs(root)).toEqual(staged);
 });
 
+it('invalidates verification when only the Git branch name changes at the same commit', async () => {
+  git('init','-q','-b','before');
+  git('add','src/main.js');
+  git('-c','user.email=fixture@example.invalid','-c','user.name=fixture','commit','--no-gpg-sign','-qm','fixture');
+  const before = await scanInputs(root);
+  git('switch','-q','-c','after');
+  const after = await scanInputs(root);
+  expect(before.digest).toBeTruthy();
+  expect(after.digest).toBeTruthy();
+  expect(after.digest).not.toBe(before.digest);
+  git('switch','-q','before');
+  expect((await scanInputs(root)).digest).toBe(before.digest);
+});
+
 it('includes ignored configuration and regenerated outputs even when Git sees neither', async () => {
   git('init','-q');
   await writeFile(path.join(root,'.gitignore'),'.env\ndist/\n');

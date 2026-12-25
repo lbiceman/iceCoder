@@ -99,7 +99,7 @@ import {
 const NEXT_USAGE_MESSAGE = '用法: /next <任务描述>';
 
 export function createInboundMessageHandler(deps: ChatRunDeps) {
-  const receipts = new DeliveryReceipts();
+  const receipts = new DeliveryReceipts(SESSIONS_DIR);
   const switches = new WeakMap<WebSocket, Promise<void>>();
   return async function handleInboundMessage(ws: WebSocket, data: WebSocket.RawData): Promise<void> {
     try {
@@ -116,7 +116,8 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
         const deliveryId = parseClientMessageId(msg.deliveryId);
         const sessionId = getSubscribedSessionId(ws);
         const ack = { type: 'delivery_ack', deliveryId, sessionId: msg.sessionId };
-        if (msg.type !== 'message' || !deliveryId || msg.serverId !== deliveryServerId || (!msg.content && !msg.images?.length)) {
+        if (!deliveryId || (msg.type !== 'delivery_check' &&
+            (msg.type !== 'message' || msg.serverId !== deliveryServerId || (!msg.content && !msg.images?.length)))) {
           sendJSON(ws, { ...ack, state: 'rejected' });
           return;
         }
@@ -124,8 +125,9 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
           sendJSON(ws, { ...ack, state: 'session_changed' });
           return;
         }
-        const state = await receipts.accept(sessionId, deliveryId, data.toString(),
-          () => dispatch(ws, msg, sessionId));
+        const state = msg.type === 'delivery_check'
+          ? await receipts.lookup(sessionId, deliveryId, parseClientMessageId(msg.serverId) ?? '')
+          : await receipts.accept(sessionId, deliveryId, data.toString(), () => dispatch(ws, msg, sessionId));
         sendJSON(ws, { ...ack, state });
         return;
       }
@@ -236,6 +238,7 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
         return;
       }
       try {
+        receipts.cancelPending(sid);
         stopAllShellWorkForSession(sid, 'clear_session');
         abortSession(sid);
         sessionProcessing.delete(sid);
@@ -286,6 +289,7 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
     if (msg.type === 'stop') {
       const sid = getSubscribedSessionId(ws);
       if (!sid) return;
+      receipts.cancelPending(sid);
       stopForegroundShellWorkForSession(sid, 'chat stop');
       if (abortSession(sid)) {
         console.log(`[chat-ws] 用户请求中断任务 session=${sid}`);

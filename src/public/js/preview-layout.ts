@@ -61,6 +61,7 @@ export function installPreviewLayout(panel: HTMLElement) {
   window.addEventListener('resize', layout);
   return {
     show() {
+      if (panel.hidden) window.ChatExecutionPlan?.minimize?.();
       panel.hidden = false;
       document.body.classList.add('preview-open');
       layout();

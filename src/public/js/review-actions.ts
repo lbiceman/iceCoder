@@ -103,7 +103,7 @@ document.addEventListener('click', event => {
     void showWorkspace('preview', local?.href);
     return;
   }
-  const b = event.target instanceof Element && event.target.closest<HTMLButtonElement>('.ice-current-project, .ice-start-actions button, .etl-header .etl-review-open');
+  const b = event.target instanceof Element && event.target.closest<HTMLButtonElement>('.ice-current-project, .ice-start-actions button');
   if (!b) return;
   if (b.dataset.reviewTab) {
     const tab = b.dataset.reviewTab === 'context' ? 'context' : 'git';

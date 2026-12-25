@@ -95,6 +95,22 @@ export type RunHarnessToolRoundResult =
   | { action: 'continue' }
   | { action: 'return'; result: HarnessResult };
 
+async function pauseForCheckpointFailure(
+  deps: ToolRoundDeps, args: RunHarnessToolRoundArgs, phase: 'before' | 'after',
+): Promise<RunHarnessToolRoundResult> {
+  const {state, chatFn, currentTools, logger, onStep} = args;
+  state.completionStatus = 'paused';
+  state.completionReason = phase === 'before' ? 'operation_write_failed' : 'operation_pending';
+  const finalContent = phase === 'before'
+    ? '无法保存检查点，已暂停。本批工具尚未执行。请检查磁盘空间、写入权限和同一会话的其他进程。'
+    : '工具已经运行，但执行结果未能保存到检查点。已暂停后续操作，请先核对文件、进程和远端回执，避免重复执行。';
+  const result = await handleHarnessStop(deps, {
+    reason: 'completion_paused', runtimeState: state, messages: state.messages,
+    chatFn, tools: currentTools, logger, onStep, finalContent, checkpointWriteFailed: true,
+  });
+  return {action:'return', result};
+}
+
 /**
  * 有工具调用时：执行工具、记录 checkpoint、连续失败提示与熔断、循环控制。
  */
@@ -163,8 +179,12 @@ export async function runHarnessToolRound(
   const pendingEffects = executableToolCalls.filter(t => !getToolMetadata(t.name).isReadOnly)
     .map(t => t.name.slice(0, 100));
   if (pendingEffects.length) {
-    await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage),
+    const marker = await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage),
       msgs.slice(0, beforeBatch), state, undefined, undefined, pendingEffects);
+    if (marker === 'failed') {
+      msgs.length = beforeBatch;
+      return pauseForCheckpointFailure(deps, args, 'before');
+    }
   }
   deps.checkpointEngine?.setToolExecutionLock(true);
   deps.checkpointManager?.setPersistBlocked(true);
@@ -383,7 +403,7 @@ export async function runHarnessToolRound(
   // 只读空转（如读已有 src 模板）：不清零 consecutiveToolFailures，避免熔断永远达不到阈值。
 
   // Complete the durable receipt before another model call may start a new batch.
-  await saveTaskCheckpoint(
+  const saved = await saveTaskCheckpoint(
     deps,
     'running',
     resolveCheckpointUserGoal(state, userMessage),
@@ -392,6 +412,9 @@ export async function runHarnessToolRound(
     undefined,
     'step_completed',
   );
+  if (saved === 'failed' && pendingEffects.length) {
+    return pauseForCheckpointFailure(deps, args, 'after');
+  }
 
   onStep?.({
     type: 'context_usage',

@@ -1,16 +1,19 @@
-/**
- * 端口探测工具。
- * 优先使用 get-port 包；如未安装则回退到自实现顺序探测。
- */
 import net from 'node:net';
 
-export async function isPortFree(port: number, host = '127.0.0.1'): Promise<boolean> {
+function canListen(port: number, host?: string): Promise<boolean> {
   return new Promise((resolve) => {
     const tester = net.createServer()
       .once('error', () => resolve(false))
       .once('listening', () => tester.close(() => resolve(true)))
       .listen(port, host);
   });
+}
+
+export async function isPortFree(port: number, host = '127.0.0.1'): Promise<boolean> {
+  if (!await canListen(port, host)) return false;
+  // Windows 允许 127.0.0.1 和已有的双栈通配监听同时绑定。
+  // 再按后台服务的监听方式探测，避免新窗口连到旧实例的工作区。
+  return process.platform !== 'win32' || host !== '127.0.0.1' || canListen(port);
 }
 
 /** 从 start 开始（含）顺序探测空闲端口，最多 tryLimit 次。 */

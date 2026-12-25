@@ -29,6 +29,7 @@ try{
       let harness: (state:string) => void;
       let sendMode: (data: object) => void;
       let overviews = 0;
+      let earlierCheckpoints = 0;
       if (width === 1280) {
         // Electron's contextBridge freezes the exposed object.
         await page.addInitScript(() => {
@@ -73,10 +74,21 @@ try{
           sessionRunStates:[{sessionId:'monitor',phase:'running'}],
           sessions:[
             {id:'default',title:'New',messageCount:0,updatedAt:3},
-            {id:'recent',title:'核对结算结果',messageCount:0,lastActivityAt:2,updatedAt:2},
+            {id:'recent',title:'核对结算结果',messageCount:0,lastActivityAt:Date.now()-3600000,updatedAt:2},
             {id:'empty',title:'无消息的会话',messageCount:0,lastActivityAt:0,updatedAt:5},
             {id:'monitor',title:'运行集成测试',messageCount:6,updatedAt:1},
           ],
+        }});
+        if (url.pathname === '/api/sessions/default/checkpoints') return route.fulfill({json:{
+          entries: [
+            ...Array.from({length: earlierCheckpoints}, (_, i) => ({
+              messageId: 'earlier-' + i, preview: '早期记录 ' + i, userMessageTime: new Date(2026, 0, 1, 10, i).getTime(),
+            })),
+            ...['核对结算结果', '修复金额精度', '补充边界测试'].map((preview, i) => ({
+              messageId: 'step-' + i, preview, userMessageTime: new Date(2026, 0, 1, 14, 8 + i * 6).getTime(), isCursor: i === 2,
+            })),
+          ],
+          changedFiles: [{ path: 'src/index.ts', op: '修改' }, { path: 'index.ts', op: '新建' }],
         }});
         if (url.pathname === '/api/sessions/default/review') {
           if (url.searchParams.get('view') === 'overview') {
@@ -152,10 +164,70 @@ try{
         assert(Math.abs(dx) <= 1 && Math.abs(dy) <= 1, JSON.stringify({corner,openCorner}));
         await collapse.click();
         await expand.waitFor();
+        const summary = page.locator('.workspace-summary:visible');
         if (width === 1280) await page.locator('#pet-canvas').dblclick();
-        else await expand.press('Enter');
+        else await page.locator('.chat-main .summary-toggle').press('Enter');
+        await summary.waitFor();
+        await summary.locator('.summary-toggle').press('Escape');
+        await page.locator('.chat-main .summary-toggle:focus').waitFor();
+        await page.keyboard.press('Enter');
+        await summary.waitFor();
+        assert.equal(await dock.isVisible(), false);
+        assert.equal(await summary.locator('.summary-section').count(), 3);
+        assert.equal(await page.locator('.etl-wb-desc').count(), 0);
+        sendMode!({type:'step',step:{type:'context_usage',totalTokenUsage:{effectiveUsed:34780,contextWindow:128000},totalToolCalls:17}});
+        await summary.locator('#etl-foot-tool b').filter({hasText:'17'}).waitFor();
+        assert.match(await summary.locator('.summary-context').innerText(), /27.2%/);
+        sendMode!({type:'agent_update',agent:{agentId:'price',type:'explore',description:'检查价格计算',status:'running'}});
+        await summary.locator('.summary-agent[data-state=running]').waitFor();
+        await summary.locator('.summary-checkpoint').first().waitFor();
+        assert.equal(await summary.locator('.summary-file').count(), 2);
+        assert.equal(await summary.locator('#etl-foot-files b').innerText(), '2');
+        assert.equal(await summary.locator('.summary-checkpoint .summary-name').first().innerText(), '补充边界测试');
+        if (dir) {
+          await summary.evaluate(async el => {
+            await Promise.allSettled(el.parentElement!.getAnimations().map(animation => animation.finished));
+          });
+          await page.screenshot({path:path.join(dir, 'summary-' + width + '.png')});
+        }
+        await summary.locator('.summary-agent').click();
+        await page.locator('.agent-drawer__minimize').click();
+        sendMode!({type:'agent_update',agent:{agentId:'price',type:'explore',description:'检查价格计算',status:'completed'}});
+        await summary.locator('.summary-agent[data-state=completed]').waitFor();
+        await summary.locator('.summary-section-toggle').first().click();
+        assert.equal(await summary.locator('.summary-file').first().isVisible(),false);
+        await summary.locator('.summary-section-toggle').first().click();
+        await summary.locator('.workspace-expand').click();
         await dock.waitFor();
         assert.equal(await dock.getAttribute('data-active'),'execution');
+        assert.equal(await dock.locator('.preview-tab').count(),1);
+        await dock.locator('.workspace-tools .summary-toggle').click();
+        await summary.waitFor();
+        await summary.locator('.summary-checkpoint .summary-row').first().click();
+        await dock.locator('.etl-chapter-node.is-selected[data-message-id="step-2"]').waitFor();
+        if (width === 1280) {
+          earlierCheckpoints = 32;
+          await dock.locator('.workspace-tools .summary-toggle').click();
+          const more = summary.locator('.summary-more');
+          await more.click();
+          await more.click();
+          await summary.locator('.summary-checkpoint .summary-row').last().click();
+          await dock.locator('.etl-chapter-node.is-selected[data-message-id="earlier-0"]').waitFor();
+          assert.equal(await dock.locator('.etl-chapter-node').count(), 31);
+          await dock.locator('.etl-chapter-gap').waitFor();
+          await dock.locator('#etl-chapter-load-more').press('Tab');
+          assert.equal(await dock.locator('.etl-chapter-node').count(), 31);
+          await dock.locator('#etl-chapter-load-more').press('Enter');
+          await dock.locator('.etl-chapter-gap').waitFor({ state: 'detached' });
+          await dock.locator('.etl-chapter-node.is-selected[data-message-id="earlier-0"]').waitFor();
+          earlierCheckpoints = 0;
+        }
+        for (const [id, kind] of [['tool','tools'], ['files','files']]) {
+          await dock.locator('.workspace-tools .summary-toggle').click();
+          await summary.locator('#etl-foot-' + id).click();
+          await dock.locator('#etl-snapshot-files[data-dock-kind="' + kind + '"]').waitFor();
+          await dock.locator('#etl-files-sheet-close').click();
+        }
         assert.equal(await dock.locator('.preview-tab').count(),1);
         await dock.locator('.preview-tab .preview-icon').click();
         await dock.waitFor({state:'detached'});
@@ -206,6 +278,15 @@ try{
         await page.locator('.ice-start-actions:visible [data-app-preview]').first().click();
         await address.fill('127.0.0.1:52123');
         await address.press('Enter');
+        await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
+        await dock.locator('.workspace-tools .summary-toggle').click();
+        await summary.locator('.workspace-expand').click();
+        assert.equal(await dock.getAttribute('data-active'),'preview');
+        await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
+        await dock.locator('.workspace-tools .summary-toggle').click();
+        await summary.locator('.summary-file[title="src/index.ts"]').click();
+        await dock.locator('.workspace-source').waitFor();
+        await dock.locator('.preview-tab:has([aria-selected=true]) .preview-icon').click();
         await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
         assert.equal(await page.locator('dialog.ice-review').count(), 0);
         if (width === 1280) {
@@ -292,6 +373,7 @@ try{
         const picker = dock.locator('.workspace-tab-picker select');
         if (width === 390) {
           await picker.waitFor();
+          await picker.focus();
           await picker.selectOption({label:'index.ts'});
           assert.equal(await dock.locator('[role="tab"][aria-selected="true"]').textContent(),'index.ts');
           await tool('review').click();
@@ -329,6 +411,42 @@ try{
         await page.getByRole('button',{name:/移除引用|Remove reference/}).click();
         assert.equal(await page.locator('.workspace-ref').count(),0);
         if (!await dock.isVisible()) await expand.click();
+        if (width === 1280) {
+          // Reproduce the foreground Electron sequence with an overflowing tab strip.
+          const divider = dock.getByRole('separator');
+          for (let i = 0; i < 14; i++) await divider.press('ArrowRight');
+          assert.equal((await dock.boundingBox())!.width, 332);
+          await picker.waitFor();
+          const tabs = dock.locator('.preview-tabs [role=tab]');
+          const selected = dock.locator('.preview-tabs [role=tab][aria-selected=true]');
+          const sequence = [
+            'review', 'preview', 'terminal', 'files', 'review', 'files',
+            'terminal', 'preview', 'files', 'terminal', 'files',
+          ];
+          for (let round = 0; round < 3; round++) {
+            for (const name of sequence) {
+              await tool(name).click();
+              assert.equal(await dock.getAttribute('data-active'), name);
+              assert.equal(await selected.count(), 1);
+              assert(await tool(name).evaluate(button => {
+                const { x, y, width, height } = button.getBoundingClientRect();
+                return button.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+              }), 'Workspace must still receive pointer events after opening ' + name);
+            }
+          }
+          assert.equal(await picker.locator('option').count(), 0);
+          await picker.focus();
+          assert.equal(await picker.inputValue(), await selected.getAttribute('id'));
+          const firstOption = await picker.locator('option').first().elementHandle();
+          assert.equal(await picker.locator('option').count(), await tabs.count());
+          await tool('preview').click();
+          assert(await firstOption.evaluate(option => option.isConnected));
+          await picker.focus();
+          assert.equal(await picker.inputValue(), await selected.getAttribute('id'));
+          await picker.selectOption({label:'index.ts'});
+          assert.equal(await selected.textContent(),'index.ts');
+          console.log('PASS desktop rapid tab switching and on-demand overflow picker');
+        }
         console.log('PASS',width,'live panel reuse, command search, removable context');
         console.log('PASS',width,'workspace reuse, filtered review, source navigation, keyboard search and tab history');
         await dock.getByRole('button',{name:/收起工作区|Hide workspace/}).click();

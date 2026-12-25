@@ -140,9 +140,8 @@ export class TaskCheckpointManager {
     }
     if (durable && !existingProject) projectCheckpoint.snapshotMeta.sequence = durable.snapshotMeta.sequence;
     if (this.workspaceRoot) await bindContinuity(projectCheckpoint, this.workspaceRoot, update.pendingEffects ?? [], existingProject, this.checkpointPath);
-    if (!this.store.isPersistBlocked()) {
-      await this.store.save(projectCheckpoint);
-    }
+    if (this.store.isPersistBlocked()) throw new Error('Checkpoint blocked by an active tool batch');
+    await this.store.save(projectCheckpoint);
     return view;
   }
 

@@ -1,8 +1,51 @@
 import { describe, expect, it } from 'vitest';
 import { ChatOutbox } from '../../src/public/js/chat-outbox';
 import { DeliveryReceipts } from '../../src/web/chat-delivery.js';
+import { ChatReceiptStore } from '../../src/web/chat-receipt-store.js';
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
 
 describe('会话消息交付', () => {
+  it('重启后只核对编号，查不到回执保留原文且不再自动发出', () => {
+    const box = new ChatOutbox();
+    box.enqueue('a',{type:'message',content:'保留原文'});
+    box.subscribe('a','old');
+    const sent = box.next()!;
+    box.subscribe('a','new');
+    expect(box.nextPacket(true)).toEqual({type:'delivery_check',sessionId:'a',deliveryId:sent.deliveryId,serverId:'old'});
+    expect(box.takeUncertain('a')).toBeUndefined();
+    expect(box.retry(sent.deliveryId)).toBe(true);
+    expect(box.nextPacket(true)).toBeUndefined();
+    expect(box.snapshot('a').uncertain).toBe(true);
+    expect(box.takeUncertain('a')?.content).toBe('保留原文');
+  });
+
+  it('中断或残缺的回执不能当做成功，独立进程不能重复执行相同编号', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(),'ice-receipts-'));
+    try {
+      const first = new ChatReceiptStore(root, 'first');
+      const second = new ChatReceiptStore(root, 'second');
+      let calls = 0;
+      const execute = async () => { calls++; };
+      await expect(first.route('interrupted','digest', async () => { throw Error('crash'); })).rejects.toThrow('crash');
+      expect(await second.lookup('interrupted','first')).toBe('uncertain');
+      expect(await second.route('interrupted','digest',execute)).not.toBe('accepted');
+      expect(calls).toBe(0);
+      const result = await Promise.all([first.route('same','digest',execute),second.route('same','digest',execute)]);
+      expect(result.filter(x=>x==='accepted')).toHaveLength(1);
+      expect(calls).toBe(1);
+      const owner = result[0]==='accepted'?'first':'second';
+      expect(await second.lookup('same',owner)).toBe('accepted');
+      expect(await second.lookup('same',owner,'changed')).toBe('rejected');
+      expect(await second.lookup('unknown',owner)).toBe('uncertain');
+      const dir=path.join(root,'.delivery-receipts');
+      for(const name of await fs.readdir(dir)) await fs.truncate(path.join(dir,name),2);
+      expect(await first.lookup('same',owner)).toBe('uncertain');
+    } finally {
+      await fs.rm(root,{recursive:true,force:true,maxRetries:3});
+    }
+  });
   it('刷新仅恢复本标签页待核对的纯文字，保留会话边界，确认后清除', () => {
     let record = '';
     const tab = {getItem:()=>record,setItem:(_key:string,value:string)=>{record=value;},removeItem:()=>{record='';}};

@@ -88,6 +88,25 @@ afterEach(async () => {
 });
 
 describe('chat-ws-inbound', () => {
+  it('停止时不会在回执文件创建后又开始执行尚未分发的消息', async () => {
+    const ws = fakeWs();
+    const sessionId = uniqueSid('stop-before-route');
+    subscribeWsToSession(ws, sessionId);
+    const handle = createInboundMessageHandler(dummyDeps);
+    const send = (deliveryId: string) => handle(ws, Buffer.from(JSON.stringify({
+      type: 'message', sessionId, content: 'hello', serverId: deliveryServerId, deliveryId,
+    })));
+    const id = '8bd34a43-df5f-4ef0-ad86-27e94a37f749';
+    const pending = send(id);
+    await handle(ws, Buffer.from('{"type":"stop"}'));
+    await pending;
+    await send(id);
+    expect(enqueueAndMaybeKickoff).not.toHaveBeenCalled();
+    expect(ws.sent.at(-1)).toMatchObject({ type: 'delivery_ack', state: 'uncertain' });
+    await send('8bd34a43-df5f-4ef0-ad86-27e94a37f750');
+    expect(enqueueAndMaybeKickoff).toHaveBeenCalledTimes(1);
+  });
+
   it('confirms a retried message once and refuses a different subscription', async () => {
     const ws = fakeWs();
     const sid = uniqueSid('receipt');

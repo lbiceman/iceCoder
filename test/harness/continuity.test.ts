@@ -2,12 +2,13 @@ import { spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Harness } from '../../src/harness/harness.js';
 import { ToolRegistry } from '../../src/tools/tool-registry.js';
 import { ToolExecutor } from '../../src/tools/tool-executor.js';
 import { ProjectCheckpointStore } from '../../src/harness/project-checkpoint-store.js';
 import { inspectContinuity } from '../../src/harness/checkpoint-continuity.js';
+import { TaskCheckpointManager } from '../../src/harness/checkpoint.js';
 
 describe('process restart continuity', () => {
   let dir: string;
@@ -34,6 +35,51 @@ describe('process restart continuity', () => {
     });
     return prompt;
   }
+
+  it.each(['before', 'after'])('pauses without replay on checkpoint I/O failure (%s)', async phase => {
+    const registry = new ToolRegistry();
+    const file = path.join(root,'result.txt');
+    let writes = 0;
+    registry.register({
+      definition:{name:'write_file',description:'Write a receipt',parameters:{type:'object',properties:{}}},
+      handler: async () => {
+        writes++;
+        await fs.appendFile(file,'effect\n');
+        return {success:true,output:'receipt'};
+      },
+    });
+    const harness = new Harness({
+      context:{systemPrompt:'test',tools:registry.getDefinitions()},loop:{maxRounds:4},
+      memoryDisabled:true,skipPermissionChecks:true,skipCompletionGate:true,
+      sessionId:'restart',sessionDir:dir,workspaceRoot:root,workspaceLock:{lockedRoot:root,referenceReads:[]},
+    },new ToolExecutor(registry));
+    const save = TaskCheckpointManager.prototype.save;
+    const spy = vi.spyOn(TaskCheckpointManager.prototype,'save').mockImplementation(async function(this: TaskCheckpointManager, update, decorate) {
+      if (phase === 'before' ? update.pendingEffects?.length : writes > 0) throw Error('simulated storage failure');
+      return save.call(this,update,decorate);
+    });
+    let requests = 0;
+    try {
+      const result = await harness.run('Create result.txt',async () => {
+        requests++;
+        return {content:'',finishReason:'tool_calls',usage:{inputTokens:10,outputTokens:10,totalTokens:20,provider:'local'},
+          toolCalls:[{id:'once',name:'write_file',arguments:{path:'result.txt',content:'effect'}}]};
+      });
+      expect(result.completionStatus).toBe('paused');
+      expect(requests).toBe(1);
+      expect(writes).toBe(phase === 'before' ? 0 : 1);
+      if (phase === 'before') {
+        expect(result.messages.some(m=>m.toolCalls?.length)).toBe(false);
+        expect(result.content).toContain('尚未执行');
+      }
+    } finally {
+      spy.mockRestore();
+    }
+    if (phase === 'after') {
+      expect(await resume()).toContain('Effects unknown');
+      expect(await fs.readFile(file,'utf8')).toBe('effect\n');
+    }
+  });
 
   it.each(['before', 'after', 'durable', 'changed', 'other'])('resumes after an abrupt exit (%s)', async phase => {
     const result = spawnSync(process.execPath, ['--import', 'tsx', 'test/harness/continuity-worker.ts', dir, phase], {

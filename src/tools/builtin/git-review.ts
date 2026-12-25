@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { supportsCodeQuery } from './lsp-client.js';
 import { resolveGitExecutable } from './git-tool.js';
@@ -15,6 +15,12 @@ export interface ReviewFile {
 const digest = (s: string) => createHash('sha256').update(s).digest('hex');
 const changed = () => new Error('工作区已变化，请刷新后重新审查。');
 
+export class GitWorkspaceError extends Error {
+  constructor(readonly code: 'not_repository' | 'not_root' | 'workspace_missing' | 'git_missing' | 'unsupported_remote', message: string) {
+    super(message);
+  }
+}
+
 /** All arguments are argv. Patches are always regenerated from Git, never sent by the client. */
 function git(cwd: string, args: string[], input?: string, allowDiffExit = false): Promise<string> {
   const env = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
@@ -25,6 +31,13 @@ function git(cwd: string, args: string[], input?: string, allowDiffExit = false)
     }, (error, stdout, stderr) => {
       if (!error || (allowDiffExit && error.code === 1 && stdout.startsWith('diff --git '))) {
         resolve(stdout);
+      } else if (error.code === 'ENOENT' || error.code === 'ENOTDIR') {
+        // execFile reports ENOENT for both a missing executable and a missing cwd.
+        reject(error.code === 'ENOTDIR' || !existsSync(cwd)
+          ? new GitWorkspaceError('workspace_missing', '当前项目目录不存在，请重新打开项目。')
+          : new GitWorkspaceError('git_missing', '找不到 Git。请确认 git --version 可用，检查 PATH 或 ICE_GIT_EXECUTABLE，然后重启 iceCoder。'));
+      } else if (/^fatal: not a git repository/im.test(stderr)) {
+        reject(new GitWorkspaceError('not_repository', '当前目录不是 Git 仓库，请打开包含 .git 的项目根目录。'));
       } else {
         reject(new Error(error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
           ? '差异超过 3 MB，请使用本地编辑器查看。'
@@ -38,7 +51,7 @@ function git(cwd: string, args: string[], input?: string, allowDiffExit = false)
 
 async function requireRoot(root: string) {
   if ((await git(root, ['rev-parse', '--show-prefix'])).trim()) {
-    throw new Error('请打开 Git 仓库的根目录，再审查变更。');
+    throw new GitWorkspaceError('not_root', '请打开 Git 仓库的根目录，再审查变更。');
   }
 }
 
@@ -78,7 +91,9 @@ export async function reviewOrigin(root:string) {
     throw new Error('无法读取 origin 远端。请先配置 GitHub 仓库并推送当前分支。仍可在“工作树”里比较本地提交。');
   })).trim();
   const match = /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([a-z0-9_-]+\/[a-z0-9_.-]+?)(?:\.git)?$/i.exec(url);
-  if (!match || match[1].split('/').some(part=>/^\.+$/.test(part))) throw new Error('需要指向 github.com 的 origin。');
+  if (!match || match[1].split('/').some(part=>/^\.+$/.test(part))) {
+    throw new GitWorkspaceError('unsupported_remote', 'PR / CI 目前仅支持 github.com 仓库。当前项目仍可使用代码审查和工作树。');
+  }
   return match[1];
 }
 

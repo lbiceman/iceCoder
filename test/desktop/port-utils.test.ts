@@ -11,6 +11,20 @@ function occupyPort(port: number): Promise<net.Server> {
 }
 
 describe('port-utils', () => {
+  it('避开已经运行的桌面后台使用的通配监听端口', async () => {
+    const server = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, resolve);
+    });
+    try {
+      const { port } = server.address() as net.AddressInfo;
+      expect(await isPortFree(port)).toBe(false);
+    } finally {
+      server.close();
+    }
+  });
+
   it('isPortFree 对空闲端口返回 true', async () => {
     const port = 20_000 + Math.floor(Math.random() * 40_000);
     expect(await isPortFree(port)).toBe(true);

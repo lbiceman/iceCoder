@@ -49,6 +49,8 @@ export interface HandleHarnessStopArgs {
   runtimeState?: HarnessRunState;
   /** 给定时直接作为最终回复，不再请求模型总结（上下文可能已不可用）。 */
   finalContent?: string;
+  /** Preserve the last durable record if a write failed or a newer writer won. */
+  checkpointWriteFailed?: boolean;
 }
 
 /**
@@ -75,7 +77,7 @@ export async function handleHarnessStop(
     runtimeState.completionStatus = completionStatus;
     runtimeState.completionReason = completionReason;
   }
-  await saveTaskCheckpoint(
+  if (!args.checkpointWriteFailed) await saveTaskCheckpoint(
     deps,
     checkpointStatusForCompletion(completionStatus),
     resolveCheckpointUserGoal(runtimeState, ''),

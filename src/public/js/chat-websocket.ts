@@ -117,6 +117,7 @@ export const ChatWebSocket = (() => {
   const outbox = new ChatOutbox(64,localTabStorage());
   let receiptTimer = null;
   let serverId = '';
+  let canCheckDelivery = false;
   let subscribed = '';
   let switching = '';
   let hadSubscription = false;
@@ -234,6 +235,7 @@ export const ChatWebSocket = (() => {
         wsReconnectAttempts = 0;
         hadSubscription = true;
         serverId = data.features?.deliveryServerId || 'legacy';
+        canCheckDelivery = data.features?.deliveryCheck === true && serverId !== 'legacy';
         subscribed = data.activeSessionId || data.sessionId || 'default';
         processingBySession[subscribed] = !!data.runningTurn?.isProcessing;
         outbox.subscribe(subscribed, serverId);
@@ -498,6 +500,7 @@ export const ChatWebSocket = (() => {
   function clearSubscription() {
     clearTimeout(receiptTimer);
     serverId = subscribed = switching = '';
+    canCheckDelivery = false;
     outbox.disconnect();
     emitDelivery();
   }
@@ -516,7 +519,7 @@ export const ChatWebSocket = (() => {
 
   function flushQueuedMessages(accepted = false) {
     if (isConnected() && !switching && subscribed === (getViewportSessionId() || 'default')) {
-      let packet = outbox.next();
+      let packet = outbox.nextPacket(canCheckDelivery);
       while (packet) {
         try { chatWs.send(JSON.stringify(packet)); }
         catch { chatWs.close(); break; }

@@ -1,6 +1,8 @@
 # iceCoder 轻量命令沙箱
 
-**状态**　设计提案。已在 Windows 10 x64 上验证隔离机制，尚未接入 CLI、Web 或桌面端。
+> **历史设计提案**　下文保留早期一次性副本方案和验证记录。当前版本的 Shell 沙箱默认关闭，开启后命令直接修改真实项目，Windows 使用 AppContainer 和 Job Object。请以[使用文档](../使用文档.md#shell-沙箱)和[进程启动实现](../../src/tools/sandbox/launch.ts)为准。
+
+## 原提案
 
 **建议做。** iceCoder 已有工具权限、HostGuard 和[越界写入确认](./进程沙箱.md)。这些检查发生在执行前。用户允许 Agent 跑 `npm test`，也就允许它执行仓库里的测试脚本。目前 [buildShellChildEnv](../../src/tools/shell-host-guard.ts) 展开了整个 `process.env`，脚本及其子进程仍可能读到宿主的密钥、改掉别的项目，或在任务结束后继续运行。
 

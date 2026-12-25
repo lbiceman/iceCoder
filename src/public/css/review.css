@@ -46,7 +46,7 @@ html.ice-window-chrome dialog.ice-review {
   --review-top-gap: calc((var(--review-available-height) - 100%) / 2);
   clip-path: inset(min(0px, 1px - var(--review-top-gap)) -100vmax -100vmax);
 }
-.ice-review button, button.etl-review-open {
+.ice-review button {
   background: transparent;
   color: var(--text-secondary);
   font: 500 13px/1.5 var(--font);
@@ -55,8 +55,7 @@ html.ice-window-chrome dialog.ice-review {
   border-radius: 7px;
   cursor: pointer;
 }
-button.etl-review-open { font-size: 12px; padding: 2px 5px; }
-.ice-review button:hover, button.etl-review-open:hover {
+.ice-review button:hover {
   background: var(--bg-hover); color: var(--text-primary);
 }
 .ice-review button.active { color: var(--text-primary); background: var(--bg-active); }
@@ -162,10 +161,10 @@ button.etl-review-open { font-size: 12px; padding: 2px 5px; }
 .ir-diagnostics pre { font: 12px/1.6 var(--font-mono); padding: 6px 0; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 .ir-memory span { color: var(--text-muted); font-size: 13px; }
 /* Keep the composer centered until there is a conversation for the workbench. */
-html:not([data-shell="mobile"]) body.etl-panel-open:has(.chat-messages.has-welcome) .page-container {
+html:not([data-shell="mobile"]) body.etl-panel-open:not(.summary-requested):has(.chat-messages.has-welcome) .page-container {
   padding-right: 0;
 }
-html:not([data-shell="mobile"]) body.etl-panel-open:has(.chat-messages.has-welcome) .etl-panel {
+html:not([data-shell="mobile"]) body.etl-panel-open:not(.summary-requested):has(.chat-messages.has-welcome) > .etl-panel {
   visibility: hidden;
   pointer-events: none;
   transform: translateX(100%);

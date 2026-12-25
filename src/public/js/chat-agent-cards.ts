@@ -790,6 +790,25 @@ export const ChatAgentCards = (() => {
   // 数据入口
   // ---------------------------------------------------------------------------
 
+  let summaryQueued = false;
+  function notifySummary() {
+    if (summaryQueued || !window.dispatchEvent) return;
+    summaryQueued = true;
+    queueMicrotask(() => {
+      summaryQueued = false;
+      window.dispatchEvent(new Event('ice:agents-changed'));
+    });
+  }
+
+  function summary() {
+    return Object.values(agents).map(state => state.view).filter(Boolean).reverse()
+      .sort((a, b) => Number(isTerminal(a)) - Number(isTerminal(b)))
+      .map(view => ({
+        id: view.agentId, name: view.description || typeLabel(view.type),
+        state: view.interrupted ? 'failed' : view.status, label: statusText(view),
+      }));
+  }
+
   function applyView(view) {
     if (!view || !view.agentId) return;
     const state = ensureState(view.agentId);
@@ -798,6 +817,7 @@ export const ChatAgentCards = (() => {
     if (becameTerminal) state.detail = null;
     if (view.parentToolCallId) byParentCall[view.parentToolCallId] = view.agentId;
     renderAll(state);
+    notifySummary();
   }
 
   function upsertRow(state, row) {
@@ -924,26 +944,30 @@ export const ChatAgentCards = (() => {
   function scheduleHistoryFetch() {
     const sid = activeSessionId();
     const now = Date.now();
-    if (historyFetch.pending) return;
-    if (historyFetch.sid === sid && now - historyFetch.at < HISTORY_REFETCH_GAP_MS) return;
-    historyFetch = { sid, at: now, pending: true };
+    if (historyFetch.sid === sid && (historyFetch.pending || now - historyFetch.at < HISTORY_REFETCH_GAP_MS)) return;
+    const request = { sid, at: now, pending: true };
+    historyFetch = request;
+    // The same session can be reopened while its previous request is still in flight.
+    const previous = new Map(Object.values(agents).map(state => [state.agentId, state.view]));
     setTimeout(() => {
+      if (request !== historyFetch) return;
       fetch(`/api/sessions/${encodeURIComponent(sid)}/agents`, { cache: 'no-store' })
         .then((res) => (res.ok ? res.json() : null))
         .then((body) => {
-          historyFetch.pending = false;
-          historyFetch.at = Date.now();
+          if (request !== historyFetch) return;
+          request.pending = false;
+          request.at = Date.now();
           if (!body || !Array.isArray(body.agents) || sid !== activeSessionId()) return;
           for (let i = 0; i < body.agents.length; i++) {
             const view = body.agents[i];
-            const state = ensureState(view.agentId);
-            const liveNewer = state.view && !isTerminal(state.view) && isTerminal(view) === false;
-            if (liveNewer) continue;
+            if (!view?.agentId) continue;
+            const live = agents[view.agentId]?.view;
+            if (live && (live !== previous.get(view.agentId) || isTerminal(live) || !isTerminal(view))) continue;
             applyView(view);
           }
         })
         .catch(() => {
-          historyFetch.pending = false;
+          request.pending = false;
         });
     }, 0);
   }
@@ -951,6 +975,7 @@ export const ChatAgentCards = (() => {
   /** 会话切换：清掉上一会话的卡片状态 */
   function reset() {
     for (const id in agents) delete agents[id];
+    notifySummary();
     for (const k in byParentCall) delete byParentCall[k];
     historyFetch = { sid: '', at: 0, pending: false };
     if (tickTimer) {
@@ -977,6 +1002,8 @@ export const ChatAgentCards = (() => {
   }
 
   return {
+    summary,
+    refreshSummary: scheduleHistoryFetch,
     decorateTaskBlock,
     applyView,
     onAgentToolCall,

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { withStoreClaim } from '../core/process-claims.js';
 import { parseReasoningEffort, type ReasoningEffort } from '../llm/reasoning-effort.js';
 
 export interface QueuedTask {
@@ -54,8 +55,7 @@ function withParsedReasoningEffort(item: QueuedTask): QueuedTask {
 }
 
 export class TaskQueueManager {
-  private readonly queues = new Map<string, QueuedTask[]>();
-  /** 按会话串行化读写，避免并发 enqueue/dequeue 读到两份内存副本或互相覆盖落盘。 */
+  /** 按会话串行化读写，单实例保持提交顺序，跨进程由文件占用记录协调。 */
   private readonly opTails = new Map<string, Promise<void>>();
 
   constructor(readonly sessionsDir: string) {}
@@ -76,98 +76,88 @@ export class TaskQueueManager {
     return this.opTails.size;
   }
 
-  private async ensureLoaded(sessionId: string): Promise<QueuedTask[]> {
-    let queue = this.queues.get(sessionId);
-    if (queue) return queue;
-    queue = await this.readFromDisk(sessionId);
-    const raced = this.queues.get(sessionId);
-    if (raced) return raced;
-    this.queues.set(sessionId, queue);
-    return queue;
-  }
-
-  private async readFromDisk(sessionId: string): Promise<QueuedTask[]> {
+  private async readFromDisk(file: string): Promise<QueuedTask[]> {
+    let raw: string;
     try {
-      const raw = await fs.readFile(taskQueueFilePath(this.sessionsDir, sessionId), 'utf-8');
-      const parsed = JSON.parse(raw) as QueuedTask[];
-      if (!Array.isArray(parsed)) return [];
-      return parsed.map(withParsedReasoningEffort);
-    } catch {
-      return [];
+      raw = await fs.readFile(file, 'utf-8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return [];
+      throw err;
     }
+    // Never overwrite a damaged queue with an empty one on the next enqueue.
+    let parsed: unknown;
+    try { parsed = JSON.parse(raw); } catch { parsed = null; }
+    if (!Array.isArray(parsed) || !parsed.every(item => item && typeof item.id === 'string'
+        && typeof item.text === 'string' && (item.source === 'explicit' || item.source === 'implicit'))) {
+      throw new Error('任务队列文件损坏，已保留原文件。请先检查 ' + path.basename(file));
+    }
+    return parsed.map(withParsedReasoningEffort);
   }
 
-  private async persist(sessionId: string, queue: QueuedTask[]): Promise<void> {
-    await fs.mkdir(this.sessionsDir, { recursive: true });
-    const file = taskQueueFilePath(this.sessionsDir, sessionId);
-    if (queue.length === 0) {
-      await fs.unlink(file).catch(() => {});
+  private async persist(file: string, queue: QueuedTask[]): Promise<void> {
+    if (!queue.length) {
+      try { await fs.unlink(file); } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
       return;
     }
-    await fs.writeFile(file, JSON.stringify(queue, null, 2), 'utf-8');
+    await fs.mkdir(this.sessionsDir, { recursive: true });
+    const tmp = file + '.' + randomUUID() + '.tmp';
+    try {
+      await fs.writeFile(tmp, JSON.stringify(queue), { flag: 'wx', mode: 0o600, flush: true });
+      await fs.rename(tmp, file);
+    } catch (err) {
+      await fs.unlink(tmp).catch(() => {});
+      throw err;
+    }
+  }
+
+  /** Load only after acquiring the claim. A failed commit cannot leak into a later operation. */
+  private update(sessionId: string, change: (queue: QueuedTask[]) => QueuedTask | undefined) {
+    const file = taskQueueFilePath(this.sessionsDir, sessionId);
+    return this.runExclusive(sessionId, () => withStoreClaim(file, async () => {
+      const queue = await this.readFromDisk(file);
+      const item = change(queue);
+      if (item) await this.persist(file, queue);
+      return item;
+    }));
   }
 
   async load(sessionId: string): Promise<void> {
-    await this.runExclusive(sessionId, () => this.ensureLoaded(sessionId));
+    await this.list(sessionId);
   }
 
-  async list(sessionId: string): Promise<QueuedTask[]> {
-    return this.runExclusive(sessionId, async () => {
-      const queue = await this.ensureLoaded(sessionId);
-      return queue.map((item) => ({ ...item }));
+  list(sessionId: string): Promise<QueuedTask[]> {
+    return this.runExclusive(sessionId, () => this.readFromDisk(taskQueueFilePath(this.sessionsDir, sessionId)));
+  }
+
+  enqueue(sessionId: string, task: TaskEnqueueInput): Promise<QueuedTask> {
+    return this.insertAt(sessionId, Infinity, task);
+  }
+
+  dequeue(sessionId: string): Promise<QueuedTask | undefined> {
+    return this.update(sessionId, queue => queue.shift());
+  }
+
+  removeById(sessionId: string, id: string): Promise<QueuedTask | undefined> {
+    return this.update(sessionId, queue => {
+      const index = queue.findIndex(item => item.id === id);
+      return index < 0 ? undefined : queue.splice(index, 1)[0];
     });
   }
 
-  async enqueue(sessionId: string, task: TaskEnqueueInput): Promise<QueuedTask> {
-    return this.runExclusive(sessionId, async () => {
-      const queue = await this.ensureLoaded(sessionId);
-      const entry = toQueuedTask(task, randomUUID(), Date.now());
-      queue.push(entry);
-      await this.persist(sessionId, queue);
-      return { ...entry };
+  async insertAt(sessionId: string, index: number, task: TaskEnqueueInput): Promise<QueuedTask> {
+    const entry = toQueuedTask(task, randomUUID(), Date.now());
+    await this.update(sessionId, queue => {
+      queue.splice(Math.max(0, Math.min(index, queue.length)), 0, entry);
+      return entry;
     });
+    return entry;
   }
 
-  async dequeue(sessionId: string): Promise<QueuedTask | undefined> {
-    return this.runExclusive(sessionId, async () => {
-      const queue = await this.ensureLoaded(sessionId);
-      const next = queue.shift();
-      await this.persist(sessionId, queue);
-      return next ? { ...next } : undefined;
-    });
-  }
-
-  async removeById(sessionId: string, id: string): Promise<QueuedTask | undefined> {
-    return this.runExclusive(sessionId, async () => {
-      const queue = await this.ensureLoaded(sessionId);
-      const index = queue.findIndex((item) => item.id === id);
-      if (index < 0) return undefined;
-      const [removed] = queue.splice(index, 1);
-      await this.persist(sessionId, queue);
-      return { ...removed };
-    });
-  }
-
-  async insertAt(
-    sessionId: string,
-    index: number,
-    task: TaskEnqueueInput,
-  ): Promise<QueuedTask> {
-    return this.runExclusive(sessionId, async () => {
-      const queue = await this.ensureLoaded(sessionId);
-      const clamped = Math.max(0, Math.min(index, queue.length));
-      const entry = toQueuedTask(task, randomUUID(), Date.now());
-      queue.splice(clamped, 0, entry);
-      await this.persist(sessionId, queue);
-      return { ...entry };
-    });
-  }
-
-  async clearSession(sessionId: string): Promise<void> {
-    await this.runExclusive(sessionId, async () => {
-      this.queues.delete(sessionId);
-      await fs.unlink(taskQueueFilePath(this.sessionsDir, sessionId)).catch(() => {});
-    });
+  clearSession(sessionId: string): Promise<void> {
+    const file = taskQueueFilePath(this.sessionsDir, sessionId);
+    return this.runExclusive(sessionId, () => withStoreClaim(file, () => this.persist(file, [])));
   }
 }
 

@@ -8,7 +8,9 @@
  * - 结果汇总只采信系统记录（写工具、命令、清单差异），不采信子 Agent 自述。
  */
 
-import { promises as fs } from 'node:fs';
+import { AgentReports } from './agent-reports.js';
+import { AgentScheduler } from './agent-scheduler.js';
+import { AgentToolTracking, collectCommandRecords, isTerminalClassification, type TrackedAgent } from './agent-tool-tracking.js';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { runWithParentLeases } from './parent-write.js';
@@ -16,17 +18,15 @@ import { runWithParentLeases } from './parent-write.js';
 import type { ToolCall, UnifiedMessage } from '../../llm/types.js';
 import { ToolExecutor } from '../../tools/tool-executor.js';
 import type { ToolResult } from '../../tools/types.js';
-import { normalizeWorkRelPath } from '../../tools/read-before-edit.js';
 import { createAgentWorktree, mergeAgentWorktree, removeAgentWorktree, type AgentWorktree } from './agent-worktree.js';
 import { resolveToolPermission } from '../harness-permission-runtime.js';
 import { capturePreTurnWriteSnapshot } from '../intent-checkpoint-turn-snapshot.js';
-import { collectSessionTouchedPaths, touchSessionTouchedPaths } from '../intent-checkpoint-store.js';
+import { touchSessionTouchedPaths } from '../intent-checkpoint-store.js';
 import {
   AGENT_HARD_TIMEOUT_GRACE_MS,
   AGENT_UPDATE_THROTTLE_MS,
 } from '../harness-constants.js';
 import { evaluateIncompleteTaskStopHook } from '../incomplete-task-stop-hook.js';
-import { classifyRunCommandResult, type RunCommandResultClassification } from '../run-command-result.js';
 import type { StopHookManager } from '../stop-hooks.js';
 import type {
   AgentToolScope,
@@ -42,11 +42,8 @@ import type { AgentEvidenceRecord, AgentTaskOutcome } from './agent-merge.js';
 import { buildSubAgentSystemPrompt } from './agent-prompts.js';
 import {
   AGENT_REPORT_PREVIEW_CHARS,
-  countLineChanges,
   formatAgentResult,
   mapStopReasonToAgentStatus,
-  type AgentCommandConflict,
-  type AgentCommandRecord,
   type AgentFileChange,
   type AgentLeaseReject,
   type AgentStatus,
@@ -55,8 +52,6 @@ import {
 } from './agent-result.js';
 import {
   agentMessagesPath,
-  agentOwnerExited,
-  listAgentMetas,
   loadAgentMeta,
   toAgentView,
   agentsDirFor,
@@ -65,7 +60,7 @@ import {
   saveAgentMeta,
   type AgentMetaRecord,
 } from './agent-store.js';
-import { AgentRecordingToolExecutor, type AgentToolRecorder } from './agent-tool-executors.js';
+import { AgentRecordingToolExecutor } from './agent-tool-executors.js';
 import { TeamBoard, teamTool, type TeamNote } from './team-board.js';
 import { agentConfig, resolveAgentLimits } from './agent-config.js';
 import {
@@ -82,9 +77,7 @@ import {
 import { parseCheckAgentInput, parseTaskToolInput } from './task-tool.js';
 import {
   WriteLeaseRegistry,
-  formatCommandLeaseViolationMessage,
   formatLeaseRejectMessage,
-  type WriteLeaseHolder,
 } from './write-lease.js';
 
 export interface AgentSource {
@@ -173,78 +166,20 @@ const FORWARDED_EVENT_TYPES = new Set<HarnessStepEvent['type']>([
   'stream_retry_discard',
 ]);
 
-const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'append_file', 'patch_file', 'batch_edit_file']);
-
-class Semaphore {
-  private active = 0;
-  private readonly waiters: Array<() => void> = [];
-
-  constructor(private readonly limit: number) {}
-
-  acquire(signal: AbortSignal): Promise<boolean> {
-    if (signal.aborted) return Promise.resolve(false);
-    if (this.active < this.limit) {
-      this.active++;
-      return Promise.resolve(true);
-    }
-    return new Promise(resolve => {
-      const onAbort = () => {
-        const idx = this.waiters.indexOf(grant);
-        if (idx >= 0) this.waiters.splice(idx, 1);
-        resolve(false);
-      };
-      const grant = () => {
-        signal.removeEventListener('abort', onAbort);
-        this.active++;
-        resolve(true);
-      };
-      this.waiters.push(grant);
-      signal.addEventListener('abort', onAbort, { once: true });
-    });
-  }
-
-  release(): void {
-    this.active = Math.max(0, this.active - 1);
-    const next = this.waiters.shift();
-    next?.();
-  }
-}
-
-interface CommandTracking {
-  toolCallId: string;
-  command: string;
-  startedAt: number;
-  classification?: RunCommandResultClassification;
-  /** 命令结束（含其自身改动）时的全局写序号 */
-  writeSeq: number;
-  /** 命令开始前其它 Agent 租约文件的内容（null = 不存在） */
-  foreignLeases: Array<{ absPath: string; content: string | null }>;
-}
-
-interface AgentRun {
+interface AgentRun extends TrackedAgent {
   board: TeamBoard;
   resumedFrom?: string;
   handoff?: string;
   undelivered?: TeamNote[];
-  agentId: string;
   type: AgentTypeDefinition;
   prompt: string;
   parentToolCallId: string;
-  view: AgentView;
   controller: AbortController;
   abortReason?: 'timeout' | 'cancelled';
-  /** 首次写入前的原始内容（null = 原本不存在） */
-  originals: Map<string, string | null>;
-  /** 本 Agent 写过的相对路径 → 是否由命令发现 */
-  touched: Map<string, { viaCommand: boolean }>;
-  fileStats: Map<string, { additions: number; deletions: number; created: boolean; deleted: boolean }>;
-  commands: Map<string, CommandTracking>;
   leaseRejects: AgentLeaseReject[];
-  conflicts: AgentCommandConflict[];
   streamTail: string;
   lastUpdateAt: number;
   updateTimer?: ReturnType<typeof setTimeout>;
-  workspaceRoot: string;
   /** run_in_background：不阻塞 task，结果经后台注册表异步交付 */
   background: boolean;
   metaWrite?: Promise<void>;
@@ -286,65 +221,20 @@ function lastNonEmptyLine(text: string, max = 160): string {
   return last.length > max ? `${last.slice(0, max - 1)}…` : last;
 }
 
-async function readFileOrNull(absPath: string): Promise<string | null> {
-  try {
-    return await fs.readFile(absPath, 'utf-8');
-  } catch {
-    return null;
-  }
-}
-
-function isTerminalClassification(c: RunCommandResultClassification | undefined): boolean {
-  return c?.kind === 'foreground' || c?.kind === 'background_completed' || c?.kind === 'background_failed';
-}
-
-function commandRecordFrom(tracking: CommandTracking): AgentCommandRecord | null {
-  const c = tracking.classification;
-  if (!c) return null;
-  if (c.kind === 'background_start' || c.kind === 'background_running') {
-    return { toolCallId: tracking.toolCallId, command: c.command, exitCode: null, success: true, pending: true };
-  }
-  if (c.kind === 'foreground') {
-    return {
-      toolCallId: tracking.toolCallId,
-      command: c.command,
-      exitCode: c.exitCode ?? (c.foregroundSuccess ? 0 : null),
-      success: c.foregroundSuccess,
-    };
-  }
-  return {
-    toolCallId: tracking.toolCallId,
-    command: c.command,
-    exitCode: c.exitCode ?? (c.kind === 'background_completed' ? 0 : null),
-    success: c.kind === 'background_completed',
-  };
-}
-
-/** 同一命令先后台启动、后 check 到终态时，只保留终态那条。 */
-function collectCommandRecords(run: AgentRun): AgentCommandRecord[] {
-  const records = [...run.commands.values()]
-    .map(commandRecordFrom)
-    .filter((r): r is AgentCommandRecord => !!r);
-  const terminalCommands = new Set(records.filter(r => !r.pending).map(r => r.command));
-  return records.filter(r => !r.pending || !terminalCommands.has(r.command));
-}
-
 export class AgentSpawner {
   readonly agentTypes: readonly AgentTypeDefinition[] = BUILTIN_AGENT_TYPES;
-  private readonly semaphore: Semaphore;
+  private readonly scheduler: AgentScheduler;
   private readonly maxPerRun: number;
   private readonly leases: WriteLeaseRegistry;
   private readonly runs = new Map<string, AgentRun>();
-  private readonly agentTerminalWaiters = new Map<string, Array<() => void>>();
   private readonly outcomes = new Map<string, PendingOutcome>();
   private readonly finishedViews = new Map<string, AgentView>();
   private readonly backgroundHub: AgentBackgroundHub;
   private readonly parentAbort = new AbortController();
   private spawnedThisRun = 0;
-  private writeSeq = 0;
+  private readonly tracking: AgentToolTracking;
 
-  private currentRoot?: string;
-  private readonly agentRoots = new Map<string, string>();
+  private readonly reports: AgentReports;
   private readonly boards = new Map<string,TeamBoard>();
 
   teamFor(root: string): TeamBoard {
@@ -368,17 +258,16 @@ export class AgentSpawner {
     }
     return result;
   }
-  private visibleInWorkspace(agentId: string): boolean {
-    const root = this.agentRoots.get(agentId);
-    return !root || !this.currentRoot || !path.relative(this.currentRoot, root);
-  }
   private readonly checkedOutcomes = new Map<string, AgentTaskOutcome[]>();
 
   constructor(private options: AgentSpawnerOptions) {
-    this.semaphore = new Semaphore(Math.max(1, options.maxConcurrent ?? agentConfig.maxConcurrent));
+    this.scheduler = new AgentScheduler(Math.max(1, options.maxConcurrent ?? agentConfig.maxConcurrent), id => this.runs.has(id));
     this.maxPerRun = Math.max(1, options.maxPerRun ?? agentConfig.maxPerRun);
     this.leases = options.leaseRegistry ?? new WriteLeaseRegistry(options.parentSessionId);
+    this.tracking = new AgentToolTracking(this.leases, this.runs, () => this.now());
     this.backgroundHub = options.backgroundHub ?? sessionAgentBackgroundHub;
+    this.reports = new AgentReports(this.backgroundHub, options.sessionsDir, options.parentSessionId,
+      () => this.options.persist !== false, () => this.now());
   }
 
   get allowBackground(): boolean {
@@ -407,38 +296,14 @@ export class AgentSpawner {
 
   /** Recover reports only. Old verification results cannot attest to the current files. */
   async restoreBackgroundResults(workspaceRoot: string): Promise<void> {
-    this.currentRoot = path.resolve(workspaceRoot);
-    if (this.options.persist === false) return;
-    const records = await listAgentMetas(this.options.sessionsDir, this.parentSessionId);
-    for (const meta of records) {
-      if ((!meta.background && !meta.interrupted && meta.status !== 'running' && meta.status !== 'queued')
-        || typeof meta.workspaceRoot !== 'string'
-        || path.relative(this.currentRoot, meta.workspaceRoot) !== ''
-        || !meta.parentToolCallId || this.runs.has(meta.agentId)) continue;
-      if (meta.status === 'running' || meta.status === 'queued') {
-        if (!agentOwnerExited(meta)) continue;
-        meta.status = 'cancelled';
-        meta.interrupted = true;
-        if (meta.worktreeRoot) meta.worktreeState = 'retained';
-        meta.finishedAt = meta.updatedAt = this.now();
-        meta.pendingOutput = `[Agent ${meta.agentId}] interrupted before completion: ${meta.description}. Inspect ${meta.worktreeRoot || meta.workspaceRoot} before resuming. Do not replay commands blindly.`;
-        await saveAgentMeta(this.options.sessionsDir, meta).catch(() => undefined);
-      }
-      this.agentRoots.set(meta.agentId, meta.workspaceRoot);
+    await this.reports.restore(workspaceRoot, id => this.runs.has(id) || this.parentAbort.signal.aborted, (meta, pending) => {
       if (!this.finishedViews.has(meta.agentId)) this.finishedViews.set(meta.agentId, toAgentView(meta));
-      if (typeof meta.pendingOutput !== 'string' || !meta.pendingOutput) continue;
-      const existing = this.backgroundHub.get(meta.agentId);
-      if (existing && (existing.sessionId !== this.parentSessionId || existing.output !== meta.pendingOutput)) continue;
-      this.backgroundHub.register({
-        agentId: meta.agentId, sessionId: this.parentSessionId, toolCallId: meta.parentToolCallId,
-        type: meta.type, description: meta.description, startedAt: meta.startedAt ?? meta.updatedAt,
-        workspaceRoot: this.currentRoot,
-      });
-      this.backgroundHub.finish(meta.agentId, meta.status, meta.pendingOutput);
-      this.outcomes.set('bg:' + meta.agentId, {
-        agentId: meta.agentId, filesChanged: meta.fileChangeDetails ?? [], evidence: [],
-      });
-    }
+      if (pending && !this.outcomes.has('bg:' + meta.agentId)) {
+        this.outcomes.set('bg:' + meta.agentId, {
+          agentId: meta.agentId, filesChanged: meta.fileChangeDetails ?? [], evidence: [],
+        });
+      }
+    });
   }
 
   isLive(agentId: string): boolean {
@@ -448,7 +313,7 @@ export class AgentSpawner {
   /** 运行中与本轮已结束的 Agent 视图（running-turn 快照用）。 */
   listViews(): AgentView[] {
     const views = [...this.finishedViews.values(), ...[...this.runs.values()].map(r => ({ ...r.view }))];
-    return views.filter(v => this.visibleInWorkspace(v.agentId)).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
+    return views.filter(v => this.reports.visible(v.agentId)).sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
   }
 
   stop(agentId: string): boolean {
@@ -487,42 +352,20 @@ export class AgentSpawner {
     this.backgroundHub.clearSession(this.options.parentSessionId);
   }
 
-  /** Avoid crowding out user context. Later reports stay pending across rounds. */
   nextBackgroundBatch(): DrainedBackgroundResult[] {
-    const batch: DrainedBackgroundResult[] = [];
-    let remaining = 24000;
-    for (const item of this.pendingBackgroundResults()) {
-      if (batch.length && (item.output.length > remaining || batch.length >= 6)) break;
-      batch.push(item);
-      remaining -= item.output.length;
-    }
-    return batch;
+    return this.reports.nextBatch();
   }
 
   pendingBackgroundResults(): DrainedBackgroundResult[] {
-    return this.backgroundHub.pendingOutputs(this.parentSessionId).filter(item => {
-      const root = this.backgroundHub.get(item.agentId)?.workspaceRoot;
-      return !root || !this.currentRoot || path.relative(this.currentRoot, root) === '';
-    });
+    return this.reports.pending();
   }
 
-  async acknowledgeBackgroundResults(delivered: readonly DrainedBackgroundResult[]): Promise<void> {
-    this.backgroundHub.acknowledgeOutputs(this.parentSessionId, delivered);
-    if (this.options.persist === false) return;
-    await Promise.all(delivered.map(async item => {
-      const meta = await loadAgentMeta(this.options.sessionsDir, this.parentSessionId, item.agentId);
-      if (!meta || meta.agentId !== item.agentId || meta.parentSessionId !== this.parentSessionId
-        || meta.parentToolCallId !== item.toolCallId || meta.pendingOutput !== item.output) return;
-      delete meta.pendingOutput;
-      await saveAgentMeta(this.options.sessionsDir, meta).catch(error => {
-        console.warn('[agents] Failed to persist delivery receipt', item.agentId, error);
-      });
-    }));
+  acknowledgeBackgroundResults(delivered: readonly DrainedBackgroundResult[]): Promise<void> {
+    return this.reports.acknowledge(delivered);
   }
 
-  /** 已结束、尚未注入主 Agent 的后台子 Agent 报告（取走即清空）。 */
   drainBackgroundResults(): DrainedBackgroundResult[] {
-    return this.backgroundHub.drainOutputs(this.options.parentSessionId);
+    return this.reports.drain();
   }
 
   /** 是否有已完成、尚未注入的后台子 Agent 报告（用于空闲时唤醒主 Agent）。 */
@@ -558,9 +401,10 @@ export class AgentSpawner {
       return { success: true, output: `Sub-agents in this session:\n${lines.join('\n')}` };
     }
 
-    if (!this.visibleInWorkspace(agentId)) return { success: false, output: '', error: 'Agent outside active workspace' };
-    if (waitMs > 0 && this.runs.has(agentId)) await this.waitForAgentTerminal(agentId, waitMs, signal);
+    if (!this.reports.visible(agentId)) return { success: false, output: '', error: 'Agent outside active workspace' };
+    if (waitMs > 0 && this.runs.has(agentId)) await this.scheduler.waitForTerminal(agentId, waitMs, signal);
     if (signal?.aborted) return { success: false, output: '', error: 'Agent wait cancelled' };
+    if (!this.reports.visible(agentId)) return { success: false, output: '', error: 'Agent outside active workspace' };
 
     const run = this.runs.get(agentId);
     const view = run ? { ...run.view } : this.finishedViews.get(agentId);
@@ -591,6 +435,7 @@ export class AgentSpawner {
     }
     const saved = !pending && this.options.persist !== false
       ? await loadAgentMeta(this.options.sessionsDir, this.parentSessionId, agentId) : null;
+    if (!this.reports.visible(agentId)) return { success: false, output: '', error: 'Agent outside active workspace' };
     const full = pending?.output ?? (saved?.report && saved.parentSessionId === this.parentSessionId
       && saved.agentId === agentId ? `[Agent ${agentId}] status=${view.status}\n${saved.report.slice(0, 12000)}` : undefined);
     return {
@@ -603,39 +448,6 @@ export class AgentSpawner {
     const results = this.checkedOutcomes.get(toolCallId) ?? [];
     this.checkedOutcomes.delete(toolCallId);
     return results;
-  }
-
-  private waitForAgentTerminal(agentId: string, waitMs: number, signal?: AbortSignal): Promise<void> {
-    if (!this.runs.has(agentId)) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      let settled = false;
-      const finish = () => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', finish);
-        const current = this.agentTerminalWaiters.get(agentId);
-        if (current) {
-          const index = current.indexOf(finish);
-          if (index >= 0) current.splice(index, 1);
-          if (current.length === 0) this.agentTerminalWaiters.delete(agentId);
-        }
-        resolve();
-      };
-      const waiters = this.agentTerminalWaiters.get(agentId) ?? [];
-      waiters.push(finish);
-      this.agentTerminalWaiters.set(agentId, waiters);
-      const timer = setTimeout(finish, waitMs);
-      signal?.addEventListener('abort', finish, { once: true });
-      if (signal?.aborted || !this.runs.has(agentId)) finish();
-    });
-  }
-
-  private notifyAgentTerminal(agentId: string): void {
-    const waiters = this.agentTerminalWaiters.get(agentId);
-    if (!waiters?.length) return;
-    this.agentTerminalWaiters.delete(agentId);
-    for (const wake of [...waiters]) wake();
   }
 
   private finishedOutput(agentId: string, view: AgentView): string {
@@ -655,14 +467,14 @@ export class AgentSpawner {
       agentId: pending.agentId,
       filesChanged: pending.filesChanged,
       freshEvidence: pending.evidence
-        .filter(e => e.writeSeq === this.writeSeq)
+        .filter(e => e.writeSeq === this.tracking.revision)
         .map(({ toolCallId, classification }) => ({ toolCallId, classification })),
     };
   }
 
   /** Background writers may still hold a file when the parent starts its next tool batch. */
   async runParentTool(root: string, call: ToolCall, execute: () => Promise<ToolResult>): Promise<ToolResult> {
-    return runWithParentLeases(this.leases, root, call, execute, () => this.writeSeq++);
+    return runWithParentLeases(this.leases, root, call, execute, () => this.tracking.noteWrite());
   }
 
   async runTask(toolCall: ToolCall, parent: AgentParentContext): Promise<ToolResult> {
@@ -739,7 +551,7 @@ export class AgentSpawner {
     };
     this.runs.set(agentId, run);
     run.board.join(agentId,run.view.description);
-    this.agentRoots.set(agentId, run.parentRoot);
+    this.reports.register(agentId, run.parentRoot);
     run.view.background = run.background;
 
     // 前台子 Agent 随父回合中止；后台子 Agent 跨轮存活，只在 spawner 生命周期结束时中止。
@@ -776,7 +588,7 @@ export class AgentSpawner {
     const settle = async (): Promise<ToolResult> => {
       let acquired = false;
       try {
-        acquired = await this.semaphore.acquire(run.controller.signal);
+        acquired = await this.scheduler.acquire(run.controller.signal);
         if (!acquired) {
           return await this.finish(run, taskParent, {
             status: 'cancelled',
@@ -815,14 +627,14 @@ export class AgentSpawner {
           rounds: run.view.rounds, toolCalls: run.view.toolCalls, tokens: run.view.tokens, messages: [],
         });
       } finally {
-        if (acquired) this.semaphore.release();
+        if (acquired) this.scheduler.release();
         stopSignal.removeEventListener('abort', onStop);
         this.parentAbort.signal.removeEventListener('abort', onLifetimeAbort);
         this.leases.releaseAgent(agentId);
         if (run.updateTimer) clearTimeout(run.updateTimer);
         run.board.leave(agentId);
         this.runs.delete(agentId);
-        this.notifyAgentTerminal(agentId);
+        this.scheduler.notifyTerminal(agentId);
       }
     };
 
@@ -857,7 +669,7 @@ export class AgentSpawner {
       tokenBudget: parent.config.loop.tokenBudget,
     });
     const childConfig = this.buildChildConfig(run, parent, limits);
-    const executor = new AgentRecordingToolExecutor(parent.toolExecutor, this.createRecorder(run),
+    const executor = new AgentRecordingToolExecutor(parent.toolExecutor, this.tracking.createRecorder(run),
       call => this.coordinate(run.parentRoot,run.agentId,call));
     const harness = run.options.harnessFactory(childConfig, executor);
     harness.getStopHookManager().register(async (messages, lastContent) =>
@@ -986,12 +798,6 @@ export class AgentSpawner {
 
   // ─── 写租约 / 只读 / git 限制 ───
 
-  private writeTargets(run: AgentRun, toolCall: ToolCall): string[] {
-    if (!FILE_WRITE_TOOLS.has(toolCall.name) && toolCall.name !== 'fs_operation') return [];
-    return collectSessionTouchedPaths(toolCall.name, toolCall.arguments)
-      .map(p => normalizeWorkRelPath(run.workspaceRoot, p));
-  }
-
   private createScope(run: AgentRun): AgentToolScope {
     return {
       agentId: run.agentId,
@@ -1013,7 +819,7 @@ export class AgentSpawner {
             };
           }
         }
-        const targets = this.writeTargets(run, toolCall);
+        const targets = this.tracking.writeTargets(run, toolCall);
         if (run.worktree && targets.some(file => !run.worktree!.paths.includes(file))) {
           return { reason: 'sub_agent_write_scope', message: 'Write target outside assigned write_paths.' };
         }
@@ -1049,177 +855,8 @@ export class AgentSpawner {
         }
         return null;
       },
-      onCommandWorkspaceChange: (toolCall, diff) => this.onCommandWorkspaceChange(run, toolCall, diff),
+      onCommandWorkspaceChange: (toolCall, diff) => this.tracking.onCommandWorkspaceChange(run, toolCall, diff),
     };
-  }
-
-  private onCommandWorkspaceChange(
-    run: AgentRun,
-    toolCall: ToolCall,
-    diff: { created: string[]; changed: string[]; deleted: string[]; bulkCreatedSkipped?: number },
-  ): void {
-    const tracking = run.commands.get(toolCall.id);
-    const startedAt = tracking?.startedAt ?? this.now();
-    const command = tracking?.command ?? String(toolCall.arguments?.command ?? toolCall.name);
-    let ownMutation = (diff.bulkCreatedSkipped ?? 0) > 0;
-    const all = [
-      ...diff.created.map(p => ({ p, kind: 'created' as const })),
-      ...diff.changed.map(p => ({ p, kind: 'changed' as const })),
-      ...diff.deleted.map(p => ({ p, kind: 'deleted' as const })),
-    ];
-    for (const { p, kind } of all) {
-      const rel = normalizeWorkRelPath(run.workspaceRoot, p);
-      const holder = this.leases.holderOf(run.workspaceRoot, rel);
-      if (holder && holder.agentId !== run.agentId) {
-        // 持有者在命令开始前就写过：命令改了别人正在改的文件。
-        // 持有者在命令运行期间写入：那是对方自己的改动，不算本命令的。
-        if (holder.lastWriteAt < startedAt) {
-          const conflict = { path: rel, command, otherAgentId: holder.agentId, otherDescription: holder.description };
-          run.conflicts.push(conflict);
-          const other = this.runs.get(holder.agentId);
-          other?.conflicts.push({
-            path: rel,
-            command,
-            otherAgentId: run.agentId,
-            otherDescription: run.view.description,
-          });
-        }
-        continue;
-      }
-      ownMutation = true;
-      if (kind === 'changed') continue;
-      if (!run.touched.has(rel)) run.touched.set(rel, { viaCommand: true });
-      if (!run.originals.has(rel) && kind === 'created') run.originals.set(rel, null);
-      if (kind === 'deleted' && !run.fileStats.has(rel)) {
-        run.fileStats.set(rel, { additions: 0, deletions: 0, created: false, deleted: true });
-      }
-      if (kind === 'created') void this.refreshFileStat(run, rel);
-    }
-    if (ownMutation) {
-      this.writeSeq++;
-      if (tracking) tracking.writeSeq = this.writeSeq;
-    }
-  }
-
-  // ─── 工具记录 ───
-
-  private createRecorder(run: AgentRun): AgentToolRecorder {
-    return {
-      beforeTool: async (toolCall) => {
-        if (toolCall.name === 'run_command' || toolCall.name === 'shell_exec') {
-          const args = toolCall.arguments ?? {};
-          const foreignLeases = await Promise.all(
-            this.leases.leasesHeldByOthers(run.agentId, run.workspaceRoot).map(async ({ absPath }) => ({
-              absPath,
-              content: await readFileOrNull(absPath),
-            })),
-          );
-          run.commands.set(toolCall.id, {
-            toolCallId: toolCall.id,
-            command: String(args.command ?? args.cmd ?? args.action ?? ''),
-            startedAt: this.now(),
-            writeSeq: this.writeSeq,
-            foreignLeases,
-          });
-        }
-        for (const rel of this.writeTargets(run, toolCall)) {
-          if (!run.originals.has(rel)) {
-            run.originals.set(rel, await readFileOrNull(path.resolve(run.workspaceRoot, rel)));
-          }
-        }
-      },
-      afterTool: async (toolCall, result) => {
-        if (toolCall.name === 'run_command' || toolCall.name === 'shell_exec') {
-          const tracking = run.commands.get(toolCall.id);
-          const violations = tracking ? await this.commandLeaseViolations(run, tracking) : [];
-          if (toolCall.name === 'run_command') {
-            const output = result.success ? result.output : `${result.error ?? ''}\n${result.output}`;
-            const classification = classifyRunCommandResult(toolCall.arguments, output, result.success);
-            if (tracking && classification) {
-              tracking.classification = classification;
-              tracking.writeSeq = this.writeSeq;
-            } else if (tracking) {
-              run.commands.delete(toolCall.id);
-            }
-            run.view.commands = collectCommandRecords(run).map(c => ({ command: c.command, exitCode: c.exitCode }));
-          }
-          if (violations.length === 0) return;
-          const message = formatCommandLeaseViolationMessage(violations);
-          return { ...result, success: false, error: result.error ? `${message}\n${result.error}` : message };
-        }
-        if (!result.success) return;
-        const targets = this.writeTargets(run, toolCall);
-        if (targets.length === 0) return;
-        const now = this.now();
-        this.writeSeq++;
-        for (const rel of targets) {
-          if (!run.touched.has(rel)) run.touched.set(rel, { viaCommand: false });
-          this.leases.acquire(run.workspaceRoot, rel, { agentId: run.agentId, description: run.view.description }, now);
-          void this.refreshFileStat(run, rel);
-        }
-      },
-    };
-  }
-
-  /** 命令改动了其它 Agent 在命令开始前就已写过的租约文件。 */
-  private async commandLeaseViolations(
-    run: AgentRun,
-    tracking: CommandTracking,
-  ): Promise<Array<{ path: string; holder: WriteLeaseHolder }>> {
-    const out: Array<{ path: string; holder: WriteLeaseHolder }> = [];
-    for (const snap of tracking.foreignLeases) {
-      const holder = this.leases.holderOf(run.workspaceRoot, snap.absPath);
-      // 租约已释放，或持有者在命令运行期间自己写入：不算本命令的改动
-      if (!holder || holder.agentId === run.agentId || holder.lastWriteAt >= tracking.startedAt) continue;
-      if (await readFileOrNull(snap.absPath) === snap.content) continue;
-      out.push({ path: normalizeWorkRelPath(run.workspaceRoot, snap.absPath), holder });
-    }
-    return out;
-  }
-
-  private async refreshFileStat(run: AgentRun, rel: string): Promise<void> {
-    const original = run.originals.get(rel) ?? null;
-    const current = await readFileOrNull(path.resolve(run.workspaceRoot, rel));
-    const { additions, deletions } = countLineChanges(original, current);
-    run.fileStats.set(rel, {
-      additions,
-      deletions,
-      created: original === null && current !== null,
-      deleted: original !== null && current === null,
-    });
-    run.view.filesChanged = this.liveFileList(run);
-  }
-
-  private liveFileList(run: AgentRun): AgentView['filesChanged'] {
-    return [...run.fileStats.entries()]
-      .filter(([rel, s]) => run.touched.has(rel) && (s.additions > 0 || s.deletions > 0 || s.created || s.deleted))
-      .map(([rel, s]) => ({ path: rel, additions: s.additions, deletions: s.deletions }));
-  }
-
-  private async finalFileChanges(run: AgentRun): Promise<AgentFileChange[]> {
-    const out: AgentFileChange[] = [];
-    for (const [rel, meta] of run.touched) {
-      const original = run.originals.has(rel) ? run.originals.get(rel)! : undefined;
-      const current = await readFileOrNull(path.resolve(run.workspaceRoot, rel));
-      if (original === undefined) {
-        // 命令删掉的已有文件：没有原始内容，只知道被删了
-        if (current === null) {
-          out.push({ path: rel, additions: 0, deletions: 0, deleted: true, ...(meta.viaCommand ? { viaCommand: true } : {}) });
-        }
-        continue;
-      }
-      if (original === current) continue;
-      const { additions, deletions } = countLineChanges(original, current);
-      out.push({
-        path: rel,
-        additions,
-        deletions,
-        ...(original === null && current !== null ? { created: true } : {}),
-        ...(original !== null && current === null ? { deleted: true } : {}),
-        ...(meta.viaCommand ? { viaCommand: true } : {}),
-      });
-    }
-    return out.sort((a, b) => a.path.localeCompare(b.path));
   }
 
   // ─── 事件 ───
@@ -1312,7 +949,7 @@ export class AgentSpawner {
       }
     }, run.controller.signal);
     if (changes.length) {
-      this.writeSeq++;
+      this.tracking.noteWrite();
       await touchSessionTouchedPaths(sessionDir, sessionId, changes.map(f => f.path), run.parentRoot)
         .catch(error => console.warn('[agents] Failed to record merged paths', error));
     }
@@ -1364,7 +1001,7 @@ export class AgentSpawner {
         report = `${data.error}\n${report}`;
       }
     } else {
-      filesChanged = await this.finalFileChanges(run);
+      filesChanged = await this.tracking.finalFileChanges(run);
     }
 
     run.view = {

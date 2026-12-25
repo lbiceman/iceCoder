@@ -1,5 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdir, mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -26,6 +26,20 @@ describe('Git review in a disposable repository', () => {
     git('commit', '-qm', 'initial');
   });
   afterEach(async () => { await rm(dir, { force: true, recursive: true, maxRetries: 5 }); });
+
+  it('distinguishes plain folders, repository subdirectories, missing workspaces and missing Git', async () => {
+    const subdir = path.join(root, 'src');
+    await mkdir(subdir);
+    await expect(reviewStatus(dir)).rejects.toMatchObject({ code: 'not_repository' });
+    await expect(reviewWorktrees(subdir)).rejects.toMatchObject({ code: 'not_root' });
+    await expect(reviewOverview(path.join(dir, 'missing'))).rejects.toMatchObject({ code: 'workspace_missing' });
+    try {
+      vi.stubEnv('ICE_GIT_EXECUTABLE', path.join(dir, 'missing-git'));
+      await expect(reviewStatus(root)).rejects.toMatchObject({ code: 'git_missing' });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
 
   it('counts a file only once when it has both staged and unstaged edits', async () => {
     const branch = git('branch','--show-current').trim();

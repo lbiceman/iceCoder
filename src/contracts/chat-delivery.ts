@@ -3,6 +3,7 @@ export const RECEIPT_WINDOW_MS = 30 * 60_000;
 export type DeliveryState = 'accepted' | 'rejected' | 'uncertain' | 'session_changed';
 export interface DeliveryKey { sessionId: string; deliveryId: string }
 export interface DeliveryAck extends DeliveryKey { state: DeliveryState }
+export interface DeliveryCheck extends DeliveryKey { type: 'delivery_check'; serverId: string }
 export interface ChatPayload {
   type: 'message';
   content: string;

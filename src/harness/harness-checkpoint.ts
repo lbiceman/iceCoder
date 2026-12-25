@@ -50,10 +50,10 @@ export async function saveTaskCheckpoint(
   stopReason?: StopReason,
   resilienceTrigger?: CheckpointSaveTrigger,
   pendingEffects?: string[],
-): Promise<void> {
-  if (!deps.checkpointManager || !runtimeState) return;
+): Promise<'saved' | 'disabled' | 'failed'> {
+  if (!deps.checkpointManager || !runtimeState) return 'disabled';
 
-  await deps.enqueueCheckpointPersist(async () => {
+  return deps.enqueueCheckpointPersist(async () => {
     try {
       const resilienceInput = resilienceOverlayInput(deps, runtimeState, stopReason, resilienceTrigger);
       const failedToolCalls = [...runtimeState.failedToolCallSignatures.entries()]
@@ -99,10 +99,13 @@ export async function saveTaskCheckpoint(
           ? (project) => deps.checkpointEngine!.overlayOnto(project, resilienceInput)
           : undefined,
       );
+      return 'saved' as const;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.warn('[harness] checkpoint save failed:', message);
-      await deps.runtimeTelemetry?.recordFailure({ source: 'checkpoint_save', message });
+      // Telemetry often shares the failed disk. Preserve the original failure.
+      await deps.runtimeTelemetry?.recordFailure({ source: 'checkpoint_save', message }).catch(() => {});
+      return 'failed' as const;
     }
   });
 }

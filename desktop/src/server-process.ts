@@ -43,16 +43,14 @@ function logStartupTiming(phase: string, startedAt: number): void {
  * Electron 主进程（用户双击启动）继承完整用户 PATH，因此能找到装在
  * 非标准位置（如 D:\tools\node16）的 Node，再转发给 server 子进程。
  */
-function locateNodeDir(basePath: string | undefined): string | null {
+function locateNodeDir(dirs: string[]): string | null {
   const candidates = process.platform === 'win32'
     ? ['node.exe', 'npx.cmd', 'npx.exe']
     : ['node', 'npx'];
-  for (const dir of (basePath ?? '').split(PATH_SEP)) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
+  for (const dir of dirs) {
     for (const name of candidates) {
       try {
-        if (fs.existsSync(path.join(trimmed, name))) return trimmed;
+        if (fs.existsSync(path.join(dir, name))) return dir;
       } catch {
         /* ignore */
       }
@@ -61,10 +59,18 @@ function locateNodeDir(basePath: string | undefined): string | null {
   return null;
 }
 
-function buildEnv(opts: ServerProcessOptions, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function buildServerEnv(opts: ServerProcessOptions): NodeJS.ProcessEnv {
+  const base = { ...(opts.env ?? process.env) };
   const useElectronNode = opts.electronRunAsNode !== false;
   const pathExtras: string[] = [];
   if (process.platform === 'win32') {
+    // 展开 process.env 后普通对象不再忽略大小写。只传一个 PATH，
+    // 否则 Node 在生成 Windows 环境块时可能丢掉原来的 Path。
+    for (const key of Object.keys(base)) {
+      if (key === 'PATH' || key.toUpperCase() !== 'PATH') continue;
+      base.PATH ??= base[key];
+      delete base[key];
+    }
     const systemRoot = (base.SystemRoot || base.windir || 'C:\\Windows').trim();
     const localAppData = base.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
     const appData = base.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
@@ -80,14 +86,16 @@ function buildEnv(opts: ServerProcessOptions, base: NodeJS.ProcessEnv): NodeJS.P
     );
   }
   // 定位真实 node 目录（含非标准安装位置），置顶并显式转发给 MCP 子进程使用。
-  const nodeDir = locateNodeDir(base.PATH);
+  const inherited = (base.PATH ?? '').split(PATH_SEP).map(dir => {
+    const value = dir.trim();
+    return process.platform === 'win32' ? value.replace(/^"(.*)"$/, '$1') : value;
+  }).filter(Boolean);
+  const nodeDir = locateNodeDir(inherited);
   const mergedPath = [
     ...(nodeDir ? [nodeDir] : []),
     ...pathExtras,
-    ...(base.PATH ?? '').split(PATH_SEP),
-  ]
-    .map((p) => p.trim())
-    .filter(Boolean);
+    ...inherited,
+  ];
   const uniquePath = [...new Set(mergedPath)].join(PATH_SEP);
 
   return {
@@ -137,7 +145,7 @@ export async function startServerProcess(
   const entry = path.join(serverRoot, 'dist', 'index.js');
   const useElectronNode = opts.electronRunAsNode !== false;
   const bin = useElectronNode ? process.execPath : (opts.nodeBin || 'node');
-  const env = buildEnv(opts, opts.env || process.env);
+  const env = buildServerEnv(opts);
 
   const child = spawn(bin, [entry], {
     cwd: opts.cwd,

@@ -854,6 +854,22 @@ describe('后台子 Agent', () => {
     await vi.waitFor(() => expect(spawner.hasLiveBackgrounds()).toBe(false));
   });
 
+  it('keeps inactive workspace reports even when draining or acknowledging a stale batch', async () => {
+    const hub = new AgentBackgroundHub();
+    const spawner = withHub(hub, realHarnessFactory());
+    for (const [agentId, workspaceRoot] of [['one', root], ['two', tmp]]) {
+      hub.register({ sessionId: 'p', agentId, workspaceRoot, toolCallId: 'same', startedAt: 1, type: 'general', description: 'test' });
+      hub.finish(agentId, 'completed', 'report');
+    }
+    await spawner.restoreBackgroundResults(root);
+    const stale = spawner.nextBackgroundBatch();
+    await spawner.restoreBackgroundResults(tmp);
+    await spawner.acknowledgeBackgroundResults(stale);
+    expect(spawner.drainBackgroundResults().map(item => item.agentId)).toEqual(['two']);
+    await spawner.restoreBackgroundResults(root);
+    expect(spawner.drainBackgroundResults().map(item => item.agentId)).toEqual(['one']);
+  });
+
   it('bounds background batches without losing reports or acknowledging later ones', async () => {
     const hub = new AgentBackgroundHub();
     const spawner = withHub(hub, realHarnessFactory());
@@ -889,6 +905,8 @@ describe('后台子 Agent', () => {
     await spawner.restoreBackgroundResults(tmp);
     expect(spawner.listViews()).toEqual([]);
     expect(spawner.pendingBackgroundResults()).toEqual([]);
+    expect(spawner.drainBackgroundResults()).toEqual([]);
+    expect(hub.pendingOutputs('rebinding')).toHaveLength(2);
     await spawner.restoreBackgroundResults(root);
     expect(spawner.listViews()).toHaveLength(2);
   });

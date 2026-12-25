@@ -88,8 +88,8 @@ export function augmentPathForShellSpawn(basePath: string | undefined): string {
   const merged = [
     ...standardWindowsPathDirs(),
     ...standardWindowsNodeDirs(),
-    ...standardWindowsUserToolDirs(),
     ...current.split(PATH_SEP),
+    ...standardWindowsUserToolDirs(),
   ].map((p) => p.trim()).filter(Boolean);
 
   return [...new Set(merged)].join(PATH_SEP);
@@ -126,7 +126,7 @@ export function resolveShellExecutable(): string {
  * `System32\WindowsPowerShell` 目录会被裸名 `powershell` 命中，
  * 结果 spawn 一个目录 → ENOENT，进程树清理静默失效。
  */
-function isExecutableFile(candidate: string): boolean {
+export function isExecutableFile(candidate: string): boolean {
   try {
     return statSync(candidate).isFile();
   } catch {

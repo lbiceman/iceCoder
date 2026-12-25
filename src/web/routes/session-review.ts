@@ -4,7 +4,7 @@ import { resolveEffectiveWorkspaceRoot } from '../../harness/session-workspace-s
 import { lastRequestBudget } from '../../harness/request-budget-snapshot.js';
 import { contextInsights } from '../context-insights.js';
 import { inspectCode } from '../../tools/builtin/code-intelligence.js';
-import { changeReview, compareReview, reviewDiff, reviewOverview, reviewStatus, reviewWorktrees } from '../../tools/builtin/git-review.js';
+import { changeReview, compareReview, GitWorkspaceError, reviewDiff, reviewOverview, reviewStatus, reviewWorktrees } from '../../tools/builtin/git-review.js';
 import { createDraft, readDelivery } from '../../tools/builtin/github-delivery.js';
 import { isSessionRuntimeBusy } from '../session-runtime-busy.js';
 
@@ -59,11 +59,12 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
         : await reviewStatus(workspaceRoot));
     } catch (err) {
       // A plain folder is a valid home workspace, even without a Git overview.
-      if (req.query.view === 'overview' && /not a git repository|请打开 Git 仓库的根目录/i.test((err as Error).message)) {
+      const code = err instanceof GitWorkspaceError ? err.code : undefined;
+      if (req.query.view === 'overview' && (code === 'not_repository' || code === 'not_root')) {
         res.json({ available: false });
         return;
       }
-      res.status(409).json({ error: (err as Error).message });
+      res.status(409).json({ error: (err as Error).message, code });
     }
   }).post(async (req, res) => {
     const id = String(req.params.id);

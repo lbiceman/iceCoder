@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 /**
  * 最小 DOM，只覆盖卡片模块实际用到的查询和事件。
@@ -325,6 +325,32 @@ function view(partial: Record<string, unknown>) {
 }
 
 describe('子 Agent 卡片', () => {
+  it('摘要忽略切出前的请求回包，保留拉取期间的实时进度', async () => {
+    ChatAgentCards.reset();
+    const original = globalThis.fetch;
+    const pending: Array<(response: Response) => void> = [];
+    globalThis.fetch = () => new Promise<Response>(resolve => pending.push(resolve));
+    vi.useFakeTimers();
+    try {
+      ChatAgentCards.refreshSummary();
+      await vi.advanceTimersByTimeAsync(1);
+      ChatAgentCards.reset();
+      ChatAgentCards.refreshSummary();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(pending).toHaveLength(2);
+      ChatAgentCards.applyView(view({ status: 'completed' }));
+      pending[0](Response.json({ agents: [view({ agentId: 'stale' })] }));
+      pending[1](Response.json({ agents: [view({}), view({ agentId: 'other' })] }));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ChatAgentCards.summary().map(agent => [agent.id, agent.state]))
+        .toEqual([['other', 'running'], ['a1', 'completed']]);
+    } finally {
+      ChatAgentCards.reset();
+      globalThis.fetch = original;
+      vi.useRealTimers();
+    }
+  });
+
   it('运行中展示最近 5 条轨迹、计时和当前一句', async () => {
     ChatAgentCards.reset();
     toolBlock('tcA', '[general] 修复支付超时重试');

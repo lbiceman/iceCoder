@@ -8,9 +8,8 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import path from 'node:path';
-import { augmentPathForShellSpawn, standardWindowsUserToolDirs } from '../shell-spawn-env.js';
+import { augmentPathForShellSpawn, isExecutableFile } from '../shell-spawn-env.js';
 import type { RegisteredTool, ToolResult } from '../types.js';
 
 /** 命令执行超时 */
@@ -53,43 +52,28 @@ export class GitArgParseError extends Error {
   }
 }
 
-let cachedGitExecutable: string | undefined;
+let cachedGit: { searchPath: string; executable: string } | undefined;
 
 /**
  * 解析 git 可执行文件。
  * Windows 上优先 git.exe。execFile 不能启动 git.cmd，否则会退回 shell。
  */
 export function resolveGitExecutable(): string {
-  if (cachedGitExecutable) return cachedGitExecutable;
-
-  // 允许覆盖：git 装在非标准目录（如 D:\\tools\\git）时靠它指定
   const override = process.env.ICE_GIT_EXECUTABLE?.trim();
-  if (override) {
-    cachedGitExecutable = override;
-    return cachedGitExecutable;
-  }
+  if (override) return override;
+  if (process.platform !== 'win32') return 'git';
 
-  if (process.platform !== 'win32') {
-    cachedGitExecutable = 'git';
-    return cachedGitExecutable;
+  const searchPath = process.env.PATH ?? '';
+  if (cachedGit?.searchPath === searchPath) return cachedGit.executable;
+  for (const dir of augmentPathForShellSpawn(searchPath).split(';')) {
+    const location = dir.trim().replace(/^"(.*)"$/, '$1');
+    if (!path.isAbsolute(location)) continue;
+    const candidate = path.join(location, 'git.exe');
+    if (!isExecutableFile(candidate)) continue;
+    cachedGit = { searchPath, executable: candidate };
+    return candidate;
   }
-
-  const dirs = [
-    ...augmentPathForShellSpawn(process.env.PATH).split(';'),
-    ...standardWindowsUserToolDirs(),
-  ];
-  for (const dir of dirs) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
-    const candidate = path.join(trimmed, 'git.exe');
-    if (existsSync(candidate)) {
-      cachedGitExecutable = candidate;
-      return candidate;
-    }
-  }
-
-  cachedGitExecutable = 'git';
-  return cachedGitExecutable;
+  return 'git';
 }
 
 /**

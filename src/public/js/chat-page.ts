@@ -1,6 +1,7 @@
 // @ts-nocheck
 import { t } from './i18n.ts';
 import { reuseComposerContent } from './models/composer-content.ts';
+import { createWorkspaceSwitch } from './views/workspace-switch.ts';
 /**
  * 聊天页面主模块（重构后）
  * 职责：DOM 渲染、事件绑定、模块协调
@@ -2397,9 +2398,6 @@ export const ChatPage = (() => {
     container.innerHTML =
       '<div class="chat-page">' +
         '<div class="chat-main">' +
-        '<button type="button" class="workspace-expand" data-workspace-tool="toggle" aria-expanded="false" title="' + t('chat.workbench') + '" aria-label="' + t('chat.workbench') + '">' +
-          '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M15 4v16M10 9l-3 3 3 3"/></svg>' +
-        '</button>' +
         '<div class="chat-messages" id="chat-messages"><div class="chat-messages-anchor" id="chat-anchor"></div></div>' +
         '<div class="session-pet-indicator" id="agent-status-bar">' +
           '<div class="pet-bubble" id="pet-bubble" role="status" aria-live="polite"></div>' +
@@ -2477,6 +2475,7 @@ export const ChatPage = (() => {
 
     if (window.AppIcon) window.AppIcon.hydrate(container);
 
+    container.querySelector('.chat-main').prepend(createWorkspaceSwitch('closed').group);
     // 缓存 DOM
     elMessages = container.querySelector('#chat-messages');
     elAnchor = container.querySelector('#chat-anchor');

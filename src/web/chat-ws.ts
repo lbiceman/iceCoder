@@ -122,7 +122,9 @@ export function purgeSessionRuntimeCaches(sessionId: string): void {
   try { disposeBackgroundTaskManagerForSession(sessionId); } catch { /* ignore */ }
   unwireBgTasksDiskSync(sessionId);
   void clearSessionBgTasks(SESSIONS_DIR, sessionId).catch(() => {});
-  try { void getTaskQueueManager(SESSIONS_DIR).clearSession(sessionId); } catch { /* ignore */ }
+  void getTaskQueueManager(SESSIONS_DIR).clearSession(sessionId).catch(err => {
+    console.warn('[chat-ws] Failed to clear session queue', sessionId, err);
+  });
   clearPendingNotesForSession(sessionId);
   releaseProjectCheckpointWriteState(SESSIONS_DIR, sessionId);
   bumpSessionContextWriteEpoch(sessionId);
@@ -230,7 +232,7 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
         unsubscribeWsFromAll(ws);
       });
 
-      const features = { executionPlan: true, deliveryServerId,
+      const features = { executionPlan: true, deliveryServerId, deliveryCheck: true,
         ...(resume && !canResume ? { resumeUnavailable:true } : {}) };
       const sid = getSubscribedSessionId(ws) || subscribeSid;
       const runningTurn = snapshotRunningTurn(sid);

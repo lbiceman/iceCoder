@@ -1,7 +1,7 @@
 /* 收起右侧工作区后恢复执行面板原有状态。 */
 @media (max-width: 959px) {
   html[data-shell="desktop"] body.etl-panel-open .page-container { padding-right: 0; }
-  html[data-shell="desktop"] body > .etl-panel.etl-panel--open { visibility: hidden; pointer-events: none; }
+  html[data-shell="desktop"] body:not(.summary-requested) > .etl-panel.etl-panel--open { visibility: hidden; pointer-events: none; }
 }
 body.preview-open:is([data-page="chat"], [data-page="work"], [data-page="workChat"]) > :is(.etl-panel, .etl-mbar, .etl-msheet, .etl-mbackdrop) {
   visibility: hidden;
@@ -16,11 +16,21 @@ body.preview-open[data-page="chat"]:has(.app-preview:not(.is-full)) .app-main {
 }
 body.preview-open[data-page="chat"] .chat-messages.has-welcome { padding-inline: 26px; }
 /* Anchor to the chat pane so the window caption and session bar stay clear. */
-.workspace-expand {
+.chat-main > .workspace-switch {
   position: absolute;
   top: 8px;
   right: 10px;
   z-index: 30;
+  background: var(--surface-page);
+  border-radius: 8px;
+}
+.workspace-switch {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+}
+.workspace-switch > button {
   display: grid;
   place-items: center;
   width: 32px;
@@ -28,16 +38,17 @@ body.preview-open[data-page="chat"] .chat-messages.has-welcome { padding-inline:
   padding: 0;
   border: 0;
   border-radius: 8px;
-  background: var(--surface-page);
+  background: transparent;
   color: var(--text-secondary);
   cursor: pointer;
 }
-.workspace-expand:hover { background: var(--bg-hover); color: var(--text-primary); }
-.workspace-expand:focus-visible, .workspace-collapse:focus-visible {
+.workspace-switch > button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.workspace-switch > button[aria-expanded="true"] { background: var(--bg-active); color: var(--text-primary); }
+.workspace-switch > button:focus-visible {
   outline: 2px solid var(--focus-ring-color, var(--accent));
   outline-offset: 1px;
 }
-.workspace-expand svg, .workspace-tools .workspace-collapse svg {
+.workspace-switch svg {
   width: 19px;
   height: 19px;
   fill: none;
@@ -46,24 +57,29 @@ body.preview-open[data-page="chat"] .chat-messages.has-welcome { padding-inline:
   stroke-linejoin: round;
   stroke-linecap: round;
 }
-body.preview-open .workspace-expand { display: none; }
+body.summary-disabled .summary-toggle,
+body.preview-open .chat-main > .workspace-switch,
+body.etl-msheet-open .chat-main > .workspace-switch,
+body.etl-panel-open.summary-requested .chat-main > .workspace-switch { display: none; }
+@media (min-width: 960px) {
+  body.etl-panel-open:not(:has(.chat-messages.has-welcome)) .chat-main > .workspace-switch { display: none; }
+}
 @media (max-width: 768px) {
-  [data-shell="desktop"] .workspace-expand {
+  [data-shell="desktop"] .chat-main > .workspace-switch {
     position: fixed;
     top: calc(var(--window-caption-height) + 4px);
     background: var(--surface-sidebar);
   }
 }
-[data-shell="mobile"] .workspace-expand {
+[data-shell="mobile"] .chat-main > .workspace-switch {
   position: fixed;
   top: calc(4px + env(safe-area-inset-top, 0px));
   right: 12px;
-  width: 40px;
-  height: 40px;
   background: transparent;
 }
+[data-shell="mobile"] .workspace-switch > button { width: 40px; height: 40px; }
 [data-shell="mobile"] body:is([data-page="work"], [data-page="workChat"]) .mobile-top-bar-right {
-  padding-right: 42px;
+  padding-right: 84px;
 }
 @container (max-width: 460px) {
   .composer-workspace { display: none; }

@@ -29,19 +29,32 @@ export function createTabStrip() {
     picker.hidden = list.scrollWidth <= strip.clientWidth;
     list.querySelector('[aria-selected="true"]')?.parentElement?.scrollIntoView({block:'nearest', inline:'nearest'});
   }
+  // Changing a native select while switching panels can blank the entire
+  // foreground Electron window on Windows. Populate it only on interaction.
+  let menuDirty = true;
   function update() {
+    menuDirty = true;
+    showCurrent();
+  }
+  function prepareMenu() {
+    if (!menuDirty) return;
     const tabs = Array.from(list.querySelectorAll<HTMLButtonElement>('[role=tab]'));
     menu.replaceChildren(...tabs.map(tab => {
       const option = el('option', '', tab.ariaLabel);
+      option.value = tab.id;
       option.selected = tab.ariaSelected === 'true';
       return option;
     }));
-    showCurrent();
+    menuDirty = false;
   }
+  menu.onpointerdown = prepareMenu;
+  menu.onfocus = prepareMenu;
+  menu.onkeydown = prepareMenu;
   menu.onchange = () => {
-    const tab = list.querySelectorAll<HTMLButtonElement>('[role=tab]')[menu.selectedIndex];
-    tab?.focus();
-    tab?.click();
+    const tab = document.getElementById(menu.value);
+    if (!tab || !list.contains(tab)) return;
+    tab.focus();
+    tab.click();
   };
   list.addEventListener('wheel', event => {
     if (event.ctrlKey || event.deltaX || list.scrollWidth <= list.clientWidth) return;
