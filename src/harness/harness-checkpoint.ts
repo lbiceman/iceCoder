@@ -29,6 +29,7 @@ export interface CheckpointDeps {
 
 export interface CheckpointRuntimeState {
   interruptedEffects?: string[];
+  interruptedTargets?: string[];
   taskState: TaskState;
   repoContext: RepoContext;
   failedToolCallSignatures: Map<string, number>;
@@ -50,6 +51,7 @@ export async function saveTaskCheckpoint(
   stopReason?: StopReason,
   resilienceTrigger?: CheckpointSaveTrigger,
   pendingEffects?: string[],
+  pendingTargets?: string[],
 ): Promise<'saved' | 'disabled' | 'failed'> {
   if (!deps.checkpointManager || !runtimeState) return 'disabled';
 
@@ -62,6 +64,9 @@ export async function saveTaskCheckpoint(
 
       const checkpointSave: TaskCheckpointUpdate = {
         status,
+        pendingTargets: status === 'completed' ? [] : [
+          ...(pendingTargets ?? []), ...(runtimeState.interruptedTargets ?? []),
+        ],
         pendingEffects: status === 'completed' ? [] : [...new Set([
           ...(pendingEffects ?? []), ...(runtimeState.interruptedEffects ?? []),
         ])].slice(0, 20),

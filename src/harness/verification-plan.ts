@@ -184,6 +184,14 @@ export function buildVerificationPlan(
   };
 }
 
+// Only a direct, unconditional instruction opts out of automatic checks.
+// Examples, conditional clauses and a request to let the runtime do the checks do not.
+export function skipsAutomaticVerification(message: string): boolean {
+  const text = message.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
+  return /(?:^|[。！？.!?；;\n])\s*(?:please\s+)?(?:do not|don't|don’t|never)\s+(?:run|execute)\s+(?:any\s+)?(?:shell commands(?: or tests)?|tests?|checks?)(?=\s*(?:$|[.!?;\n]))/i.test(text)
+    || /(?:^|[。！？；，,\n])\s*(?:请)?(?:不要|不用|无需|禁止|别)(?:再)?(?:运行|执行|跑)?(?:任何)?(?:测试|验收命令|命令行|[Ss]hell\s*命令|命令)(?=\s*(?:$|[。！？；，,\n]))/.test(text);
+}
+
 export async function resolveVerificationPlan(
   options: ResolveVerificationPlanOptions,
 ): Promise<VerificationPlanResolution> {

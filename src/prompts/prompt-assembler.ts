@@ -80,6 +80,7 @@ ${o.projectMarkdown.trim()}`;
 export function alignPromptWithAvailableTools(
   assembled: AssembledPrompt,
   toolNames: readonly string[],
+  limits?: import('./sections.js').PromptLimits,
 ): AssembledPrompt {
   if (assembled.systemPromptSections.some(s => s.id === 'evaluation_mode')) return assembled;
   if (!toolNames.length) {
@@ -95,7 +96,7 @@ export function alignPromptWithAvailableTools(
     return assembled;
   }
 
-  const toolSection = createToolUsageSection(toolNames);
+  const toolSection = createToolUsageSection(toolNames, limits);
   const subAgentSections = toolNames.includes('task') ? [createSubAgentsSection()] : [];
   const sections = assembled.systemPromptSections
     .filter((section) => section.id !== 'tool_usage' && section.id !== 'sub_agents')

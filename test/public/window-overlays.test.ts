@@ -57,10 +57,10 @@ it.each([
       <div class="modal-overlay visible"><section class="modal-box"><div class="modal-body" style="height:1500px"></div></section></div>
       <div class="agent-drawer"><div class="agent-drawer__backdrop"></div><div class="agent-drawer__panel"></div></div>
       <div class="mobile-session-drawer is-open"><div class="mobile-session-drawer-backdrop"></div></div>
-      <div class="todo-lightbox"><button class="todo-lightbox-hit"></button></div>
+      <div class="modal-overlay visible image-preview-overlay"></div>
       <div class="etl-mbackdrop etl-mbackdrop--open"></div>`));
-    for (const selector of ['.modal-overlay', '.agent-drawer__backdrop', '.mobile-session-drawer-backdrop',
-      '.todo-lightbox-hit', '.etl-mbackdrop']) {
+    for (const selector of ['.modal-overlay:not(.image-preview-overlay)', '.agent-drawer__backdrop', '.mobile-session-drawer-backdrop',
+      '.image-preview-overlay', '.etl-mbackdrop']) {
       expect(await page.locator(selector).boundingBox(), selector).toEqual({ x: 0, y: top, width, height: height - top });
     }
     const box = await page.locator('.modal-box').boundingBox();

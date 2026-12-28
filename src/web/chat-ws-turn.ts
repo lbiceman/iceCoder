@@ -565,6 +565,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   const harnessConfig: HarnessConfig = {
     skillContext: sessionToolCtx.skillContext,
     context: await buildTurnContext({
+      modelLimits: modelMeta ?? undefined,
       assembled, tools: toolDefs, toolsDisabled: runtimeToolsDisabled,
       agent: activeUserAgent, subAgents: agentTaskEnabled,
       workspaceRoot: effectiveWorkspace, memoryDir: MEMORY_DIR,

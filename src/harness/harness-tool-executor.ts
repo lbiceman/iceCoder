@@ -1,3 +1,5 @@
+import { withSandboxGrant } from '../tools/sandbox/policy.js';
+import { planSandboxAccess } from './sandbox-access.js';
 import { awaitApproval } from './run-deadline.js';
 import type { UnifiedMessage, ToolCall, ToolDefinition } from '../llm/types.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
@@ -370,6 +372,21 @@ export async function executeToolCallsStreaming(
       continue;
     }
 
+    // A one-call exception is independent of ordinary permission preferences.
+    let access: ReturnType<typeof planSandboxAccess>;
+    try {
+      access = planSandboxAccess(tc, deps.workspaceRoot, harnessAbortSignal);
+    } catch (err) {
+      emitHarnessPolicyBlock({
+        deps, tc, iteration, baseMessage: '[Sandbox] '+(err as Error).message,
+        errorLabel: 'Sandbox access denied', policyReason: 'sandbox_access_denied',
+        messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,
+      });
+      directTotalCount++;
+      submittedIds.add(tc.id);
+      continue;
+    }
+
     // ── 权限检查：Shell mandatory confirm / Shell 文件 confirm / 显式规则 / 破坏性兜底 ──
     const shellCollabActive = deps.shellCollabActive === true;
     const isShellCommandTool = shellCollabActive && isShellCollabCommandTool(tc.name);
@@ -405,7 +422,8 @@ export async function executeToolCallsStreaming(
           continue;
         }
 
-        if (mandatory.required && mandatory.request) {
+        if (mandatory.required && mandatory.request &&
+            !(access?.request.mode === 'command' && mandatory.request.risk.category === OUTSIDE_WORKSPACE_WRITE_CATEGORY)) {
           const req = mandatory.request;
           const denialKey = shellMandatoryConfirmKey(req);
           const commandNotExecutedHint = isShellCollabCommandTool(tc.name)
@@ -571,8 +589,28 @@ export async function executeToolCallsStreaming(
       }
     }
 
+    try {
+      if (access) {
+        const confirm = deps.onConfirm;
+        const request = access.request;
+        const approved = confirm && await awaitApproval(harnessAbortSignal, () =>
+          confirm('sandbox_access', request, harnessAbortSignal));
+        if (!approved || harnessAbortSignal?.aborted) throw Error('跨目录操作未获授权，未执行。');
+      }
+    } catch (err) {
+      emitHarnessPolicyBlock({
+        deps, tc, iteration, baseMessage: '[Sandbox] '+(err as Error).message,
+        errorLabel: 'Sandbox access denied', policyReason: 'sandbox_access_denied',
+        messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,
+      });
+      directTotalCount++;
+      submittedIds.add(tc.id);
+      continue;
+    }
+
     // Harness preflight：工作区边界 / dist 读取 / missing file / shell sandbox
     const preflight = checkToolPreflight({
+      sandboxGrant: access?.grant,
       toolName: tc.name,
       args: tc.arguments,
       completionFacts,
@@ -640,7 +678,7 @@ export async function executeToolCallsStreaming(
       toolName: tc.name,
       content: toolExecutionUserHint(tc.name),
     });
-    streamingExecutor.submit(tc);
+    withSandboxGrant(access?.grant, () => streamingExecutor.submit(tc));
     submittedIds.add(tc.id);
   }
 

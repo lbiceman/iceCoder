@@ -1,7 +1,9 @@
+import { hasWindowsSandboxAccount } from './windows-setup.js';
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, lstatSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { singleProcessTestCommand } from './windows-node-test.js';
 import { WINDOWS_LAUNCHER } from './windows-launcher.js';
 import { windowsSandboxCache, within } from './policy.js';
 
@@ -46,13 +48,13 @@ function stageNode(folder: string, node: string | undefined) {
   const npm = path.join(source,'node_modules','npm');
   if (existsSync(path.join(npm,'bin','npm-cli.js'))) {
     cpSync(npm,path.join(bin,'node_modules','npm'),{recursive:true,filter:file=>!lstatSync(file).isSymbolicLink()});
-    for (const cmd of ['npm.cmd','npx.cmd']) {
+    for (const cmd of ['npm.cmd','npx.cmd','npm','npx']) {
       if (existsSync(path.join(source,cmd))) copyFileSync(path.join(source,cmd),path.join(bin,cmd));
     }
   }
 }
 
-export function windowsLaunch(root:string,cwd:string,command?:string) {
+export function windowsLaunch(root:string,cwd:string,command?:string | { probeBash:true }, extraRoots: string[] = []) {
   const cache = windowsSandboxCache();
   const node = findWindowsNode(root);
   const key = digest(WINDOWS_LAUNCHER + (node ? node + lstatSync(node).mtimeMs : 'no-node'));
@@ -63,7 +65,7 @@ export function windowsLaunch(root:string,cwd:string,command?:string) {
     const stage = mkdtempSync(path.join(cache,'build-'));
     try {
       writeFileSync(path.join(stage,'launcher.cs'), WINDOWS_LAUNCHER);
-      const r = spawnSync(compiler(),['/nologo','/target:exe','/out:sandbox.exe','launcher.cs'],{
+      const r = spawnSync(compiler(),['/nologo','/reference:System.Security.dll','/target:exe','/out:sandbox.exe','launcher.cs'],{
         cwd:stage, windowsHide:true, timeout:30000, encoding:'utf8',
         env:{SystemRoot:process.env.SystemRoot,TEMP:process.env.TEMP,TMP:process.env.TMP},
       });
@@ -73,14 +75,26 @@ export function windowsLaunch(root:string,cwd:string,command?:string) {
       catch (err) { if (!existsSync(file)) throw err; }
     } finally { rmSync(stage,{recursive:true,force:true,maxRetries:2}); }
   }
-  const id = 'icecoder.' + digest(root.toLowerCase());
-  const args = [root,cwd,id];
-  if (command !== undefined) args.push(Buffer.from(command,'utf16le').toString('base64'));
+  // Probe from the sandbox home without acquiring a project lease.
+  const probe = typeof command === 'object' && command.probeBash;
+  const account = hasWindowsSandboxAccount();
+  if (!account && extraRoots.length) throw Error('跨目录命令需要先完成 Windows 沙箱初始化。');
+  const leaseRoot = probe && !account ? '' : root;
+  const id = 'icecoder.' + (account ? randomUUID() : digest(probe ? 'bash-probe' : root.toLowerCase()));
+  const args = [leaseRoot, probe && !account ? '' : cwd, id];
+  const grantList = Buffer.from(extraRoots.join('\n')+'\n','utf16le').toString('base64');
+  if (account) args.push('--account',grantList);
+  if (probe) args.push('--probe-bash');
+  if (typeof command === 'string') {
+    args.push(Buffer.from(command,'utf16le').toString('base64'));
+    const alternative = !account && node && singleProcessTestCommand(root,cwd,command);
+    if (alternative) args.push(Buffer.from(alternative,'utf16le').toString('base64'));
+  }
   // taskkill and an interrupted ConPTY can terminate the launcher before
   // its finally block runs. A concurrent active lease prevents early cleanup.
   const cleanup = () => {
     if (!existsSync(path.join(cache,id+'.lock'))) return;
-    const cleaner = spawn(file,[root,root,id,'--cleanup'],{
+    const cleaner = spawn(file,account ? [root,root,id,'--release-account',grantList] : [leaseRoot,leaseRoot,id,'--cleanup'],{
       cwd:folder,windowsHide:true,stdio:'ignore',env:{SystemRoot:process.env.SystemRoot},
     });
     cleaner.on('error',err=>console.warn('[sandbox] cleanup failed',err.message));

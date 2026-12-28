@@ -1,8 +1,9 @@
-export {};
+export type EditCommand = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'delete' | 'selectAll';
 
 /** Electron preload 注入；未注入时为 undefined。 */
 interface IceDesktopApi {
-  pickProjectDirectory?: () => Promise<string | null>;
+  quit?: () => void;
+  pickProjectDirectory?: (locale?: string) => Promise<string | null>;
   notifyTaskDone?: (payload: unknown) => void;
   onTaskDoneNotifyClick?: (handler: (sessionId: string) => void) => void;
   onScreenPingPaste?: (handler: (dataUrl: string) => void) => void;
@@ -14,7 +15,8 @@ interface IceDesktopApi {
   windowMinimize?: () => void;
   windowToggleMaximize?: () => void;
   windowClose?: () => void;
-  windowGetChromeState?: () => Promise<{ maximized: boolean; focused: boolean }>;
+  windowEdit?: (command: EditCommand) => void;
+  windowGetChromeState?: (locale?: string) => Promise<{ maximized: boolean; focused: boolean; version?: string; electron?: string; chrome?: string }>;
   onWindowMaximized?: (handler: (maximized: boolean) => void) => () => void;
   onWindowFocus?: (handler: (focused: boolean) => void) => () => void;
   [key: string]: unknown;
@@ -49,7 +51,7 @@ declare global {
     ChatSessionStore?: any;
     ChatSessionSidebar?: any;
     ChatUI?: any;
-    ChatImagePreview?: any;
+    ChatImagePreview?: { bind(): void; open(src: string, alt?: string, filename?: string): void; close(): void };
     ChatWelcome?: any;
     ChatDropdown?: any;
     ChatCommands?: any;

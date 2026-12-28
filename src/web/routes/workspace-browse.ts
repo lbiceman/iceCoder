@@ -7,7 +7,7 @@
 import { Router, type Request, type Response } from 'express';
 import path from 'node:path';
 import { listWorkspaceDirectory, searchWorkspaceFiles } from '../workspace-browse.js';
-import { assertWorkspacePath, isLocalWorkbenchRequest, readWorkspaceText } from '../workspace-access.js';
+import { assertWorkspacePath, isLocalWorkbenchRequest, readWorkspaceImage, readWorkspaceText } from '../workspace-access.js';
 import { inspectCode } from '../../tools/builtin/code-intelligence.js';
 import { resolveEffectiveWorkspaceRoot } from '../../harness/session-workspace-store.js';
 import { rejectUnsafeSessionId } from '../session-id-guard.js';
@@ -23,7 +23,7 @@ function getSessionsDir(): string {
 export function createWorkspaceBrowseRouter(): Router {
   const router = Router();
 
-  router.post(['/text', '/definition'], async (req, res) => {
+  router.post(['/text', '/definition', '/image'], async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isLocalWorkbenchRequest(req) || !req.is('application/json') || req.get('X-Ice-Workspace') !== '1') {
       res.status(403).json({ error: '请在本机窗口查看文件。' });
@@ -33,6 +33,12 @@ export function createWorkspaceBrowseRouter(): Router {
     if (rejectUnsafeSessionId(res, id)) return;
     try {
       const { workspaceRoot } = await resolveEffectiveWorkspaceRoot(getSessionsDir(), id, getDefaultWorkDir());
+      if (req.path === '/image') {
+        const { buffer, mime } = await readWorkspaceImage(workspaceRoot, req.body.path);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.type(mime).send(buffer);
+        return;
+      }
       if (req.path === '/definition') {
         const { line, column, path: file } = req.body;
         assertWorkspacePath(file);

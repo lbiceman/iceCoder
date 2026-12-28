@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import { appendDataLog } from '../runtime/data-write.js';
 import path from 'node:path';
 import type { StopReason } from './types.js';
 import type { TaskStateSnapshot, RepoContextSnapshot } from '../types/runtime-snapshot.js';
@@ -442,7 +443,7 @@ export class RuntimeTelemetry {
       });
       state.size = 0;
     }
-    await fs.appendFile(this.filePath, data, 'utf-8');
+    await appendDataLog(this.filePath, data);
     state.size += bytes;
   }
 

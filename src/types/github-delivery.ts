@@ -14,5 +14,6 @@ export interface Delivery {
   annotations?: {check:string; path:string; line:number|null; message:string}[];
   annotationsPartial?: boolean;
   commentsPartial?: boolean;
+  reviews?: {partial:boolean; decisions:{author:string;state:'approved'|'changes_requested';text:string}[]};
   comments:{path:string;line:number|null;text:string;current:boolean}[];
 }

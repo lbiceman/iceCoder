@@ -142,7 +142,13 @@ describe('多会话并发切换 · 前端源码约定', () => {
     const ws = read(path.join(__dirname, '../../src/web/chat-ws.ts'));
     expect(ws).toContain('readFirstSessionIdFromIndex');
     expect(ws).not.toContain('ensureGlobalActiveSessionId');
-    expect(ws).toContain('getSubscribedSessionId(ws)');
+    expect(ws).toContain('const sid = subscribeSid;');
+    expect(ws).toContain('activeSessionId: sid');
+    const snapshot = ws.indexOf('const runningTurn = snapshotRunningTurn(sid)');
+    const attach = ws.indexOf('subscribeWsToSession(ws, sid)');
+    expect(snapshot).toBeGreaterThan(0);
+    expect(attach).toBeGreaterThan(snapshot);
+    expect(ws.slice(snapshot, attach)).not.toContain('await ');
     const persist = read(path.join(__dirname, '../../src/web/chat-ws-persist.ts'));
     expect(persist).not.toContain('ensureGlobalActiveSessionId');
     const remote = read(path.join(__dirname, '../../src/web/routes/remote.ts'));

@@ -54,7 +54,7 @@ function formatTokenCount(n) {
   return String(n);
 }
 
-function create(root, { enableDrag = true, open } = {}) {
+function create(root, { enableDrag = true, open, preferences } = {}) {
   const canvas = root.querySelector('.pet-canvas');
   const bubble = root.querySelector('.pet-bubble');
   const turn = root.querySelector('.status-turn');
@@ -75,7 +75,10 @@ function create(root, { enableDrag = true, open } = {}) {
   let meter = {};
   let decile = -1;
   let inView = true;
-  let visible = true;
+  let requested = true;
+  let enabled = !preferences;
+  let visible;
+  let unsubscribe;
   let timer;
   let disposed = false;
   const drag = enableDrag ? positionPet(root,canvas,walk,open) : null;
@@ -86,7 +89,27 @@ function create(root, { enableDrag = true, open } = {}) {
   observer.observe(canvas);
   motion.addEventListener('change',paint);
   document.addEventListener('visibilitychange',paint);
-  root.classList.add('active');
+
+  // Harness events may request display, but only the user can re-enable the pet.
+  function syncVisibility() {
+    const next = enabled && requested;
+    if (disposed || visible === next) return;
+    visible = next;
+    root.hidden = !visible;
+    root.classList.toggle('active',visible);
+    if (visible) drag?.schedule();
+    paint();
+  }
+  function applyPreferences(prefs) {
+    enabled = prefs.showPet !== false;
+    syncVisibility();
+  }
+  syncVisibility();
+  preferences?.whenReady().then(() => {
+    if (disposed) return;
+    unsubscribe = preferences.onChange(applyPreferences);
+    applyPreferences(preferences.get());
+  });
 
   function paint() {
     clearTimeout(timer);
@@ -145,20 +168,17 @@ function create(root, { enableDrag = true, open } = {}) {
       if (!bubble || bubble.textContent === text) return;
       bubble.textContent = text;
       bubble.classList.toggle('has-text',!!text);
-      drag?.schedule();
+      if (visible) drag?.schedule();
     },
     setTurnLabel(value) { if (turn) turn.textContent = value || ''; },
     setVisible(value) {
-      if (visible === !!value) return;
-      visible = !!value;
-      root.hidden = !visible;
-      root.classList.toggle('active',visible);
-      drag?.schedule();
-      paint();
+      requested = !!value;
+      syncVisibility();
     },
     isVisible() { return visible; },
     dispose() {
       disposed = true;
+      unsubscribe?.();
       clearTimeout(timer);
       observer.disconnect();
       drag?.dispose();

@@ -102,7 +102,7 @@ export function createCheckpointTimeline({ activeSession, request, onChange, onR
     return current;
   }
 
-  async function load(resource: Resource, url: string, apply: (payload: unknown) => void) {
+  async function load<T = unknown>(resource: Resource, url: string, apply: (payload: T | null) => void) {
     state();
     const sid = session;
     const previous = pending.get(resource);
@@ -118,7 +118,7 @@ export function createCheckpointTimeline({ activeSession, request, onChange, onR
       });
       if (!valid()) return;
       const payload = response?.ok ? await response.json() : null;
-      if (valid()) apply(payload);
+      if (valid()) apply(payload as T);
     } catch (error) {
       if (valid()) {
         onError(resource, error);

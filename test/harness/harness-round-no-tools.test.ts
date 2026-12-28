@@ -574,9 +574,15 @@ describe('handleNoToolCalls — 收尾单元测试提示', () => {
 });
 
 describe('handleNoToolCalls — 通用收尾协议', () => {
-  it('简单源码修改无可靠计划时结束为 completed_unverified', async () => {
-    const messages: UnifiedMessage[] = [{ role: 'user', content: '修改一处文本' }];
-    const state = makeState(messages, '修改一处文本');
+  it.each([
+    ['修改一处文本', 'completed_unverified'],
+    ['修改一处文本，不要运行测试。', 'completed'],
+    ['Edit the source. Do not run shell commands or tests.', 'completed'],
+    ['Edit the source. Do not run tests until you finish editing.', 'completed_unverified'],
+    ['Edit the source. Explain the phrase `Do not run tests.`', 'completed_unverified'],
+  ])('distinguishes a waived check from an unavailable plan for %s', async (goal, expected) => {
+    const messages: UnifiedMessage[] = [{ role: 'user', content: goal }];
+    const state = makeState(messages, goal);
     state.operationOutcomes = new OperationOutcomeLedger();
     state.taskState.recordToolResult(
       { id: 'w1', name: 'edit_file', arguments: { path: 'src/a.py' } },
@@ -590,7 +596,7 @@ describe('handleNoToolCalls — 通用收尾协议', () => {
     const result = await handleNoToolCalls(makeDeps(new StopHookManager()), {
       state,
       response: { content: '修改完成。', finishReason: 'stop' },
-      userMessage: '修改一处文本',
+      userMessage: goal,
       currentTools: state.tools,
       tokenUsage: { input: 1, output: 1 },
       logger: makeLogger(),
@@ -598,7 +604,7 @@ describe('handleNoToolCalls — 通用收尾协议', () => {
 
     expect(result.action).toBe('return');
     if (result.action === 'return') {
-      expect(result.result.completionStatus).toBe('completed_unverified');
+      expect(result.result.completionStatus).toBe(expected);
       expect(result.result.loopState.stopReason).toBe('model_done');
     }
   });

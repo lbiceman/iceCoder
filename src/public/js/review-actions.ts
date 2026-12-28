@@ -1,22 +1,23 @@
-import { tr, current, button, el, showWorkspace } from './review-ui.ts';
+import { getLocale, t } from './i18n.ts';
+import { current, button, el, showWorkspace } from './review-ui.ts';
 import { previewAddress } from './models/preview-url.ts';
 import { sourceLocation } from './models/source-location.ts';
 import { openQuickSearch } from './workspace-search.ts';
 
-async function openProject() {
+export async function openProject() {
   const previous = current();
   const pick = window.iceDesktop?.pickProjectDirectory;
   if (pick) {
-    const project = await pick();
+    const project = await pick(getLocale());
     if (project?.trim() && previous === current()) await createSession(project.trim(), previous);
     return;
   }
   if (document.querySelector('dialog.ir-open-project')) return;
   const dialog = el('dialog', 'ice-review ir-open-project');
-  const title = tr('打开项目', 'Open project');
+  const title = t('project.openProject');
   dialog.setAttribute('aria-label', title);
   const form = el('form');
-  const label = el('label', '', tr('项目文件夹的绝对路径', 'Absolute project directory'));
+  const label = el('label', '', t('project.projectPath'));
   const input = el('input');
   input.value = window.ChatSessionStore?.getSessionWorkspace(previous) || '';
   input.required = true;
@@ -26,8 +27,8 @@ async function openProject() {
   const feedback = el('p');
   input.oninput = () => { feedback.textContent = ''; };
   feedback.setAttribute('role', 'alert');
-  const cancel = button(tr('取消', 'Cancel'), () => dialog.close());
-  const submit = el('button', 'active', tr('打开并新建会话', 'Open in new session'));
+  const cancel = button(t('common.cancel'), () => dialog.close());
+  const submit = el('button', 'active', t('project.createSession'));
   submit.type = 'submit';
   form.append(label, feedback, cancel, submit);
   dialog.append(el('h2', '', title), form);
@@ -37,7 +38,7 @@ async function openProject() {
     if (current() !== previous) return dialog.close();
     const project = input.value.trim();
     if (!/^(?:[a-z]:[\\/]|[\\/]{2}|\/)/i.test(project)) {
-      feedback.textContent = tr('请填写完整的绝对路径。', 'Enter the full absolute path.');
+      feedback.textContent = t('project.absolutePath');
       input.focus();
       return;
     }
@@ -65,7 +66,7 @@ async function createSession(project: string, previous: string) {
     body: JSON.stringify({ project: project.trim(), title: project.split(/[\\/]/).filter(Boolean).pop() }),
   });
   const data = await response.json();
-  if (!response.ok) throw new Error(data.error);
+  if (!response.ok) throw new Error(data.code === 'invalid_project_directory' ? t('project.invalidDirectory') : data.error || t('common.requestFailed'));
   window.ChatSessionStore.fetchSessions(() => {
     if (current() === previous) window.ChatPage.openSession(data.session.id);
   });

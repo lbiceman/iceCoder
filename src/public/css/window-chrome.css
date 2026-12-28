@@ -19,15 +19,22 @@ html.ice-window-chrome .window-caption {
   display: flex;
   align-items: center;
   justify-content: flex-start;
-  padding-left: 14px;
+  padding-left: 6px;
   background: var(--surface-page);
   color: var(--text-primary);
   position: relative;
-  z-index: 100;
+  z-index: 200;
   /* 单独合成顶栏，避免弹窗背景模糊切换时标题文字的抗锯齿跟着变化。 */
   will-change: transform;
   user-select: none;
   -webkit-user-select: none;
+  -webkit-app-region: no-drag;
+}
+
+/* 只允许拖动按钮之间的空白，避免原生拖动热区与菜单重叠。 */
+html.ice-window-chrome .window-caption-drag {
+  flex: 1 1 0;
+  align-self: stretch;
   -webkit-app-region: drag;
 }
 
@@ -36,18 +43,6 @@ html.ice-window-chrome .window-caption-btn {
   -webkit-app-region: no-drag;
 }
 
-html.ice-window-chrome .window-caption-title {
-  flex: 1 1 auto;
-  min-width: 0;
-  font-size: 12px;
-  line-height: var(--window-caption-height);
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 
 html.ice-window-chrome.ice-window-native-controls .window-caption {
   padding-left: 78px;
@@ -55,24 +50,7 @@ html.ice-window-chrome.ice-window-native-controls .window-caption {
 
 /* Windows / Linux：系统按钮盖在右侧，拖拽区停在按钮左边。 */
 html.ice-window-chrome.ice-window-overlay .window-caption {
-  -webkit-app-region: no-drag;
   padding-right: calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw));
-}
-
-html.ice-window-chrome.ice-window-overlay .window-caption::before {
-  content: "";
-  position: absolute;
-  z-index: 0;
-  top: 0;
-  bottom: 0;
-  left: env(titlebar-area-x, 0px);
-  width: env(titlebar-area-width, 100%);
-  -webkit-app-region: drag;
-}
-
-html.ice-window-chrome.ice-window-overlay .window-caption-title {
-  position: relative;
-  z-index: 1;
 }
 
 html.ice-window-chrome .window-caption-controls {
@@ -131,3 +109,51 @@ html.ice-window-chrome[data-shell="mobile"] .mobile-shell {
   flex: 1 1 auto;
   min-height: 0;
 }
+
+@media (min-width: 769px) {
+  html.sidebar-folded .app-shell > .chat-session-sidebar { display: none; }
+}
+.caption-actions, .caption-actions * { -webkit-app-region: no-drag; }
+.caption-actions {
+  position: relative;
+  flex: 0 0 auto;
+  z-index: 1;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.caption-actions button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 9px;
+  background: none;
+  color: var(--text-secondary);
+  border: none;
+  border-radius: 5px;
+  font: 12px var(--font);
+  cursor: pointer;
+}
+.caption-actions button:disabled { opacity: .36; cursor: default; }
+.caption-actions button:is(:hover, :focus-visible, [aria-expanded=true]):not(:disabled, .caption-sidebar),
+.caption-actions .caption-sidebar:hover { color: var(--text-primary); background: var(--bg-active); }
+.caption-actions .caption-icon { width: 28px; padding: 0; }
+.caption-icon svg { width: 17px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linejoin: round; stroke-linecap: round; }
+.caption-search { margin-right: 5px; }
+.caption-menu { position: relative; display: flex; align-items: center; height: 100%; }
+.caption-popup {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  min-width: 183px;
+  padding: 5px;
+  background: var(--surface-page);
+  border: 1px solid var(--border-color);
+  border-radius: 9px;
+  box-shadow: var(--shadow-md);
+}
+.caption-popup button { width: 100%; justify-content: space-between; height: 30px; gap: 18px; white-space: nowrap; font-size: 13px; }
+.caption-popup kbd { color: var(--text-muted); font: 11px var(--font-mono); }
+.caption-popup hr { border: 0; border-top: 1px solid var(--border-color); margin: 4px 6px; }

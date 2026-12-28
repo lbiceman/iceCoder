@@ -39,6 +39,14 @@ function splitIntent(raw: string) {
 
 function normalizeIntent(text: string) {
   return text
+    // A source/target branch qualifies the requested PR. It is not a request to create a branch.
+    .replace(/(?<!打|重|展|公|离)(?:开|提|发起|新建|建)(?:一?个|一?条|一下)?\s*(?=(?:PR|MR)(?![a-z])|拉取请求|合并请求|工单)/gi, '创建 ')
+    .replace(/((?:PR|MR)(?![a-z])|拉取请求|合并请求)(.{0,40}?)(?:目标|源|基准)分支/gi, '$1$2')
+    .replace(/(?:退回|退到|退回到|恢复到|回到|切回|撤回)(?:到|至)?\s*(?=(?:上|前)一?个?(?:稳定)?版|旧版|稳定版)/g, '回滚 ')
+    .replace(/截(?:取|一?[张幅个]|一下|下)?(?=[^，。！？\n]{1,24}(?:网页|页面|浏览器|窗口|屏幕|全屏)[^，。！？\n]{0,8}图)/g, '截图 ')
+    // Past actions describe items, e.g. “找出已删除的邮件”. They are not new commands.
+    .replace(/(?:已|曾经|刚刚|之前)(?:经)?(?:删除|发送|发出|移除|上传)(?:过|了)?的/g, '的')
+    .replace(/(?:找出|找下|找一找|搜出|搜一?下|检索|翻翻|翻一翻|查找一下)/g, '搜索 ')
     .replace(/(?:只|仅)(?:允许|需要|想要|想|可|能|做|给我|帮我)?(?:查看|查询|看一看|看一下|看下|看看|查一下|查查|浏览|读取|列出|列一下|显示|获取|检索)/g, s => '只读 ' + s)
     .replace(/(?:不做任何修改|不做修改|不作更改)/g, '只读')
     .replace(/查一?下|查查|查阅一下/g, '查看')

@@ -1,4 +1,15 @@
-type Chapter = { messageId?: string; live?: boolean };
+import type { ActivityTool } from './tool-activity.ts';
+
+export interface Chapter {
+  messageId?: string;
+  live?: boolean;
+  preview?: string;
+  status?: string;
+  goal?: string;
+  filesChangedCount?: number;
+  testVerdict?: string;
+  rounds?: { tools: ActivityTool[] }[];
+}
 
 export function chapterKey(chapter?: Chapter) {
   return chapter?.messageId || (chapter?.live ? '__live__' : '');

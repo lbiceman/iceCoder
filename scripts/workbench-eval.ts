@@ -7,6 +7,11 @@ import { mkdir } from 'node:fs/promises';
 import type { Delivery } from '../src/types/github-delivery.js';
 
 const dir=process.env.ICE_WORKBENCH_SCREENSHOTS;
+async function closeActiveTab(page: import('playwright').Page) {
+  const dock = page.locator('.workspace-dock');
+  await dock.locator('.workspace-tab-picker').click();
+  await dock.locator('.workspace-tab-choice:has([aria-current=true]) .preview-icon').click();
+}
 if(dir)await mkdir(dir,{recursive:true});
 const app=await createServer({configFile:false,root:path.resolve('src/public'),
   server:{host:'127.0.0.1',port:0,hmr:false,watch:null},logLevel:'error'});
@@ -27,26 +32,43 @@ try{
       const errors: string[] = [];
       const demo = width === 390 || width === 1280;
       let harness: (state:string) => void;
+      let chatConnections = 0;
       let sendMode: (data: object) => void;
       let overviews = 0;
       let earlierCheckpoints = 0;
+      const etlPrefs: Record<string,unknown> = {};
+      let rejectPetChange = false;
       if (width === 1280) {
+        await page.context().grantPermissions(['clipboard-read','clipboard-write']);
         // Electron's contextBridge freezes the exposed object.
         await page.addInitScript(() => {
           (window as any).iceDesktop = Object.freeze({
             windowMinimize() {},
+            windowChrome: 'overlay',
+            windowControls: false,
+            async windowEdit(command: string) {
+              if (command === 'paste') document.execCommand('insertText', false, await navigator.clipboard.readText());
+              else document.execCommand(command);
+            },
+            async windowGetChromeState() { return { version:'1.2.3-test', focused:true, maximized:false }; },
             onTaskDoneNotifyClick() { (window as any).notifyBound = true; },
           });
         });
       }
-      page.on('pageerror', e => errors.push(e.message));
+      page.on('pageerror', e => { console.error(e.stack); errors.push(e.message); });
       await page.routeWebSocket('**/*', ws => {
         if (new URL(ws.url()).pathname === '/api/workspace/terminal') {
           ws.send(JSON.stringify({ready:true,cwd:'D:/projects/checkout',shell:'test'}));
           ws.send(JSON.stringify({data:'Listening on http://127.0.0.1:52123/\r\n'}));
           return;
         }
+        chatConnections++;
         harness = state => ws.send(JSON.stringify({type:'harness_state',sessionId:'default',state}));
+        ws.onMessage(raw => {
+          const message = JSON.parse(raw.toString());
+          if (message.type === 'switch_session') ws.send(JSON.stringify({type:'session_switched',ok:true,
+            sessionId:message.sessionId,workspaceRoot:'D:/projects/checkout',defaultWorkDir:'D:/projects/checkout'}));
+        });
         sendMode = data => ws.send(JSON.stringify({sessionId:'default',idempotent:true,...data}));
         if (demo) ws.send(JSON.stringify({ type:'connected',activeSessionId:'default',features:{executionPlan:true},
           workspaceRoot:'D:/projects/checkout',defaultWorkDir:'D:/projects/checkout' }));
@@ -59,14 +81,39 @@ try{
           return route.fulfill({contentType:'text/html',body:'<main></main><script type="module" src="/entry.js"></script>'});
         }
         if (url.origin !== spaOrigin) return route.abort();
+        if (url.pathname.endsWith('/context-insights')) return route.fulfill({ json: {
+          tokens: { conversation: 123, tools: 200, memory: 2, summary: 5, runtime: 6 },
+          memories: [], saved: 25, messages: 6,
+        } });
+        if (url.pathname === '/api/config' && route.request().method() === 'GET') {
+          return route.fulfill({json:{iceEtlPrefs:etlPrefs}});
+        }
+        if (url.pathname === '/api/config/ice-etl-prefs' && route.request().method() === 'PATCH') {
+          const patch = route.request().postDataJSON().iceEtlPrefs;
+          if (rejectPetChange && 'showPet' in patch) {
+            rejectPetChange = false;
+            return route.fulfill({status:503,json:{success:false,error:'Save failed'}});
+          }
+          Object.assign(etlPrefs,patch);
+          return route.fulfill({json:{success:true,iceEtlPrefs:etlPrefs}});
+        }
         if (url.pathname === '/api/workspace/search') return route.fulfill({json:{
           entries:[{relativePath:'index.ts', name:'index.ts',isDirectory:false}],
         }});
-        if (url.pathname === '/api/workspace/browse') return route.fulfill({json:{
-          workspaceRoot:'D:/projects/checkout', entries:[{name:'index.ts',path:'D:/projects/checkout/index.ts',isDirectory:false}],
-        }});
+        if (url.pathname === '/api/workspace/browse') {
+          const workspaceRoot = 'D:/projects/checkout';
+          const nested = url.searchParams.get('dir') === 'src';
+          return route.fulfill({json:{workspaceRoot, entries:[
+            {name:'index.ts',path:workspaceRoot + (nested ? '/src/index.ts' : '/index.ts'),isDirectory:false},
+            ...nested ? [] : [{name:'src',path:workspaceRoot+'/src',isDirectory:true}],
+          ]}});
+        }
         if (url.pathname === '/api/workspace/text') {
           assert(['index.ts', 'src/index.ts'].includes(route.request().postDataJSON().path));
+          if (width === 1280 && route.request().postDataJSON().path === 'index.ts') {
+            const text = ['one','two','function demo() {', ...Array.from({length:9994}, (_, i) => '// row ' + (i + 4)), '}', '// row 9999', '// row 10000'].join('\n');
+            return route.fulfill({json:{text,bytes:text.length,truncated:false}});
+          }
           return route.fulfill({json:{text:'one\ntwo',bytes:7,truncated:false}});
         }
         if (demo && url.pathname === '/api/sessions') return route.fulfill({json:{
@@ -112,7 +159,7 @@ try{
         const startup = await page.evaluate(() => performance.getEntriesByType('resource')
           .filter(r => new URL(r.name).pathname.endsWith('.js'))
           .map(r => ({url:new URL(r.name).pathname,size:(r as PerformanceResourceTiming).decodedBodySize})));
-        assert(startup.length > 0 && !startup.some(r=>/\/(tasks|knowledge|stats-page|review-panel)-/.test(r.url)));
+        assert(startup.length > 0 && !startup.some(r=>/\/(tasks|knowledge|stats-page|review-panel|workbench)-/.test(r.url)));
         console.log('Startup JS',width,startup.reduce((sum,r)=>sum+r.size,0),'bytes');
       }
       if (demo) {
@@ -150,7 +197,98 @@ try{
           assert(theme.x + theme.width <= corner.x);
         } else {
           const caption = (await page.locator('.window-caption').boundingBox())!;
+          const actions = (await page.locator('.caption-actions').boundingBox())!;
+          const drag = (await page.locator('.window-caption-drag').boundingBox())!;
+          assert(drag.x >= actions.x + actions.width && drag.width > 0 && drag.height === caption.height);
           assert(corner.y >= caption.y + caption.height);
+          assert.equal(await page.locator('.window-caption-title').count(), 0);
+          const globalSearch = page.locator('.caption-sidebar + .caption-search');
+          await globalSearch.click();
+          await page.locator('.workspace-quick input:focus').waitFor();
+          await page.keyboard.press('Escape');
+          assert(await globalSearch.evaluate(el => el === document.activeElement));
+          await page.locator('.caption-sidebar').click();
+          await page.locator('.chat-session-sidebar').waitFor({state:'hidden'});
+          await page.keyboard.press('Control+b');
+          await page.locator('.chat-session-sidebar').waitFor();
+          await page.locator('.caption-menu > button').last().hover();
+          await page.getByRole('menuitem',{name:/关于 iceCoder|About iceCoder/}).click();
+          await page.locator('.modal-body').filter({hasText:'1.2.3-test'}).waitFor();
+          await page.keyboard.press('Control+Backquote');
+          assert.equal(await page.locator('.workspace-console').count(),0);
+          if (dir) await page.screenshot({path:path.join(dir,'about.png'),animations:'disabled'});
+          await page.locator('.modal-btn.primary').click();
+          await page.locator('.modal-overlay').waitFor({state:'detached'});
+          const help = page.locator('.caption-menu > button').last();
+          await help.hover();
+          await page.getByRole('menuitem',{name:'快捷键'}).click();
+          const shortcuts = page.getByRole('dialog',{name:'快捷键'});
+          const searchKeys = shortcuts.getByRole('searchbox');
+          await searchKeys.waitFor();
+          await page.waitForFunction(() => document.activeElement?.matches('.shortcut-filter input'));
+          assert((await shortcuts.locator('.shortcut-row:visible').count()) >= 50);
+          assert((await page.locator('.shortcut-dialog').boundingBox())!.y >= caption.y + caption.height);
+          if (dir) await page.screenshot({path:path.join(dir,'shortcuts-zh.png'),animations:'disabled'});
+          await shortcuts.getByRole('button',{name:'终端',exact:true}).click();
+          assert.equal(await shortcuts.locator('section:visible').count(),1);
+          await shortcuts.getByText('复制选中的终端文本').waitFor();
+          await shortcuts.getByText('未选中文本时中断前台命令').waitFor();
+          await page.keyboard.press('Control+f');
+          assert(await searchKeys.evaluate(el => document.activeElement === el));
+          await searchKeys.fill(await page.evaluate(()=>/Mac/.test(navigator.platform)) ? 'Shift+Cmd+P' : 'Control + Shift + P');
+          assert.equal(await shortcuts.locator('.shortcut-row:visible').count(),1);
+          await shortcuts.getByText('查找命令').waitFor();
+          await searchKeys.fill('没有这个操作');
+          await shortcuts.getByText('没有匹配的快捷键').waitFor();
+          await searchKeys.fill('定义');
+          await shortcuts.locator('kbd:visible').filter({ hasText: 'F12' }).waitFor();
+          await shortcuts.getByRole('button',{name:'全部快捷键'}).click();
+          assert.equal(await searchKeys.inputValue(),'');
+          assert((await shortcuts.locator('section:visible').count()) >= 9);
+          await page.keyboard.press('Control+Backquote');
+          assert.equal(await page.locator('.workspace-console').count(),0);
+          await page.keyboard.press('Escape');
+          await page.locator('.modal-overlay').waitFor({state:'detached'});
+          assert(await help.evaluate(el=>el===document.activeElement));
+          console.log('PASS keyboard shortcuts, category, search by key or action, focus and title bar clearance');
+          await page.locator('.caption-menu > button').first().hover();
+          if (dir) await page.screenshot({path:path.join(dir,'file-menu.png')});
+          await page.getByRole('menuitem',{name:/查找文件|Find file/}).click();
+          await page.locator('.workspace-quick').waitFor();
+          await page.keyboard.press('Escape');
+          const input = page.locator('#chat-input');
+          const edit = page.locator('.caption-menu > button').filter({hasText:'编辑'});
+          const command = async (name:string) => {
+            await edit.click();
+            await page.getByRole('menuitem',{name:new RegExp('^'+name)}).click();
+            assert(await input.evaluate(el=>document.activeElement === el));
+          };
+          await input.click();
+          await page.keyboard.insertText('测试选区');
+          await edit.hover();
+          assert(await page.getByRole('menuitem',{name:/^删除/}).isDisabled());
+          await page.keyboard.press('Escape');
+          await page.keyboard.press('Shift+ArrowLeft');
+          await page.keyboard.press('Shift+ArrowLeft');
+          if (dir) {
+            await edit.hover();
+            await page.screenshot({path:path.join(dir,'edit-menu.png')});
+          }
+          await command('复制');
+          assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'选区');
+          await command('删除');
+          assert.equal(await input.inputValue(),'测试');
+          await command('撤销');
+          assert.equal(await input.inputValue(),'测试选区');
+          await command('重做');
+          assert.equal(await input.inputValue(),'测试');
+          await command('粘贴');
+          await page.waitForFunction(()=>document.querySelector<HTMLTextAreaElement>('#chat-input')?.value==='测试选区');
+          await command('全选');
+          await command('剪切');
+          assert.equal(await input.inputValue(),'');
+          assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'测试选区');
+          console.log('PASS title bar, sidebar, file menu, edit menu, selection, undo/redo, clipboard and about version');
         }
         if (dir) await page.screenshot({path:path.join(dir,'collapsed-'+width+'.png')});
         await expand.click();
@@ -229,7 +367,20 @@ try{
           await dock.locator('#etl-files-sheet-close').click();
         }
         assert.equal(await dock.locator('.preview-tab').count(),1);
-        await dock.locator('.preview-tab .preview-icon').click();
+        assert.equal(await dock.locator('.workspace-strip').isVisible(),false);
+        await dock.locator('.workspace-tools .summary-toggle').click();
+        await summary.locator('.summary-context').click();
+        await dock.locator('.workspace-context .ir-context h2').filter({hasText:'336 tokens'}).waitFor();
+        assert.equal(await dock.getAttribute('data-active'), 'context');
+        assert.equal(await dock.locator('.workspace-context .ir-tabs').count(), 0);
+        await closeActiveTab(page);
+        await dock.locator('.workspace-execution:visible').waitFor();
+        await closeActiveTab(page);
+        await dock.waitFor({state:'detached'});
+        await page.locator('.chat-main .summary-toggle').click();
+        await summary.locator('.summary-shortcuts button').last().click();
+        await dock.locator('.preview-address input').waitFor();
+        await dock.locator('.workspace-inline-tabs .preview-icon').last().click();
         await dock.waitFor({state:'detached'});
         console.log('PASS',width,'top-right workspace toggle, execution tab and return to chat');
         if (width === 1280) {
@@ -272,9 +423,9 @@ try{
         await project.click();
         await page.locator('.workspace-review .ir-branch').filter({hasText:'fix/validation'}).waitFor();
         assert.equal(await page.locator('dialog.ice-review').count(),0);
-        await page.locator('.workspace-dock .preview-tab .preview-icon').click();
+        await closeActiveTab(page);
         await page.locator('.workspace-review').waitFor({state:'detached'});
-        const address = dock.locator('input');
+        const address = dock.locator('.preview-address input');
         await page.locator('.ice-start-actions:visible [data-app-preview]').first().click();
         await address.fill('127.0.0.1:52123');
         await address.press('Enter');
@@ -326,20 +477,74 @@ try{
         if (width === 1280) assert.equal(await page.evaluate(() => (window as any).notifyBound),true);
         await page.locator('.ice-start-actions:visible [data-workspace-tool=files]').first().click();
         await dock.locator('.workspace-file').first().click();
+        if (width === 1280) {
+          const source = dock.locator('.workspace-source.is-virtual:visible');
+          await source.waitFor();
+          const search = dock.locator('.workspace-search:visible');
+          assert.equal(await search.count(),0);
+          await source.locator('[data-line="3"] .workspace-fold').click();
+          await source.locator('[data-line="3"].is-folded').waitFor();
+          await dock.locator('.workspace-page:visible .workspace-bar button[aria-expanded=false]').click();
+          await search.fill('row 5000');
+          await source.locator('[data-line="5000"] mark').waitFor();
+          await search.fill('row 9999');
+          await source.locator('[data-line="9999"] mark').waitFor();
+          const visibleRows = await source.locator('[data-line]').count();
+          assert(visibleRows < 120);
+          const edge = (await dock.locator('.preview-divider').boundingBox())!;
+          const x = edge.x + edge.width / 2;
+          const y = edge.y + edge.height / 2;
+          await page.mouse.move(x,y);
+          await page.mouse.down();
+          await page.mouse.move(x - 110,y,{steps:24});
+          await page.mouse.move(x + 85,y,{steps:24});
+          await page.mouse.up();
+          await source.locator('[data-line="9999"] mark').waitFor();
+          assert((await dock.locator('.preview-divider').boundingBox())!.x > x + 50);
+          await search.fill('one');
+          await source.locator('[data-line="1"] mark').waitFor();
+          await search.press('Escape');
+          await search.waitFor({state:'hidden'});
+          // Revealing a match inside the folded body expands it. Fold it again
+          // before checking that maximize/restore preserve the editor state.
+          await source.locator('[data-line="3"] .workspace-fold').click();
+          await source.locator('[data-line="3"].is-folded').waitFor();
+          await dock.locator('.preview-divider').dblclick();
+          const split = (await dock.boundingBox())!;
+          await dock.locator('.workspace-maximize').click();
+          assert.equal((await dock.boundingBox())!.width,width);
+          assert.equal((await dock.boundingBox())!.y,split.y);
+          const explorer = dock.locator('.workspace-explorer');
+          await explorer.locator('.workspace-file[aria-current=true]').waitFor();
+          await explorer.locator('[data-folder]').press('ArrowRight');
+          await explorer.locator('.workspace-file[title="src/index.ts"]').waitFor();
+          await explorer.locator('.workspace-breadcrumbs button').first().click();
+          await explorer.locator('[data-folder]').waitFor();
+          await source.locator('[data-line="3"].is-folded').waitFor();
+          await dock.locator('.workspace-maximize').focus();
+          await page.keyboard.press('Escape');
+          assert.equal((await dock.boundingBox())!.width,split.width);
+          assert.equal(await explorer.count(),0);
+          await source.locator('[data-line="3"].is-folded').waitFor();
+          console.log('PASS 10000-line file search and resize, mounted rows',visibleRows);
+        }
         await dock.locator('[data-line="2"]').click();
         await dock.locator('[data-tool=terminal]').click();
         await dock.locator('.workspace-open-app').click();
         await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
-        assert.equal(await dock.getByRole('tab').count(),4);
-        await dock.getByRole('tab',{name:'index.ts'}).click();
+        const allTabs = dock.locator('.preview-tabs [role=tab]');
+        assert.equal(await allTabs.count(),4);
+        assert.equal(await dock.locator('.workspace-strip').isVisible(),false);
+        await dock.locator('[data-tool=files]').click();
+        await dock.getByRole('tab',{name:'index.ts',selected:true}).waitFor();
         assert.equal(await dock.locator('.workspace-source .is-current').textContent(), 'two');
         await dock.locator('[data-tool=files]').click();
         await dock.locator('.workspace-file').first().click();
-        assert.equal(await dock.getByRole('tab').count(),4);
+        assert.equal(await allTabs.count(),4);
         const tool = (name:string) => dock.locator('[data-tool="'+name+'"]');
         await tool('terminal').click();
         await tool('preview').click();
-        assert.equal(await dock.getByRole('tab').count(),4);
+        assert.equal(await allTabs.count(),4);
         await tool('review').click();
         await dock.locator('.ir-file').first().click();
         await dock.getByRole('button',{name:/下一个改动文件|Next changed file/}).click();
@@ -369,15 +574,17 @@ try{
         await page.keyboard.press('Shift+Enter');
         assert.equal(await source.locator('.is-current').textContent(),'two');
         await page.keyboard.press('Escape');
-        assert.equal(await source.getByRole('searchbox').inputValue(),'');
-        const picker = dock.locator('.workspace-tab-picker select');
+        assert.equal(await source.locator('.workspace-search').inputValue(),'');
+        assert.equal(await source.getByRole('searchbox').count(),0);
+        const picker = dock.locator('.workspace-tab-picker');
+        const choices = dock.locator('.workspace-tab-results');
         if (width === 390) {
-          await picker.waitFor();
-          await picker.focus();
-          await picker.selectOption({label:'index.ts'});
+          await picker.click();
+          await choices.getByRole('button',{name:'index.ts',exact:true}).click();
           assert.equal(await dock.locator('[role="tab"][aria-selected="true"]').textContent(),'index.ts');
           await tool('review').click();
-          await dock.getByRole('tab',{name:'src/index.ts',exact:true}).click();
+          await picker.click();
+          await choices.getByRole('button',{name:'src/index.ts',exact:true}).click();
         }
         await dock.getByRole('tab',{name:'src/index.ts',exact:true}).press('Delete');
         await dock.locator('.ir-detail:visible').waitFor();
@@ -404,7 +611,8 @@ try{
         await quick.locator('input').fill('terminal');
         await quick.locator('input').press('Enter');
         await dock.locator('.workspace-console:visible').waitFor();
-        await dock.getByRole('tab',{name:'index.ts',exact:true}).click();
+        await tool('files').click();
+        await dock.getByRole('tab',{name:'index.ts',exact:true,selected:true}).waitFor();
         await dock.locator('.workspace-page:visible [data-line="2"]').click();
         await dock.getByRole('button',{name:/引用文件或选中的代码|Attach file or selected code/}).click();
         await page.locator('.workspace-ref-label').filter({hasText:'index.ts:2'}).waitFor();
@@ -412,7 +620,7 @@ try{
         assert.equal(await page.locator('.workspace-ref').count(),0);
         if (!await dock.isVisible()) await expand.click();
         if (width === 1280) {
-          // Reproduce the foreground Electron sequence with an overflowing tab strip.
+          // Reproduce the foreground Electron sequence at the minimum split width.
           const divider = dock.getByRole('separator');
           for (let i = 0; i < 14; i++) await divider.press('ArrowRight');
           assert.equal((await dock.boundingBox())!.width, 332);
@@ -426,7 +634,8 @@ try{
           for (let round = 0; round < 3; round++) {
             for (const name of sequence) {
               await tool(name).click();
-              assert.equal(await dock.getAttribute('data-active'), name);
+              assert.equal(await tool(name).getAttribute('aria-pressed'), 'true');
+              assert.equal(await dock.locator('.workspace-nav [aria-pressed=true]').count(),1);
               assert.equal(await selected.count(), 1);
               assert(await tool(name).evaluate(button => {
                 const { x, y, width, height } = button.getBoundingClientRect();
@@ -434,16 +643,18 @@ try{
               }), 'Workspace must still receive pointer events after opening ' + name);
             }
           }
-          assert.equal(await picker.locator('option').count(), 0);
-          await picker.focus();
-          assert.equal(await picker.inputValue(), await selected.getAttribute('id'));
-          const firstOption = await picker.locator('option').first().elementHandle();
-          assert.equal(await picker.locator('option').count(), await tabs.count());
+          assert.equal(await choices.locator('button').count(), 0);
+          await picker.click();
+          assert.equal(await choices.locator('[aria-current=true]').textContent(),await selected.textContent());
+          assert.equal(await choices.locator('.workspace-tab-choice').count(), await tabs.count());
+          await page.keyboard.press('Escape');
+          assert(await picker.evaluate(button=>document.activeElement === button));
           await tool('preview').click();
-          assert(await firstOption.evaluate(option => option.isConnected));
-          await picker.focus();
-          assert.equal(await picker.inputValue(), await selected.getAttribute('id'));
-          await picker.selectOption({label:'index.ts'});
+          assert.equal(await choices.locator('button').count(),0);
+          await picker.click();
+          const input = dock.locator('.workspace-tab-menu input');
+          await input.fill('index.ts');
+          await input.press('Enter');
           assert.equal(await selected.textContent(),'index.ts');
           console.log('PASS desktop rapid tab switching and on-demand overflow picker');
         }
@@ -456,7 +667,13 @@ try{
           const savedDraft = await draft.inputValue();
           const count = await dock.locator('.preview-tab').count();
           await page.setViewportSize({width:390,height:844});
-          await page.locator('.narrow-session-toggle').click();
+          assert.equal(await page.locator('.narrow-session-toggle').isVisible(), false);
+          await page.locator('.caption-sidebar').click();
+          await page.locator('.chat-session-sidebar.is-narrow-open').waitFor();
+          assert.equal((await page.locator('.chat-session-sidebar').boundingBox())!.y, (await page.locator('.window-caption').boundingBox())!.height);
+          await page.keyboard.press('Control+b');
+          await page.locator('.chat-session-sidebar').waitFor({state:'hidden'});
+          await page.keyboard.press('Control+b');
           await page.locator('.chat-session-sidebar.is-narrow-open').waitFor();
           await page.keyboard.press('Escape');
           await page.locator('.chat-session-sidebar').waitFor({state:'hidden'});
@@ -477,8 +694,119 @@ try{
           await page.locator('[data-page-root="'+route+'"]:visible > *:visible').first().waitFor();
           assert.equal(await page.locator('body').getAttribute('data-page'),route);
         }
+        if (width === 1280) {
+          await page.locator('.caption-back').click();
+          await page.locator('body[data-page="stats"]').waitFor();
+          await page.locator('.caption-forward').click();
+          await page.locator('body[data-page="chat"]').waitFor();
+          await page.locator('.chat-sidebar-item').filter({hasText:'核对结算结果'}).first().click();
+          await page.waitForFunction(() => (window as any).ChatSessionStore.getActiveSessionId() === 'recent');
+          await page.locator('.caption-back').click();
+          await page.waitForFunction(() => (window as any).ChatSessionStore.getActiveSessionId() === 'default');
+          await page.locator('.caption-forward').click();
+          await page.waitForFunction(() => (window as any).ChatSessionStore.getActiveSessionId() === 'recent');
+          await page.locator('.caption-back').click();
+          await page.waitForFunction(() => (window as any).ChatSessionStore.getActiveSessionId() === 'default');
+          console.log('PASS back and forward on desktop');
+          await page.locator('.chat-sidebar-nav-btn').filter({hasText:'知识库'}).first().click();
+          await page.locator('body:not([data-page="chat"])').waitFor();
+          await page.keyboard.press('Control+Backquote');
+          await page.locator('body[data-page="chat"] .workspace-console textarea:focus').waitFor({state:'attached'});
+          await page.keyboard.press('Control+Backquote');
+          assert.equal(await page.locator('.workspace-console').count(),1);
+          await page.locator('.caption-menu > button').first().click();
+          await page.getByRole('menuitem',{name:/打开终端/}).click();
+          await page.locator('.workspace-console textarea:focus').waitFor({state:'attached'});
+          assert.equal(await page.locator('.workspace-console').count(),1);
+          console.log('PASS terminal shortcut from knowledge, focus and reuse');
+        }
         await page.reload();
         await page.locator('.ice-current-project:visible').first().waitFor();
+        if (width === 1280) {
+          const menus = page.locator('.caption-menu');
+          await menus.first().hover();
+          await page.getByRole('menuitem',{name:'设置'}).click();
+          const general = page.locator('.config-tab[data-tab="general"]');
+          await general.click();
+          const petSwitch = page.getByRole('switch',{name:'显示宠物'});
+          const track = page.locator('#settings-show-pet + .config-default-switch-track');
+          const pet = page.locator('#agent-status-bar');
+          assert(await petSwitch.isChecked());
+          rejectPetChange = true;
+          await track.click();
+          await page.locator('#settings-show-pet:enabled:checked').waitFor({state:'attached'});
+          assert.equal(rejectPetChange,false);
+          await track.click();
+          await page.locator('#settings-show-pet:enabled:not(:checked)').waitFor({state:'attached'});
+          assert.equal(etlPrefs.showPet,false);
+          await page.locator('.caption-back').click();
+          await page.locator('body[data-page="chat"]').waitFor();
+          await pet.locator('canvas').waitFor({state:'hidden'});
+          await page.reload();
+          await page.locator('.ice-current-project:visible').first().waitFor();
+          harness!('executing');
+          await page.locator('#agent-status-bar[data-state="executing"][hidden]').waitFor({state:'attached'});
+          assert.equal(await pet.isVisible(),false);
+          await menus.first().hover();
+          await page.getByRole('menuitem',{name:'设置'}).click();
+          await general.click();
+          assert.equal(await petSwitch.isChecked(),false);
+          await page.locator('label[for="settings-show-pet"]').click();
+          await page.locator('#settings-show-pet:enabled:checked').waitFor({state:'attached'});
+          assert.equal(etlPrefs.showPet,true);
+          await page.locator('.caption-back').click();
+          await pet.waitFor();
+          await page.locator('#pet-canvas[data-action=executing]').waitFor();
+          harness!('idle');
+          await menus.first().hover();
+          await page.getByRole('menuitem',{name:'设置'}).click();
+          await general.click();
+          console.log('PASS pet preference, save failure rollback, reload, hidden harness updates and re-enable');
+          await page.locator('.settings-locale-option[data-locale="en"]').click();
+          await page.locator('html[lang="en"] .caption-sidebar[aria-label*="sidebar"]').waitFor();
+          await menus.first().hover();
+          await page.getByRole('menuitem',{name:'Open project…'}).waitFor();
+          assert.doesNotMatch(await menus.first().innerText(), /\p{Script=Han}/u);
+          await menus.nth(1).getByRole('button',{name:'Edit'}).hover();
+          await page.getByRole('menuitem',{name:/^Select all/}).waitFor();
+          assert.doesNotMatch(await menus.nth(1).innerText(), /\p{Script=Han}/u);
+          await menus.last().hover();
+          await page.getByRole('menuitem',{name:'Keyboard shortcuts'}).click();
+          const keysDialog = page.getByRole('dialog',{name:'Keyboard shortcuts'});
+          await keysDialog.getByRole('searchbox',{name:'Search actions or keys'}).waitFor();
+          assert.doesNotMatch(await keysDialog.innerText(), /\p{Script=Han}/u);
+          if (dir) await page.screenshot({path:path.join(dir,'shortcuts-en.png'),animations:'disabled'});
+          await page.setViewportSize({width:620,height:560});
+          await keysDialog.getByRole('button',{name:'Files & review'}).click();
+          await keysDialog.getByText('Go to symbol definition').waitFor();
+          assert(await keysDialog.locator('.shortcut-categories, .shortcut-list')
+            .evaluateAll(nodes=>nodes.every(el=>el.scrollWidth <= el.clientWidth + 1)));
+          if (dir) await page.screenshot({path:path.join(dir,'shortcuts-narrow.png'),animations:'disabled'});
+          await keysDialog.getByRole('button',{name:'Close'}).click();
+          await page.locator('.modal-overlay').waitFor({state:'detached'});
+          await page.setViewportSize({width,height:844});
+          await menus.last().hover();
+          await page.getByRole('menuitem',{name:'About iceCoder'}).click();
+          await page.locator('.modal-body').filter({hasText:'Version 1.2.3-test'}).waitFor();
+          await page.locator('.modal-btn.primary').filter({hasText:'Close'}).click();
+          await page.locator('.modal-overlay').waitFor({state:'detached'});
+          await general.click();
+          assert(await page.getByRole('switch',{name:'Show pet'}).isChecked());
+          await page.locator('.settings-locale-option[data-locale="zh"]').click();
+          await page.locator('html[lang="zh-CN"] .caption-sidebar[aria-label*="左侧边栏"]').waitFor();
+          await menus.last().hover();
+          await page.getByRole('menuitem',{name:'关于 iceCoder'}).waitFor();
+          const original = chatConnections;
+          sendMode!({type:'pong',frameSeq:1});
+          sendMode!({type:'pong',frameSeq:1});
+          await page.waitForTimeout(1200);
+          assert.equal(chatConnections,original,'duplicate frame interrupted a healthy connection');
+          sendMode!({type:'pong',frameSeq:3});
+          for (let i=0; i<60 && chatConnections===original; i++) await page.waitForTimeout(100);
+          assert.equal(chatConnections,original+1,'a sequence gap must fetch a new live snapshot');
+          console.log('PASS duplicate frame ignored, sequence gap reconnected');
+          console.log('PASS settings language round trip zh → en → zh, caption, file menu and about dialog');
+        }
         assert.deepEqual(errors,[]);
         console.log('PASS',width,'production navigation and reload');
       }
@@ -530,6 +858,7 @@ try{
             assert.equal(req.headers()['x-ice-review'],'1');
             posts++;
             view.pr={number:15,draft:true,title:payload.title,url:'https://github.com/fixture/demo/pull/15'};
+            view.reviews={partial:false,decisions:[{author:'amy',state:'changes_requested',text:'Check receipts'}]};
             view.comments=[{path:'src/checkout.ts',line:43,text:'<img src=x> Check boundary cases.',current:true}];
             return route.fulfill({json:{number:15,head}});
           }
@@ -556,7 +885,7 @@ try{
       await panel.locator('.ir-delivery input').fill('Fix validation');
       await panel.locator('.ir-delivery textarea').fill('Rechecked totals');
       const reopen = async (tab: string) => {
-        await page.locator('.workspace-dock .preview-tab .preview-icon').click();
+        await closeActiveTab(page);
         await panel.waitFor({state:'detached'});
         await page.evaluate(t => (window as any).review(t), tab);
       };
@@ -587,7 +916,7 @@ try{
       }
       await reopen('git');
       assert.equal(await panel.locator('.ir-commit textarea').inputValue(),'Improve button');
-      await panel.locator('.ir-tabs button').nth(2).click();
+      await panel.locator('.ir-tabs').getByText('PR / CI').click();
       await panel.locator('.ir-delivery input').waitFor();
       assert.equal(posts,0);
       const publish=panel.getByRole('button',{name:/创建草稿 PR|Create draft PR/});
@@ -599,6 +928,13 @@ try{
       await panel.locator('.ir-delivery h2').filter({hasText:'#15'}).waitFor();
       assert.equal(posts,1);
       assert.equal(await panel.locator('.ir-delivery img').count(),0);
+      assert.equal(await panel.locator('button.ir-delivery-location').count(),1);
+      assert.match(await panel.locator('button.ir-delivery-location').innerText(),/checkout\.ts.*43/);
+      const beforeFeedback = await page.locator('#chat-input').inputValue();
+      view.reviews!.decisions[0].text='Check receipts again';
+      await panel.getByRole('button',{name:/带回对话|Investigate/}).click();
+      await panel.getByText(/Check receipts again/).waitFor();
+      assert.equal(await page.locator('#chat-input').inputValue(),beforeFeedback);
       await panel.getByRole('button',{name:/只看异常|Show issues only/}).click();
       assert.equal(await panel.locator('.ir-check:visible').count(),1);
       await panel.getByRole('button',{name:/显示全部检查|Show all checks/}).click();
@@ -610,7 +946,7 @@ try{
       await page.waitForFunction(() => (document.querySelector('#chat-input') as HTMLTextAreaElement).value.includes('boundary cases'));
       assert.equal(await panel.count(), 1);
       const draft=await page.locator('#chat-input').inputValue();
-      assert(draft.includes('boundary cases') && draft.includes('Integration tests') && draft.includes(head));
+      assert(draft.includes('Check receipts again') && draft.includes('boundary cases') && draft.includes('Integration tests') && draft.includes(head));
       await page.evaluate(()=> (window as any).review('preview'));
       const dock = page.locator('.app-preview');
       const input=dock.locator('.preview-address input:visible');
@@ -631,14 +967,14 @@ try{
       await loaded.getByText('Local fixture').waitFor();
       assert.equal(await dock.locator('iframe').count(),2);
       assert.equal(await loaded.getByLabel('draft').inputValue(),'');
-      await dock.getByRole('tab').nth(1).click();
+      await dock.getByRole('tab').first().click();
       assert.equal(await loaded.getByLabel('draft').inputValue(),'keep me');
       await dock.getByRole('button',{name:/收起工作区|Hide workspace/}).click();
       await dock.waitFor({state:'hidden'});
       await page.evaluate(async()=>{ const path='/js/workspace-dock.ts'; (await import(path)).openWorkspace('toggle'); });
       await dock.waitFor();
       assert.equal(await loaded.getByLabel('draft').inputValue(),'keep me');
-      await dock.getByRole('tab').nth(1).press('Delete');
+      await dock.getByRole('tab').first().press('Delete');
       assert.equal(await dock.locator('iframe').count(),1);
       await page.evaluate(()=>{(window as any).sid='s2';(window as any).changed();});
       await dock.waitFor({state:'detached'});

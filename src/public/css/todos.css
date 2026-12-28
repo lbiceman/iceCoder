@@ -157,37 +157,6 @@
   flex-shrink: 0;
 }
 
-.todo-lightbox {
-  position: fixed;
-  inset: var(--window-caption-height) 0 0;
-  z-index: 40;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.todo-lightbox[hidden] {
-  display: none;
-}
-
-.todo-lightbox-hit {
-  position: absolute;
-  inset: 0;
-  border: none;
-  background: rgba(0, 0, 0, 0.72);
-  cursor: zoom-out;
-}
-
-.todo-lightbox img {
-  position: relative;
-  z-index: 1;
-  display: block;
-  max-width: min(960px, calc(100% - 48px));
-  max-height: calc(100% - 48px);
-  border-radius: 8px;
-  pointer-events: none;
-}
-
 html[data-shell="mobile"] .tasks-header {
   display: none;
 }

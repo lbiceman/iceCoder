@@ -60,6 +60,7 @@ export function createShellTool(workDir: string, sessionId = 'default'): Registe
         properties: {
           command: { type: 'string', description: 'Shell command to execute. Top-level field; alias: cmd. Not needed for list action' },
           timeout: { type: 'number', description: 'How long this call blocks, in ms. Foreground default and maximum are 300000 (5 min). For action:"check", omit to wait the full 5 minutes; values below 5000 are raised to 5000 and values above 300000 are cut to 300000. The wait ends early when the process exits. A foreground command still running at the end of the wait keeps running under the returned taskId. When background:true AND timeout is set, that value is a hard kill deadline for the background process and is not capped at 5 minutes.' },
+          write_directory: { type: 'string', description: 'Optional existing external directory needed for writes by a script. Requires explicit user approval for this command only. Prefer exact file tools for individual files.' },
           background: { type: 'boolean', description: 'Run command in background, returns task_id immediately', default: false },
           task_id: { type: 'string', description: 'Task ID for checking or stopping a background task' },
           action: { type: 'string', description: 'For background management: "check" (block until the task exits or timeout, max 5 min), "stop" (kill task), "list" (list all tasks)' },

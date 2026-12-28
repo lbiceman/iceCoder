@@ -112,6 +112,8 @@ export const ChatWebSocket = (() => {
   let wsHeartbeatTimer = null;
   let wsSyncTimer = null;
   let wsConnectTimeout = null;
+  let switchTimer: ReturnType<typeof setTimeout> | undefined;
+  let dropSocket: (() => void) | undefined;
 
   let remoteToken = null;
   const outbox = new ChatOutbox(64,localTabStorage());
@@ -138,12 +140,14 @@ export const ChatWebSocket = (() => {
 
   function connect(token) {
     remoteToken = token || null;
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
     if (chatWs) {
       if (chatWs.readyState === WebSocket.OPEN || chatWs.readyState === WebSocket.CONNECTING) {
         return;
       }
-      try { chatWs.close(); } catch (_e) { /* ignore */ }
       chatWs = null;
+      clearSubscription();
     }
     if (wsHeartbeatTimer) { clearInterval(wsHeartbeatTimer); wsHeartbeatTimer = null; }
     if (wsConnectTimeout) { clearTimeout(wsConnectTimeout); wsConnectTimeout = null; }
@@ -160,36 +164,60 @@ export const ChatWebSocket = (() => {
     if (preferred) {
       wsUrl += (remoteToken ? '&' : '?') + 'resume=' + encodeURIComponent(preferred);
     }
+    wsUrl += (wsUrl.includes('?') ? '&' : '?') + 'seq=1';
     const socket = chatWs = new WebSocket(wsUrl);
+    let lastFrameAt = Date.now();
+    let sequence = 0;
+
+    function lost() {
+      if (chatWs !== socket) return;
+      chatWs = null;
+      dropSocket = undefined;
+      clearSubscription();
+      clearInterval(wsHeartbeatTimer);
+      wsHeartbeatTimer = null;
+      clearTimeout(wsConnectTimeout);
+      wsConnectTimeout = null;
+      try { socket.close(); } catch { /* disconnected */ }
+      scheduleReconnect();
+      emit('close', {});
+    }
+    dropSocket = lost;
 
     wsConnectTimeout = setTimeout(() => {
       wsConnectTimeout = null;
       if (chatWs === socket && !serverId) {
-        try { chatWs.close(); } catch (_e) { /* ignore */ }
+        lost();
       }
     }, 20000);
 
     chatWs.onmessage = (e) => {
       if (chatWs !== socket) return;
+      let data;
+      try { data = JSON.parse(e.data); }
+      catch { return lost(); }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return lost();
       try {
-        const data = JSON.parse(e.data);
+        if (data.frameSeq !== undefined) {
+          if (!Number.isSafeInteger(data.frameSeq) || data.frameSeq < 1) return lost();
+          if (data.frameSeq <= sequence) return;
+          if (data.frameSeq !== sequence + 1) return lost();
+          sequence = data.frameSeq;
+        }
+        lastFrameAt = Date.now();
         handleMessage(data);
-      } catch (_err) { /* ignore */ }
+      } catch (err) {
+        console.warn('[chat] Unable to apply incoming frame', err);
+      }
     };
 
-    chatWs.onclose = () => {
-      if (chatWs !== socket) return;
-      clearSubscription();
-      if (wsConnectTimeout) { clearTimeout(wsConnectTimeout); wsConnectTimeout = null; }
-      emit('close', {});
-      scheduleReconnect();
-    };
-
+    chatWs.onclose = lost;
     chatWs.onerror = () => { /* onclose handles it */ };
 
     wsHeartbeatTimer = setInterval(() => {
-      if (isConnected()) {
-        chatWs.send(JSON.stringify({ type: 'ping' }));
+      if (chatWs === socket && isConnected()) {
+        if (Date.now() - lastFrameAt >= 45000) return lost();
+        try { socket.send(JSON.stringify({ type: 'ping' })); } catch { lost(); }
       }
     }, 15000);
   }
@@ -374,6 +402,7 @@ export const ChatWebSocket = (() => {
       case 'session_switched':
         if (data.ok && data.sessionId) subscribed = data.sessionId;
         if (data.ok ? data.sessionId === switching : !data.targetId || data.targetId === switching) switching = '';
+        if (!switching) clearTimeout(switchTimer);
         outbox.subscribe(subscribed, serverId);
         emit('session_switched', data);
         flushQueuedMessages();
@@ -498,6 +527,7 @@ export const ChatWebSocket = (() => {
   }
 
   function clearSubscription() {
+    clearTimeout(switchTimer);
     clearTimeout(receiptTimer);
     serverId = subscribed = switching = '';
     canCheckDelivery = false;
@@ -552,15 +582,23 @@ export const ChatWebSocket = (() => {
       return true;
     }
     if (!isConnected()) return false;
-    if (msg.type === 'switch_session') switching = msg.sessionId;
+    if (msg.type === 'switch_session') {
+      // A stalled subscription can still receive pongs. Never leave its outbox blocked forever.
+      clearTimeout(switchTimer);
+      switching = msg.sessionId;
+      const socket = chatWs;
+      switchTimer = setTimeout(() => {
+        if (socket === chatWs && switching === msg.sessionId) dropSocket?.();
+      }, 15000);
+    }
     else if (switching || subscribed !== (getViewportSessionId() || 'default')) return false;
     try { chatWs.send(JSON.stringify(msg)); }
     catch { chatWs.close(); return false; }
     return true;
   }
 
-  function sendRestoreRuntime(messageId) {
-    return send({ type: 'restore_runtime', messageId });
+  function sendRestoreRuntime(messageId, approvedReadOnly = []) {
+    return send({ type: 'restore_runtime', messageId, approvedReadOnly });
   }
 
   function sendDeleteUserMessage(messageId) {
@@ -624,7 +662,8 @@ export const ChatWebSocket = (() => {
   function scheduleReconnect() {
     stopSyncPolling();
     if (wsReconnectTimer) return;
-    const delay = Math.min(1000 * Math.pow(2, wsReconnectAttempts), 30000);
+    const backoff = Math.min(1000 * Math.pow(2, wsReconnectAttempts), 30000);
+    const delay = Math.round(backoff * (0.8 + Math.random() * 0.2));
     wsReconnectAttempts++;
     wsReconnectTimer = setTimeout(() => {
       wsReconnectTimer = null;
@@ -654,14 +693,16 @@ export const ChatWebSocket = (() => {
   }
 
   function disconnect() {
+    dropSocket = undefined;
     clearSubscription();
     clearTimeout(wsConnectTimeout);
     stopSyncPolling();
     if (wsHeartbeatTimer) { clearInterval(wsHeartbeatTimer); wsHeartbeatTimer = null; }
     if (wsReconnectTimer) { clearTimeout(wsReconnectTimer); wsReconnectTimer = null; }
     if (chatWs) {
-      try { chatWs.close(); } catch (_e) { /* ignore */ }
+      const socket = chatWs;
       chatWs = null;
+      try { socket.close(); } catch (_e) { /* ignore */ }
     }
   }
 

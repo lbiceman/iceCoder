@@ -14,6 +14,9 @@ import type { MemoryHeader } from './types.js';
 
 /** A request for transient use overrides both direct saving and inferred preferences. */
 export function declinesMemoryWrite(message: string): boolean {
+  // Distinguish the scope of a request from an instruction to remember a
+  // durable rule. "This time, remember my preference" has no exclusivity.
+  if (/(?:仅限|仅在|只在|只限|只用于|仅用于|仅供|只对|只限于)(?:本轮|这轮|这一次|这次|本次|当前|这个)(?:对话|聊天|会话|任务|请求|使用|有效|生效|回答|回复|[，。！？,!?\s]|$)|(?:这次|本次|本轮|这轮)(?:对话|会话|聊天|任务)?(?:结束后?|之后|过后)(?:就)?(?:忘掉|忘记|清除)|\b(?:(?:just|only) for (?:this|the current) (?:turn|task|chat|session|request|conversation|reply)|this (?:turn|task|request|conversation|reply) only|for this time only)\b/i.test(message)) return true;
   return /(?:不要|不用|无需|不必|请勿|禁止|别|勿)\s*(?:再|帮我|为我|自动|长期)?\s*(?:记住|记下|(?:写入?|保存到?|存入|更新|添加)(?:到|为|成)?(?:我的|你的)?(?:长期|永久|项目|用户)?记忆)|(?:仅限|只在|仅在|只用于)(?:当前|这个|本次|这次)(?:对话|会话|聊天)|\b(?:do not|don['’]t|never)\s+(?:remember|keep in mind|(?:store|save|memorize)\s+(?:this|that|it|my|in memory))\b|\b(?:this (?:chat|session) only|off the record)\b/i.test(message);
 }
 

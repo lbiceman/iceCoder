@@ -7,6 +7,7 @@
  */
 
 import fs from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -63,8 +64,20 @@ function readJsonFile(file: string): unknown | null {
 }
 
 function writeJsonFile(file: string, value: unknown): void {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2), 'utf8');
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 });
+    if (process.platform === 'win32') {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.nlink === 1 && !(stat.mode & 0o200)
+        && !path.relative(file, fs.realpathSync.native(file))) fs.chmodSync(file, stat.mode | 0o200);
+    }
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* Keep the original error. */ }
+    throw error;
+  }
 }
 
 function parseAbsoluteDir(raw: unknown): string | null {

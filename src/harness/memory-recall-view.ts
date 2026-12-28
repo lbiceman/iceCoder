@@ -73,29 +73,39 @@ function getMemoryDecayStatusFromMs(
 export function fitMemoryPrompt(items: StructuredMemoryItem[], method: string, budget: number) {
   const accepted: StructuredMemoryItem[] = [];
   const seen = new Set<string>();
+  const excerpts = new Map<number, string[]>();
   let prompt = '';
   const fits = (s: string) => estimateMessageTokens({ role: 'user', content: s }) <= budget;
+
+  // Reserve readable excerpts in retrieval order before spending spare tokens
+  // on detail. Facts are atomic: truncating a qualifier can reverse its meaning.
   for (const item of items) {
     const key = (item.fact ?? item.content ?? '').trim().replace(/\s+/g, ' ');
     if (!key || seen.has(key)) continue;
-    let next = item;
-    let candidate = buildCoNMemoryPrompt([...accepted, next], method);
-    if (!fits(candidate)) {
-      if (!item.content) continue;
-      let lo = 0, hi = item.content.length;
-      while (lo < hi) {
-        const n = Math.ceil((lo + hi) / 2);
-        const excerpt = { ...item, content: item.content.slice(0, n) + '…' };
-        if (fits(buildCoNMemoryPrompt([...accepted, excerpt], method))) lo = n;
-        else hi = n - 1;
-      }
-      if (lo < 80) continue;
-      next = { ...item, content: item.content.slice(0, lo) + '…' };
-      candidate = buildCoNMemoryPrompt([...accepted, next], method);
-    }
-    accepted.push(next);
+    const chars = item.fact || !item.content ? [] : Array.from(item.content);
+    const preview = chars.length > 80 ? { ...item, content: chars.slice(0, 80).join('') + '…' } : item;
+    const candidate = buildCoNMemoryPrompt([...accepted, preview], method);
+    if (!fits(candidate)) continue;
+    if (preview !== item) excerpts.set(accepted.length, chars);
+    accepted.push(preview);
     seen.add(key);
     prompt = candidate;
+  }
+  for (const [index, chars] of excerpts) {
+    const render = (size: number) => {
+      const content = chars.slice(0, size).join('') + (size < chars.length ? '…' : '');
+      accepted[index] = { ...accepted[index], content };
+      return buildCoNMemoryPrompt(accepted, method);
+    };
+    const full = render(chars.length);
+    if (fits(full)) { prompt = full; continue; }
+    let lo = 80, hi = chars.length - 1;
+    while (lo < hi) {
+      const n = Math.ceil((lo + hi) / 2);
+      if (fits(render(n))) lo = n;
+      else hi = n - 1;
+    }
+    prompt = render(lo);
   }
   return { prompt, sources: new Set(accepted.map(item => item.filename)) };
 }
@@ -106,8 +116,8 @@ export async function buildStructuredMemoryItems(
   facts: FactEntry[],
 ): Promise<StructuredMemoryItem[]> {
   // Apply file-level filtering and dedup to the corresponding facts, too.
-  const selected = new Set(memories.map(m => m.filename));
-  const eligible = facts.filter(f => selected.has(f.sourceFile) && f.factText.trim());
+  const selected = new Map(memories.map(m => [m.filename, m.mtimeMs]));
+  const eligible = facts.filter(f => selected.has(f.sourceFile) && selected.get(f.sourceFile) === f.mtimeMs && f.factText.trim());
   if (eligible.length > 0) {
     const covered = new Set(eligible.map(f => f.sourceFile));
     const fallback = await buildFileGranularityItems(memories.filter(m => !covered.has(m.filename)));

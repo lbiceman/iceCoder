@@ -1,4 +1,7 @@
+import { intlLocale } from './i18n.ts';
+import { wt } from './locales/workbench.ts';
 import { el, tr } from './review-ui.ts';
+import { keys } from './models/shortcut-keys.ts';
 import type { TabHost, TabView } from './workspace-types.ts';
 import { action } from './views/preview-controls.ts';
 import { sourceSyntax } from './models/source-syntax.ts';
@@ -8,7 +11,7 @@ import type { ViewPosition } from './workspace-types.ts';
 
 export function mountText(host: TabHost, file: string): TabView {
   const bar = el('div', 'workspace-bar');
-  const back = action('back', tr('返回调用位置 · Alt+←', 'Back to caller · Alt+←'), host.returnToSource);
+  const back = action('back', wt('source.caller'), host.returnToSource);
   const syncBackButton = () => { back.hidden = !host.canReturn(); };
   syncBackButton();
   bar.append(back);
@@ -18,7 +21,7 @@ export function mountText(host: TabHost, file: string): TabView {
   const status = el('div', 'workspace-status');
   const find = el('input', 'workspace-search');
   find.type = 'search';
-  find.placeholder = tr('在文件中查找 · Enter 下一处', 'Find in file · Enter for next');
+  find.placeholder = wt('source.find');
   find.ariaLabel = find.placeholder;
   let controller: AbortController;
   let lines: string[] = [];
@@ -33,13 +36,38 @@ export function mountText(host: TabHost, file: string): TabView {
   const searchBar = el('div', 'workspace-find');
   const count = el('small');
   count.setAttribute('role', 'status');
-  const prev = action('down', tr('上一匹配行 · Shift+Enter', 'Previous matching line · Shift+Enter'), () => step(-1));
-  const next = action('down', tr('下一匹配行 · Enter', 'Next matching line · Enter'), () => step(1));
+  const prev = action('down', wt('source.previousMatch'), () => step(-1));
+  const next = action('down', wt('source.nextMatch'), () => step(1));
   prev.classList.add('workspace-prev');
-  searchBar.append(find, count, prev, next);
+  const findToggle = action('search',tr('在文件中查找','Find in file') + ' · ' + keys.find, () => {
+    if (searchBar.hidden) showFind();
+    else hideFind();
+  });
+  findToggle.ariaExpanded = 'false';
+  searchBar.hidden = true;
+  function showFind() {
+    searchBar.hidden = false;
+    findToggle.ariaExpanded = 'true';
+    find.focus({preventScroll:true});
+    find.select();
+  }
+  function hideFind() {
+    searchBar.hidden = true;
+    findToggle.ariaExpanded = 'false';
+    find.value = '';
+    search(selected);
+    code.focus({preventScroll:true});
+  }
+  searchBar.append(find, count, prev, next, action('close', tr('关闭查找','Close find'), hideFind));
+  searchBar.onkeydown = event => {
+    if (event.key !== 'Escape' || event.isComposing) return;
+    event.preventDefault();
+    event.stopPropagation();
+    hideFind();
+  };
   code.tabIndex = 0;
   code.ariaLabel = file;
-  const quote = action('chat', tr('引用文件或选中的代码', 'Attach file or selected code'), () => {
+  const quote = action('chat', wt('source.quote'), () => {
     const selection = window.getSelection();
     if (selection && !selection.isCollapsed && code.contains(selection.anchorNode) && code.contains(selection.focusNode)) {
       const range = selection.getRangeAt(0);
@@ -53,38 +81,24 @@ export function mountText(host: TabHost, file: string): TabView {
     attachReference(host, file + (selected < 0 ? '' : ':' + (selected + 1)));
   });
   quote.onmousedown = event => event.preventDefault();
-  const definition = el('button', 'workspace-definition', tr('定义', 'Definition'));
-  definition.title = tr('点击标识符后按 F12，或 Ctrl / ⌘ 点击标识符', 'Select a symbol and press F12, or Ctrl / ⌘ click');
+  const definition = el('button', 'workspace-definition', wt('source.definition'));
+  definition.title = wt('source.definitionHint');
   definition.disabled = true;
   definition.onclick = () => void jump();
-  bar.append(path, el('small', '', tr('只读', 'Read only')), definition, action('reload', tr('重新读取', 'Reload file'), load), quote);
+  bar.append(path, el('small', '', wt('source.readOnly')), definition, findToggle, action('reload', wt('source.reload'), load), quote);
   host.page.append(bar, searchBar, code, status);
 
   function select(index: number, reveal = false) {
     lookup?.abort();
-    const old = code.children[selected];
-    old?.classList.remove('is-current');
-    if (old?.querySelector('mark')) source.paint(selected, old as HTMLElement);
     selected = index;
     definition.disabled = index < 0;
     column = 1;
-    if (reveal) source?.reveal(index);
-    const row = code.children[selected];
-    row?.classList.add('is-current');
     const position = matches.indexOf(selected);
     count.textContent = !find.value ? '' : (position + 1) + ' / ' + matches.length;
     status.textContent = selected < 0 ? info : file + ':' + (selected + 1);
-    if (!row) return;
-    let target = row;
-    if (position >= 0) {
-      const text = lines[selected];
-      const offset = text.toLowerCase().indexOf(find.value.toLowerCase());
-      const end = offset + find.value.length;
-      column = offset + 1;
-      source.paint(selected, row as HTMLElement, {from:offset, to:end});
-      target = row.querySelector('mark');
-    }
-    if (reveal) target.scrollIntoView({ block: 'center', inline: 'nearest' });
+    const from = position < 0 ? -1 : lines[selected].toLowerCase().indexOf(find.value.toLowerCase());
+    if (from >= 0) column = from + 1;
+    source?.select(index, reveal, from < 0 ? undefined : { from, to: from + find.value.length });
   }
 
   function step(direction: number) {
@@ -103,7 +117,7 @@ export function mountText(host: TabHost, file: string): TabView {
     if (!query) return select(prefer);
     if (matches.length) return select(matches.includes(prefer) ? prefer : matches[0], true);
     select(-1);
-    status.textContent = tr('没有匹配项', 'No matches');
+    status.textContent = wt('source.noMatches');
   }
   function goToLine(line: number) {
     requestedLine = line;
@@ -112,7 +126,7 @@ export function mountText(host: TabHost, file: string): TabView {
     find.value = '';
     search();
     if (line > lines.length) {
-      status.textContent = tr('行号超出预览范围，请检查文件是否已更改。', 'Line outside preview. Check for changes.');
+      status.textContent = wt('source.outside');
       return;
     }
     select(line - 1, true);
@@ -121,19 +135,13 @@ export function mountText(host: TabHost, file: string): TabView {
   find.onkeydown = event => {
     if (event.isComposing) return;
     if (event.key === 'Enter') step(event.shiftKey ? -1 : 1);
-    if (event.key === 'Escape' && find.value) {
-      event.preventDefault();
-      event.stopPropagation();
-      find.value = '';
-      search();
-    }
   };
   async function jump() {
     if (selected < 0) return;
     lookup?.abort();
     lookup = new AbortController();
     const { signal } = lookup;
-    status.textContent = tr('正在查找定义…', 'Looking up definition…');
+    status.textContent = wt('source.finding');
     try {
       const res = await fetch('/api/workspace/definition', {method:'POST', signal,
         headers:{'Content-Type':'application/json', 'X-Ice-Workspace':'1'},
@@ -144,7 +152,7 @@ export function mountText(host: TabHost, file: string): TabView {
       if (data.definition) {
         status.textContent = file + ':' + (selected + 1);
         host.openFile(data.definition.path, data.definition.line);
-      } else status.textContent = tr('未找到项目内的定义', 'No definition in this project');
+      } else status.textContent = wt('source.noDefinition');
     } catch (err) {
       if (!signal.aborted) status.textContent = (err as Error).message;
     }
@@ -176,7 +184,7 @@ export function mountText(host: TabHost, file: string): TabView {
     lookup?.abort();
     controller = new AbortController();
     const { signal } = controller;
-    status.textContent = tr('正在读取…', 'Loading…');
+    status.textContent = wt('source.loading');
     find.disabled = quote.disabled = true;
     try {
       const res = await fetch('/api/workspace/text', {method:'POST', signal,
@@ -188,12 +196,12 @@ export function mountText(host: TabHost, file: string): TabView {
       const input = data.text.split(/\r\n?|\n/, 10001);
       const truncated = data.truncated || input.length > 10000;
       const nextLines = input.slice(0, 10000);
-      const summary = data.bytes.toLocaleString() + ' B · ' + (truncated ? tr('仅显示文件开头', 'Preview truncated') : nextLines.length + tr(' 行', ' lines'));
+      const summary = data.bytes.toLocaleString(intlLocale()) + ' B · ' + (truncated ? wt('source.truncated') : wt(nextLines.length === 1 ? 'source.oneLine' : 'source.lineCount', { count: nextLines.length.toLocaleString(intlLocale()) }));
       if (lines.length === nextLines.length && lines.every((line, i) => line === nextLines[i])) {
         info = summary;
         find.disabled = quote.disabled = false;
         if (requestedLine) goToLine(requestedLine);
-        else status.textContent = selected >= 0 ? file + ':' + (selected + 1) : find.value ? tr('没有匹配项', 'No matches') : info;
+        else status.textContent = selected >= 0 ? file + ':' + (selected + 1) : find.value ? wt('source.noMatches') : info;
         return;
       }
       const syntax = await sourceSyntax(file, nextLines).catch(() => ({ tokens: new Map(), ends: new Map() }));
@@ -201,6 +209,7 @@ export function mountText(host: TabHost, file: string): TabView {
       const top = restored?.top ?? code.scrollTop;
       const left = restored?.left ?? code.scrollLeft;
       lines = nextLines;
+      source?.dispose();
       source = renderSource(code, lines, syntax, restored?.folded || Array.from(source?.folded || []));
       info = summary;
       find.disabled = quote.disabled = false;
@@ -208,6 +217,8 @@ export function mountText(host: TabHost, file: string): TabView {
       else {
         if (restored) {
           find.value = restored.query || '';
+          searchBar.hidden = !find.value;
+          findToggle.ariaExpanded = String(!searchBar.hidden);
           selected = (restored.line || 0) - 1;
         }
         search(selected < lines.length ? selected : -1);
@@ -216,6 +227,8 @@ export function mountText(host: TabHost, file: string): TabView {
       restored = undefined;
     } catch (err) {
       if (!signal.aborted) {
+        source?.dispose();
+        source = undefined;
         code.replaceChildren();
         requestedLine = 0;
         lines = [];
@@ -230,6 +243,7 @@ export function mountText(host: TabHost, file: string): TabView {
   search();
   void load();
   return {
+    find: showFind,
     refresh: load,
     syncBackButton,
     activate(target) {
@@ -241,6 +255,6 @@ export function mountText(host: TabHost, file: string): TabView {
       folded: Array.from(source?.folded || []), query:find.value }),
     restore(position) { restored = position; },
     deactivate() { lookup?.abort(); },
-    dispose() { controller?.abort(); lookup?.abort(); },
+    dispose() { source?.dispose(); controller?.abort(); lookup?.abort(); },
   };
 }

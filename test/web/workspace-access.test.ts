@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import type { IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { isLocalWorkbenchRequest, readWorkspaceText } from '../../src/web/workspace-access.js';
+import { isLocalWorkbenchRequest, readWorkspaceImage, readWorkspaceText } from '../../src/web/workspace-access.js';
 
 describe('local file and terminal access', () => {
   const request = (headers: Record<string, string> = {}, remoteAddress = '127.0.0.1') => ({
@@ -36,6 +36,20 @@ describe('readWorkspaceText', () => {
     await mkdir(root);
   });
   afterEach(() => rm(temp, { recursive: true, force: true }));
+
+  it('returns original image bytes and rejects active content, oversized files and outside links', async () => {
+    const buffer = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==','base64');
+    await writeFile(path.join(root, '示例.PNG'), buffer);
+    expect(await readWorkspaceImage(root, '示例.PNG')).toEqual({buffer, mime:'image/png'});
+    await writeFile(path.join(root,'fake.png'), '<svg onload="alert()"/>');
+    await expect(readWorkspaceImage(root, 'fake.png')).rejects.toThrow(/格式/);
+    await writeFile(path.join(root,'large.jpg'), Buffer.alloc(20 * 1024 * 1024 + 1));
+    await expect(readWorkspaceImage(root, 'large.jpg')).rejects.toThrow(/20 MB/);
+    await mkdir(path.join(temp,'outside'));
+    await writeFile(path.join(temp,'outside','photo.png'), buffer);
+    await symlink(path.join(temp,'outside'), path.join(root,'link'),'junction');
+    await expect(readWorkspaceImage(root, 'link/photo.png')).rejects.toThrow(/工作区/);
+  });
 
   it('reads UTF-8 without modifying it, including empty files', async () => {
     const text = '你好\r\n<main>内容</main>';

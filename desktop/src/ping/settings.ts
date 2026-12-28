@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ASK_CROP_PX, normalizeCropPx } from './geometry';
-import { resolveSharedShellDir } from '../paths';
+import { resolveSharedShellDir, writeIdentityJson } from '../paths';
 
 const FILE_NAME = 'screen-ping.json';
 
@@ -58,10 +58,6 @@ export function writeScreenPingSettings(patch: Partial<ScreenPingSettings>): Scr
     cropWidth: patch.cropWidth !== undefined ? normalizeCropPx(patch.cropWidth, current.cropWidth) : current.cropWidth,
     cropHeight: patch.cropHeight !== undefined ? normalizeCropPx(patch.cropHeight, current.cropHeight) : current.cropHeight,
   };
-  const file = settingsPath();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(next, null, 2));
-  fs.renameSync(tmp, file);
+  writeIdentityJson(FILE_NAME, next);
   return next;
 }

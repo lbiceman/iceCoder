@@ -67,6 +67,8 @@ export interface ProviderConfig {
  * 防漂移测试：`test/public/etl-prefs-parity.test.ts`（两端一致）、`test/web/config-ice-etl-prefs-route.test.ts`（路由清单）
  */
 export interface IceEtlPrefs {
+  /** 显示聊天区宠物，与工作区和任务通知开关相互独立。 */
+  showPet: boolean;
   showTransparencyPanel: boolean;
   panelDefaultExpanded: boolean;
   /** 右侧工作台宽度（px），拖拽后写入，范围 240–640 */

@@ -1,6 +1,7 @@
 import { el, tr } from './review-ui.ts';
 import { previewLabel, previewAddress, suggestedApps } from './models/preview-url.ts';
 import { action, emptyPreview, mark } from './views/preview-controls.ts';
+import { singleTabActions } from './views/workspace-tabs.ts';
 import type { TabHost, TabView } from './workspace-types.ts';
 
 export function mountPreview(host: TabHost, initial?: URL): TabView {
@@ -41,7 +42,7 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
     host.toChat();
     input.focus();
   });
-  bar.append(reload, field, compact, external, discuss);
+  bar.append(reload, field, compact, external, discuss, singleTabActions('preview',host));
   const error = el('div', 'preview-error');
   error.setAttribute('role', 'alert');
   page.append(bar, error, stage);

@@ -61,6 +61,7 @@ describe('PATCH /api/config/ice-etl-prefs（allowedKeys 与 DEFAULT 一致性）
   it('DEFAULT_ICE_ETL_PREFS 的每个键都能被接受（locked allowedKeys ⊇ DEFAULT）', async () => {
     const port = await startTestServer();
     const cases: Record<string, unknown> = {
+      showPet: false,
       showTransparencyPanel: false,
       panelDefaultExpanded: false,
       panelWidth: 380,
@@ -99,6 +100,7 @@ describe('PATCH /api/config/ice-etl-prefs（allowedKeys 与 DEFAULT 一致性）
       { key: 'panelDefaultExpanded', bad: 1, errorPattern: /panelDefaultExpanded 须为 boolean/ },
       { key: 'panelWidth', bad: 'wide', errorPattern: /panelWidth 须为 number/ },
       { key: 'sidebarWidth', bad: 'wide', errorPattern: /sidebarWidth 须为 number/ },
+      { key: 'showPet', bad: 'false', errorPattern: /showPet 须为 boolean/ },
       { key: 'taskDoneNotification', bad: 'true', errorPattern: /taskDoneNotification 须为 boolean/ },
       { key: 'panelAutoCollapse', bad: 'yes', errorPattern: /panelAutoCollapse 须为 boolean/ },
     ];

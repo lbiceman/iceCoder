@@ -6,6 +6,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../runtime/data-write.js';
 import path from 'node:path';
 
 import { getBackgroundTaskManagerFor } from '../tools/background-task-manager.js';
@@ -51,7 +52,7 @@ export async function writeSessionBgTasks(
     tasks,
     updatedAt: Date.now(),
   };
-  await fs.writeFile(file, JSON.stringify(payload, null, 2), 'utf-8');
+  await writeFileAtomic(file, JSON.stringify(payload, null, 2));
 }
 
 export async function clearSessionBgTasks(

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
@@ -42,17 +43,20 @@ export function windowsSandboxCache(): string {
   return physicalPath(path.join(local, 'iceCoder', 'sandbox'));
 }
 
+/** A real directory that cannot be granted to a process sandbox. */
+export class UnsafeSandboxRootError extends Error {}
+
 export function sandboxRoot(workDir: string) {
   const root = realpathSync.native(workDir);
   if (root === path.parse(root).root || within(root,physicalPath(homedir())) ||
       within(root,physicalPath(tmpdir())) || within(root,physicalPath(resolveMainConfigPath())) ||
       (process.platform === 'win32' && (!/^[a-z]:\\/i.test(root) ||
         within(root,physicalPath(process.env.SystemRoot || 'C:\\Windows'))))) {
-    throw Error('沙箱需要独立的项目目录，不能使用磁盘根目录、主目录或包含宿主配置的目录。');
+    throw new UnsafeSandboxRootError('沙箱需要独立的项目目录，不能使用磁盘根目录、主目录或包含宿主配置的目录。');
   }
   if (process.platform === 'win32') {
     const cache = windowsSandboxCache();
-    if (within(root, cache) || within(cache, root)) throw Error('请在沙箱运行目录之外选择工作区。');
+    if (within(root, cache) || within(cache, root)) throw new UnsafeSandboxRootError('请在沙箱运行目录之外选择工作区。');
   }
   return root;
 }
@@ -68,11 +72,50 @@ export function checkFileBoundary(root: string, candidate: string) {
   }
 }
 
+export interface SandboxGrant {
+  workspace: string;
+  files: string[];
+  copyTrees?: string[];
+  directories: string[];
+  signal?: AbortSignal;
+}
+
+// No global/session allowlist. The harness creates one grant after confirmation
+// and passes it only down the async call chain of the specific tool invocation.
+const access = new AsyncLocalStorage<SandboxGrant>();
+export function withSandboxGrant<T>(grant: SandboxGrant | undefined, run: () => T): T {
+  return grant ? access.run(grant,run) : access.exit(run);
+}
+
+export function approvedTarget(grant: SandboxGrant | undefined, workspace: string, target: string) {
+  if (!grant || grant.signal?.aborted || grant.workspace !== path.resolve(workspace)) return false;
+  const absolute = path.resolve(workspace,target);
+  if (!grant.files.includes(absolute) && !grant.copyTrees?.some(dir=>within(dir,absolute))) return false;
+  try { return physicalPath(absolute) === absolute; } catch { return false; }
+}
+
+export function approvedCommandDirectories(workspace: string) {
+  const grant = access.getStore();
+  if (!grant || !grant.directories.length) return [];
+  if (grant.signal?.aborted || grant.workspace !== path.resolve(workspace) || !sandboxEnabled())
+    throw Error('沙箱授权已失效。');
+  return grant.directories.map(dir => {
+    if (sandboxRoot(dir) !== dir || !statSync(dir).isDirectory()) throw Error('授权目录已变化。');
+    return dir;
+  });
+}
+
 /** File tools execute in the service. Apply this even with permission prompts disabled. */
 export function fileSandboxError(workDir:string, ...targets:string[]): string | undefined {
   try {
-    if (!sandboxEnabled()) return;
+    if (!sandboxEnabled()) {
+      if (access.getStore()) throw Error('沙箱授权已失效。');
+      return;
+    }
     const root = sandboxRoot(workDir);
-    for (const target of targets) checkFileBoundary(root,path.resolve(workDir,target));
+    for (const target of targets) {
+      const absolute = path.resolve(workDir,target);
+      checkFileBoundary(approvedTarget(access.getStore(),workDir,target) ? absolute : root,absolute);
+    }
   } catch (err) { return '[Sandbox] '+(err as Error).message; }
 }

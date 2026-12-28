@@ -7,6 +7,19 @@ import { inspectCode } from '../../tools/builtin/code-intelligence.js';
 import { changeReview, compareReview, GitWorkspaceError, reviewDiff, reviewOverview, reviewStatus, reviewWorktrees } from '../../tools/builtin/git-review.js';
 import { createDraft, readDelivery } from '../../tools/builtin/github-delivery.js';
 import { isSessionRuntimeBusy } from '../session-runtime-busy.js';
+import { compareCommits, gitHistory } from '../../tools/builtin/git-history.js';
+import { changeRepository, isRepositoryAction, repositoryInfo } from '../../tools/builtin/git-operations.js';
+import { gitErrorMessage, type GitLocale } from '../../tools/builtin/git-review-errors.js';
+import { WorkspaceBusyError } from '../../core/workspace-coordinator.js';
+
+function reviewLocale(header?: string): GitLocale {
+  return /^en(?:[-,;]|$)/i.test(header || '') ? 'en' : 'zh';
+}
+
+function reviewFailure(err: unknown, locale: GitLocale) {
+  if (err instanceof WorkspaceBusyError && locale === 'en') err = new GitWorkspaceError('workspace_busy');
+  return { error: gitErrorMessage(err, locale), code: err instanceof GitWorkspaceError ? err.code : undefined };
+}
 
 interface ReviewDependencies {
   sessionsDir: string;
@@ -24,6 +37,7 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
   });
 
   router.route('/:id/review').get(async (req, res) => {
+    const locale = reviewLocale(req.get('Accept-Language'));
     res.setHeader('Cache-Control', 'no-store');
     const id = String(req.params.id);
     if (rejectUnsafeSessionId(res, id)) return;
@@ -31,6 +45,21 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
     try {
       if (req.query.view === 'overview') {
         res.json(await reviewOverview(workspaceRoot));
+        return;
+      }
+      if (req.query.view === 'history') {
+        res.json(await gitHistory(workspaceRoot, typeof req.query.start === 'string' ? req.query.start : undefined,
+          Number(req.query.offset ?? 0), typeof req.query.path === 'string' ? req.query.path : undefined));
+        return;
+      }
+      if (req.query.view === 'repository') {
+        res.json(await repositoryInfo(workspaceRoot));
+        return;
+      }
+      if (req.query.view === 'range') {
+        res.json(await compareCommits(workspaceRoot, String(req.query.from || ''), String(req.query.to || ''),
+          typeof req.query.path === 'string' ? req.query.path : undefined,
+          typeof req.query.revision === 'string' ? req.query.revision : undefined));
         return;
       }
       if (req.query.view === 'compare' && typeof req.query.branch === 'string') {
@@ -44,13 +73,13 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
         return;
       }
       if (req.query.view === 'worktrees') {
-        res.json(await reviewWorktrees(workspaceRoot));
+        res.json(await reviewWorktrees(workspaceRoot, locale));
         return;
       }
       if (req.query.view === 'diagnostics' && typeof req.query.path === 'string') {
         const status = await reviewStatus(workspaceRoot);
         const file = status.files.find(f => f.path === req.query.path && f.status !== 'D');
-        if (!file) throw new Error('请刷新变更列表。');
+        if (!file) throw new GitWorkspaceError('refresh_files');
         res.json(await inspectCode(workspaceRoot, { path: file.path, action: 'diagnostics', limit: 15 }));
         return;
       }
@@ -64,24 +93,29 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
         res.json({ available: false });
         return;
       }
-      res.status(409).json({ error: (err as Error).message, code });
+      res.status(409).json(reviewFailure(err, locale));
     }
   }).post(async (req, res) => {
+    const locale = reviewLocale(req.get('Accept-Language'));
     const id = String(req.params.id);
     if (rejectUnsafeSessionId(res, id)) return;
     if (!req.is('application/json') || req.get('X-Ice-Review') !== '1' || !req.body?.version) {
-      res.status(400).json({ error: 'Invalid review request' });
+      res.status(400).json(reviewFailure(new GitWorkspaceError('invalid_request'), locale));
       return;
     }
     if (isSessionRuntimeBusy(id)) {
-      res.status(409).json({ error: '正在执行任务，请在完成后操作。' });
+      res.status(409).json(reviewFailure(new GitWorkspaceError('session_busy'), locale));
       return;
     }
     const { workspaceRoot } = await resolveEffectiveWorkspaceRoot(sessionsDir, id);
     try {
       if (req.body.action === 'createDraft') {
-        if (req.body.confirm !== true) throw new Error('请先确认创建草稿 PR。');
+        if (req.body.confirm !== true) throw new GitWorkspaceError('confirm_draft');
         res.json(await createDraft(workspaceRoot, req.body, undefined, id));
+        return;
+      }
+      if (isRepositoryAction(req.body.action)) {
+        res.json(await changeRepository(workspaceRoot, req.body, id));
         return;
       }
       const result = await changeReview(workspaceRoot, req.body, id);
@@ -90,7 +124,7 @@ export function registerReviewRoutes(router: Router, deps: ReviewDependencies) {
         res.json({ ...result, session });
       } else res.json(result);
     } catch (err) {
-      res.status(409).json({ error: (err as Error).message });
+      res.status(409).json(reviewFailure(err, locale));
     }
   });
 }

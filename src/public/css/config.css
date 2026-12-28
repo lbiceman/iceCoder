@@ -399,6 +399,11 @@
   transition: transform var(--transition);
 }
 
+.config-default-switch input:focus-visible + .config-default-switch-track {
+  outline: 2px solid var(--primary-color, currentColor);
+  outline-offset: 3px;
+}
+
 .config-default-switch input:checked + .config-default-switch-track {
   background: var(--accent);
 }
@@ -958,6 +963,30 @@ body.setup-required .chat-sidebar-settings-btn {
 
 .settings-data-directory-controls .btn {
   flex-shrink: 0;
+}
+.settings-data-directory-controls .btn[hidden] {
+  display: none;
+}
+#setup-data-repair {
+  margin-inline-start: 8px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#settings-repair-result:not(:empty) {
+  margin-top: 9px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+#settings-repair-result[data-error="true"] {
+  color: var(--danger, #cf5151);
 }
 
 .settings-data-directory-note {

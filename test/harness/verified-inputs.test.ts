@@ -1,7 +1,7 @@
 import { mkdtemp, mkdir, writeFile, rm, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { scanInputs } from '../../src/harness/verified-inputs.js';
+import { scanInputs, type ScanMetrics } from '../../src/harness/verified-inputs.js';
 import os from 'node:os';
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { bindContinuity, inspectContinuity } from '../../src/harness/checkpoint-continuity.js';
@@ -97,6 +97,22 @@ beforeEach(async () => {
 });
 afterEach(() => rm(root, {recursive:true,force:true}));
 
+it('requires fresh reads of modified outputs across autosaves, not unrelated inputs', async () => {
+  const saved = checkpoint();
+  saved.execution.taskState.filesRead = ['src/env.json'];
+  await bindContinuity(saved,root,[]);
+  await writeFile(path.join(root,'src/env.json'),'{"value":2}');
+  await writeFile(path.join(root,'src/main.js'),'user-edited');
+  const state = await inspectContinuity(saved,[]);
+  expect(state.interrupted).toEqual([]);
+  expect(state.unchecked).toEqual(['src/main.js']);
+  const later = checkpoint();
+  await bindContinuity(later,root,[],saved,undefined,state.unchecked);
+  expect((await inspectContinuity(later,[])).unchecked).toEqual(['src/main.js']);
+  await bindContinuity(later,root,[],saved,undefined,[]);
+  expect((await inspectContinuity(later,[])).unchecked).toEqual([]);
+});
+
 it.each(['indirect','rename','new-lock','deleted'])('invalidates evidence after %s changes', async action => {
   const c = checkpoint();
   await bindContinuity(c,root,[]);
@@ -120,4 +136,34 @@ it('does not re-certify a changed dependency on another save of the same receipt
 });
 it('invalidates old verification without a coverage record',async()=>{
   expect((await inspectContinuity(checkpoint(),[])).invalidate).toBe(true);
+});
+
+it('budgets actual reads and detects changes inside ignored packaged output, including bundled dependencies', async () => {
+  git('init','-q');
+  const bundle = path.join(root, 'desktop/release/win-unpacked/resources/node_modules/pkg');
+  await mkdir(bundle, {recursive:true});
+  await writeFile(path.join(root,'.gitignore'), 'desktop/release/\n.env\n');
+  const file = path.join(bundle, 'index.js');
+  await writeFile(file, Buffer.alloc(2 * 1024 * 1024));
+  const local = path.join(root,'.env');
+  await writeFile(local, 'a');
+  vi.stubEnv('ICE_VERIFICATION_MAX_MIB','1');
+  try {
+    const stats: ScanMetrics[] = [];
+    const scan = () => scanInputs(root, undefined, report => stats.push(report));
+    const cold = await scan();
+    expect(cold.digest).toBeTruthy();
+    expect(stats[0].metadataOnly).toBe(1);
+    expect(await scan()).toEqual(cold);
+    expect(stats[1].bytesRead).toBe(0);
+    await writeFile(local,'b');
+    const changed = await scan();
+    expect(changed.digest).not.toBe(cold.digest);
+    expect(stats[2].bytesRead).toBe(1);
+    await writeFile(file,'changed');
+    expect((await scan()).digest).not.toBe(changed.digest);
+    git('add','-f','desktop/release');
+    await writeFile(file,Buffer.alloc(2 * 1024 * 1024));
+    expect((await scan()).reason).toBe('byte limit');
+  } finally { vi.unstubAllEnvs(); }
 });

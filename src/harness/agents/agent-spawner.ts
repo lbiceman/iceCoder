@@ -975,7 +975,7 @@ export class AgentSpawner {
   ): Promise<ToolResult> {
     const finishedAt = this.now();
     run.undelivered = run.board.unread(run.agentId);
-    run.board.leave(run.agentId);
+    run.board.detach(run.agentId);
     const commands = collectCommandRecords(run);
     let report = data.report.trim();
     if (run.undelivered.length) {
@@ -1060,6 +1060,8 @@ export class AgentSpawner {
         }),
       ]);
     }
+    run.board.leave(run.agentId, data.status === 'completed' && data.completionStatus === 'completed'
+      && !commands.some(c => c.pending));
     this.finishedViews.set(run.agentId, { ...run.view });
     if (run.background) this.backgroundHub.finish(run.agentId, data.status, output);
     this.emitUpdate(run, parent, true);

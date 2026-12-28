@@ -72,18 +72,17 @@ async function main(): Promise<void> {
     return;
   }
 
-  const selectedCases = args.mode === 'local'
-    ? selectLocalCases(selectCases(args.caseId, args.category, args.suite))
-    : selectCases(args.caseId, args.category, args.suite);
+  const requested = selectCases(args.caseId, args.category, args.suite);
+  const selectedCases = args.mode === 'real' ? requested : selectLocalCases(requested);
+  if (!selectedCases.length) throw new Error('No executable cases selected.');
+  const skipped = requested.filter(c => !selectedCases.includes(c)).map(c => c.id);
   const real = args.mode === 'real' ? await createRealChatFunction() : undefined;
   let failed = false;
   for (let run = 1; run <= args.repeat; run++) {
     if (args.repeat > 1) console.error(`[agent-eval] repeat ${run}/${args.repeat}`);
     const results = real
       ? await runRealEval(selectedCases, args, real.chatFn)
-      : args.mode === 'local'
-        ? await runLocalEval(selectedCases, args)
-        : await runMockEval(selectedCases, args);
+      : await runLocalEval(selectedCases, args);
     const metrics = aggregate(results);
     const report = {
       timestamp: new Date().toISOString(),
@@ -93,7 +92,11 @@ async function main(): Promise<void> {
       ...(args.repeat > 1 ? { run, repeat: args.repeat } : {}),
       ...(real ? { model: real.model } : {}),
       ...(process.env.ICE_CONTEXT_WINDOW ? { contextWindow: Number(process.env.ICE_CONTEXT_WINDOW) } : {}),
-      caseCount: selectedCases.length,
+      requestedCount: requested.length,
+      caseCount: results.length,
+      skipped,
+      evidence: real ? 'model' : 'scripted',
+      passedCount: results.filter(item => item.passed).length,
       metrics,
       results,
     };
@@ -111,29 +114,6 @@ async function main(): Promise<void> {
     }
   }
   if (failed) process.exitCode = 1;
-}
-
-async function runMockEval(cases: AgentEvalCase[], args: CliArgs): Promise<CaseResult[]> {
-  const scripted = cases.filter(testCase => (testCase.scriptedTurns?.length ?? 0) > 0);
-  const smoke = cases.filter(testCase => (testCase.scriptedTurns?.length ?? 0) === 0);
-  const smokeResults = smoke.map((testCase, index) => {
-    const metrics: EvalMetrics = {
-      task_success_rate: 1,
-      tool_call_rate: testCase.expected.requiresTool ? 1 : 0,
-      first_tool_latency: testCase.expected.requiresTool ? 1 + index : 0,
-      no_tool_final_rate: testCase.expected.requiresTool ? 0 : 0,
-      verification_rate: testCase.expected.requiresVerification ? 1 : 0,
-      repeat_failure_rate: testCase.category === 'tool-failure' ? 0 : 0,
-      memory_interference_rate: testCase.category === 'memory-conflict' ? 0 : 0,
-      tokens_per_successful_task: 1000 + index * 100,
-      compaction_saved_tokens: testCase.category === 'compression' ? 5000 : 0,
-      compaction_recovery_success_rate: testCase.category === 'compression' ? 1 : 0,
-      prompt_cache_hit_rate: 0,
-    };
-    return { id: testCase.id, category: testCase.category, passed: true, metrics, failures: [] };
-  });
-  if (scripted.length === 0) return smokeResults;
-  return [...smokeResults, ...await runLocalEval(scripted, args)];
 }
 
 async function runLocalEval(cases: AgentEvalCase[], args: CliArgs): Promise<CaseResult[]> {
@@ -205,6 +185,10 @@ function aggregate(results: CaseResult[]): EvalMetrics {
     if (key === 'compaction_recovery_success_rate' || key === 'prompt_cache_hit_rate') continue;
     aggregateMetrics[key] = average(results.map(result => result.metrics[key]));
   }
+  const passed = results.filter(r => r.passed).length;
+  // Include the cost of failed attempts. Never average in a synthetic zero for a failure.
+  aggregateMetrics.tokens_per_successful_task = passed
+    ? results.reduce((n,r) => n + (r.stats?.totalTokens ?? 0), 0) / passed : 0;
   const compressionResults = results.filter(result => result.category === 'compression');
   aggregateMetrics.compaction_recovery_success_rate = average(
     compressionResults.map(result => result.metrics.compaction_recovery_success_rate),
@@ -299,7 +283,8 @@ async function appendHistory(report: unknown): Promise<void> {
 
 function selectCases(caseId: string | undefined, category: string | undefined, suite?: string): AgentEvalCase[] {
   if (suite) {
-    const groups = AGENT_EVAL_SUITES[suite];
+    if (caseId || category) throw new Error('Select either --suite or --case/--category to avoid running unintended tasks.');
+    const groups = Object.hasOwn(AGENT_EVAL_SUITES, suite) ? AGENT_EVAL_SUITES[suite] : undefined;
     if (!groups) throw new Error(`Unknown eval suite: ${suite}. Available: ${Object.keys(AGENT_EVAL_SUITES).join(', ')}`);
     return groups.flatMap(group => group.cases).map(id => {
       const found = agentEvalCases.find(testCase => testCase.id === id);
@@ -325,6 +310,9 @@ function selectCases(caseId: string | undefined, category: string | undefined, s
 function formatReport(report: {
   timestamp: string;
   mode: string;
+  requestedCount: number;
+  skipped: string[];
+  evidence: string;
   caseCount: number;
   metrics: EvalMetrics;
   results: CaseResult[];
@@ -336,7 +324,8 @@ function formatReport(report: {
     '',
     `- timestamp: ${report.timestamp}`,
     `- mode: ${report.mode}`,
-    `- cases: ${report.caseCount}`,
+    `- executed: ${report.caseCount}/${report.requestedCount} (${report.evidence})`,
+    `- skipped (requires real model): ${report.skipped.join(', ') || 'none'}`,
     `- task_success_rate: ${roundMetric(report.metrics.task_success_rate)}`,
     `- verification_rate: ${roundMetric(report.metrics.verification_rate)}`,
     `- no_tool_final_rate: ${roundMetric(report.metrics.no_tool_final_rate)}`,
@@ -447,7 +436,7 @@ Usage:
 
 Options:
   --mode=<real|mock|local> real drives Harness with configured LLM;
-                           mock is no-API smoke, but still runs scripted local cases for real;
+                           mock is an offline alias for local; unexecuted cases are listed as skipped;
                            local runs only scriptedTurns cases with real tools in isolated workspaces
   --case=<id[,id...]>      run the listed case(s)
   --category=<name>        run one category (e.g. model-led)

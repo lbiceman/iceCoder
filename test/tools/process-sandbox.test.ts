@@ -7,8 +7,16 @@ import { createShellTool } from '../../src/tools/builtin/shell-tool.js';
 import { createUndoEditTool, getEditHistory } from '../../src/tools/builtin/undo-edit-tool.js';
 import { findWindowsNode } from '../../src/tools/sandbox/windows.js';
 import { createShellCollabTools } from '../../src/tools/shell-collab-tools.js';
+import { singleProcessTestCommand } from '../../src/tools/sandbox/windows-node-test.js';
 import { sandboxEnabled, sandboxRoot, checkFileBoundary } from '../../src/tools/sandbox/policy.js';
-import { sandboxEnvironment, prepareShellLaunch, linuxArguments } from '../../src/tools/sandbox/launch.js';
+import { sandboxEnvironment, prepareShellLaunch, linuxArguments, sandboxInteractiveShell } from '../../src/tools/sandbox/launch.js';
+
+it('resolves the sandbox terminal from executable system shells only', () => {
+  expect(sandboxInteractiveShell('win32',()=>false)).toBe('cmd.exe');
+  expect(sandboxInteractiveShell('linux',p=>p === '/usr/bin/bash' || p === '/bin/sh')).toBe('/usr/bin/bash');
+  expect(sandboxInteractiveShell('darwin',p=>p === '/bin/sh')).toBe('/bin/sh');
+  expect(()=>sandboxInteractiveShell('linux',()=>false)).toThrow(/Bash/);
+});
 
 describe('process isolation',()=>{
   let base:string,root:string,file:string;
@@ -95,8 +103,28 @@ describe('process isolation',()=>{
   });
 
   it('does not pass provider tokens, preload hooks or SSH sockets to a child',()=>{
+    expect(sandboxEnvironment({Path:'inherited',PATH:'augmented'})).toEqual({PATH:'augmented'});
     expect(sandboxEnvironment({Path:'bin',SystemRoot:'OS',ICE_CONFIG_PATH:file,OPENAI_API_KEY:'token',
       NODE_OPTIONS:'--require=other',SSH_AUTH_SOCK:'socket',GITHUB_TOKEN:'token'})).toEqual({Path:'bin',SystemRoot:'OS'});
+  });
+
+  it('limits the Windows test runner compatibility option to plain Node test scripts', () => {
+    const test = (cmd:string) => singleProcessTestCommand(root,root,cmd);
+    expect(test('node --test')).toBe('node --test --experimental-test-isolation=none');
+    expect(test('npm test')).toBeUndefined();
+    mkdirSync(path.join(root,'my pkg'));
+    const manifest = path.join(root,'my pkg','package.json');
+    const command = 'cd "my pkg" && npm test';
+    for (const script of ['vitest','node --test && echo ok','node --test --watch']) {
+      writeFileSync(manifest,JSON.stringify({scripts:{test:script}}));
+      expect(test(command)).toBeUndefined();
+    }
+    writeFileSync(manifest,JSON.stringify({scripts:{test:'node --test'}}));
+    expect(test(command)).toBe(command+' -- --experimental-test-isolation=none');
+    expect(test(command+' -- --test-concurrency=1')).toBeUndefined();
+    expect(test('echo node --test')).toBeUndefined();
+    writeFileSync(path.join(base,'package.json'),JSON.stringify({scripts:{test:'node --test'}}));
+    expect(test('cd .. && npm test')).toBeUndefined();
   });
 
   it('uses an isolated network and a single writable host bind in bubblewrap',()=>{

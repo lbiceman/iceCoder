@@ -76,6 +76,7 @@ describe('etl-prefs', () => {
     }));
     await EtlPrefs.whenReady();
     expect(EtlPrefs.get()).toEqual({
+      showPet: true,
       showTransparencyPanel: false,
       panelDefaultExpanded: true,
       panelWidth: 320,
@@ -114,6 +115,7 @@ describe('etl-prefs', () => {
       autoScrollActiveStep: false,
     } as Record<string, unknown>);
     expect(EtlPrefs.get()).toEqual({
+      showPet: true,
       showTransparencyPanel: true,
       panelDefaultExpanded: true,
       panelWidth: 320,

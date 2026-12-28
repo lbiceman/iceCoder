@@ -422,12 +422,13 @@ ${c.bold}终端内置命令:${c.reset}
       if (lazyToolOfferingLogEnabled() && offeringResult.reasons.length > 0) {
         console.log(`[lazy-tools] chat reasons=${offeringResult.reasons.join(',')}`);
       }
+      const modelLimits = ctx.llmAdapter.getTurnModel?.();
       const harnessConfig: HarnessConfig = {
         agentSpawner,
         memoryDisabled: process.env.ICE_EVAL_MODE === '1',
         memoryReadOnly: toolsDisabled,
         context: await buildTurnContext({
-          assembled, tools: toolDefs, toolsDisabled, subAgents: !!agentSpawner,
+          modelLimits, assembled, tools: toolDefs, toolsDisabled, subAgents: !!agentSpawner,
           workspaceRoot: wsCtx.effectiveWorkspaceRoot, memoryDir: memoryFilesDir,
           mcpRuntimeContext: toolsDisabled ? {} : buildMcpRuntimeContext(ctx.mcpManager, toolDefs),
         }),
@@ -435,6 +436,9 @@ ${c.bold}终端内置命令:${c.reset}
           maxRounds: getHarnessMaxRoundsFromEnv(),
           timeout: getHarnessTimeoutMsFromEnv(),
           tokenBudget: getHarnessTokenBudget(),
+          maxContextTokens: modelLimits?.maxContextTokens,
+          maxOutputTokens: modelLimits?.maxOutputTokens,
+          compactionCap: modelLimits?.compactionCap,
         },
         permissions: [
           { pattern: 'delete_file', permission: 'confirm', reason: '删除文件需要确认' },

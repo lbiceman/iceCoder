@@ -59,7 +59,7 @@ function inlineModule(_: string, bindings: string, dir: string, name: string): s
   if (body == null) {
     const js = compileModule(readFileSync(file, 'utf-8'));
     body = stripModuleSyntax(js.replace(/^import\s*\{([^}]+)\}\s*from\s*['"]\.\.\/i18n\.ts['"];?\r?$/m,
-      'const {$1} = __iceI18n;'));
+      'const {$1} = __iceI18n;')).replace(/^import\s*\{([^}]+)\}\s*from\s*['"]\.\.\/(models|views)\/([\w-]+)\.ts['"];?\r?$/gm, inlineModule);
     moduleCache.set(file, body);
   }
   return `var {${bindings}} = (function () {\n${body}\nreturn {${bindings}};\n})();`;

@@ -1,6 +1,7 @@
 {
   "useWindows": false,
   "iceEtlPrefs": {
+    "showPet": true,
     "panelDefaultExpanded": true,
     "panelWidth": 320,
     "showTransparencyPanel": true,

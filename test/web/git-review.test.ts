@@ -101,6 +101,20 @@ describe('Git review in a disposable repository', () => {
     else await expect(result).rejects.toThrow(/未确认/);
     expect(state.posts).toBe(1);
   });
+  it('does not report success if only the second page changes during verification',async()=>{
+    const {state,api}=fixture();
+    let reads=0;
+    const delivery=await readDelivery(root,async endpoint=>{
+      if(!endpoint.includes('/check-runs?'))return api(endpoint);
+      const second=endpoint.includes('&page=2');
+      const changed=second && ++reads===2;
+      return {total_count:2,check_runs:[{id:second?2:1,head_sha:state.head,name:'ci',
+        status:changed?'in_progress':'completed',conclusion:changed?null:'success'}]};
+    });
+    expect(reads).toBe(2);
+    expect(delivery.verified).toBe(false);
+    expect(delivery.ci?.complete).toBe(false);
+  });
   it.each([true,false])('never marks duplicate or failing check pages green (%s)',async duplicate=>{
     const {state,api}=fixture();
     const delivery=await readDelivery(root,async endpoint=>{

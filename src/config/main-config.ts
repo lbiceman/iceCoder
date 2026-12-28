@@ -3,7 +3,8 @@
  */
 
 import { promises as fs } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { writeFileAtomic } from '../runtime/data-write.js';
+import { accessDenied, prepareDataFile } from '../runtime/windows-data-access.js';
 import { withStoreClaim } from '../core/process-claims.js';
 import path from 'node:path';
 import { resolveLocalDataDir } from '../cli/paths.js';
@@ -34,17 +35,14 @@ export async function updateMainConfig(
   mutate: (config: IceCoderConfigFile) => void | false,
 ): Promise<boolean> {
   return withStoreClaim(configPath, async () => {
-    const config = await readMainConfigFile(configPath);
+    const config = await readMainConfigFile(configPath).catch(async error => {
+      if (process.platform !== 'win32' || !accessDenied(error)) throw error;
+      await prepareDataFile(configPath);
+      return readMainConfigFile(configPath);
+    });
     if (mutate(config) === false) return false;
     Reflect.deleteProperty(config, 'shellBlacklist');
-    const tmp = configPath + '.' + randomUUID() + '.tmp';
-    await fs.mkdir(path.dirname(configPath), { recursive: true });
-    try {
-      await fs.writeFile(tmp, JSON.stringify(config, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
-      await fs.rename(tmp, configPath);
-    } finally {
-      await fs.unlink(tmp).catch(() => {});
-    }
+    await writeFileAtomic(configPath, JSON.stringify(config, null, 2) + '\n');
     return true;
   });
 }

@@ -10,6 +10,7 @@ import { t } from './i18n.ts';
 export const EtlPrefs = (() => {
 
   const DEFAULTS = {
+    showPet: true,
     showTransparencyPanel: true,
     panelDefaultExpanded: true,
     panelWidth: 320,
@@ -112,6 +113,7 @@ export const EtlPrefs = (() => {
     const out = { ...DEFAULTS };
     if (!raw || typeof raw !== 'object') return out;
 
+    if (typeof raw.showPet === 'boolean') out.showPet = raw.showPet;
     if (typeof raw.showTransparencyPanel === 'boolean') {
       out.showTransparencyPanel = raw.showTransparencyPanel;
     }

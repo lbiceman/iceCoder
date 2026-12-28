@@ -96,12 +96,13 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
       console.log(`[lazy-tools] run reasons=${offeringResult.reasons.join(',')}`);
     }
 
+    const modelLimits = ctx.llmAdapter.getTurnModel?.();
     const harnessConfig: HarnessConfig = {
       agentSpawner,
       memoryDisabled: process.env.ICE_EVAL_MODE === '1',
       memoryReadOnly: toolsDisabled,
       context: await buildTurnContext({
-        assembled, tools: toolDefs, toolsDisabled, subAgents: !!agentSpawner,
+        modelLimits, assembled, tools: toolDefs, toolsDisabled, subAgents: !!agentSpawner,
         workspaceRoot: wsCtx.effectiveWorkspaceRoot, memoryDir: memoryFilesDir,
         mcpRuntimeContext: toolsDisabled ? {} : buildMcpRuntimeContext(ctx.mcpManager, toolDefs),
       }),
@@ -109,6 +110,9 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
         maxRounds,
         timeout: getHarnessTimeoutMsFromEnv(),
         tokenBudget: getHarnessTokenBudget(),
+        maxContextTokens: modelLimits?.maxContextTokens,
+        maxOutputTokens: modelLimits?.maxOutputTokens,
+        compactionCap: modelLimits?.compactionCap,
       },
       permissions: [],
       skipPermissionChecks,

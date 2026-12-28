@@ -33,6 +33,10 @@ function promptYesNo(question: string, signal?: AbortSignal): Promise<boolean> {
 export function createCliOnConfirm(spinner?: CliConfirmSpinner) {
   return async (toolName: string, toolArgs: Record<string, unknown>, signal?: AbortSignal): Promise<boolean> => queuedConfirm(async () => {
     spinner?.stop();
+    if (toolName === 'sandbox_access') {
+      console.log('跨目录访问请求', JSON.stringify(toolArgs,null,2));
+      return promptYesNo('仅允许本次访问？(y/N) ', signal);
+    }
     const detail = toolName.includes('(') ? '' : ` (${JSON.stringify(toolArgs).substring(0, 80)})`;
     console.log(`\n${c.yellow}⚠ 需要确认: ${toolName}${detail}${c.reset}`);
     return promptYesNo(`${c.yellow}允许执行? (y/n) ${c.reset}`, signal);

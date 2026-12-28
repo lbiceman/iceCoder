@@ -120,4 +120,7 @@ export interface HarnessRunState {
   activeCheckpointResumeSummary?: UnifiedMessage;
   /** Unconfirmed effects from a previous process, distinct from the current tool batch. */
   interruptedEffects?: string[];
+  interruptedTargets?: string[];
+  observedAfterInterruption?: boolean;
+  deliveryCheckIssued?: boolean;
 }

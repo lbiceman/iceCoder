@@ -4,6 +4,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { appendDataLog } from '../runtime/data-write.js';
 import path from 'node:path';
 import { getTokenUsageLogPath } from '../cli/paths.js';
 import type { TokenUsage, TokenUsageSource } from './types.js';
@@ -115,7 +116,7 @@ async function appendTokenUsageLine(filePath: string, event: TokenUsageLogEvent)
   } catch {
     // 文件不存在时直接写
   }
-  await fs.appendFile(filePath, `${JSON.stringify(event)}\n`, 'utf-8');
+  await appendDataLog(filePath, `${JSON.stringify(event)}\n`);
 }
 
 export async function flushTokenUsageLog(): Promise<void> {

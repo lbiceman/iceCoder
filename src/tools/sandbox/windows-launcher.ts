@@ -1,3 +1,4 @@
+import { WINDOWS_ACCOUNT_LAUNCHER } from './windows-account-launcher.js';
 /** Built by the system .NET Framework compiler on first use. */
 export const WINDOWS_LAUNCHER = String.raw`// Minimal .NET Framework launcher. The helper runs under the host account.
 // Only the child receives the AppContainer token. No network capabilities.
@@ -64,7 +65,7 @@ static class Sandbox {
         dir.SetAccessControl(acl);
     }
 
-    static int Launch(string cwd, string line, IntPtr sid) {
+    static int Launch(string cwd, string line, IntPtr sid, string bash, bool probe) {
         IntPtr zero = IntPtr.Zero;
         var caps = new Capabilities { sid=sid };
         IntPtr cap = Marshal.AllocHGlobal(Marshal.SizeOf(caps));
@@ -93,12 +94,21 @@ static class Sandbox {
         BitConverter.GetBytes(0x2000 | 0x8).CopyTo(limits,16); // KILL_ON_JOB_CLOSE, ACTIVE_PROCESS
         BitConverter.GetBytes(64).CopyTo(limits,IntPtr.Size==8 ? 40 : 28);
         Check(SetInformationJobObject(job,9,limits,limits.Length),"configure job");
-        var shell = Path.Combine(Environment.SystemDirectory,"cmd.exe");
-        var cmd = new StringBuilder("\""+shell+"\" /d" + (line==null ? "" : " /s /c \""+line+"\""));
+        var shell = bash ?? Path.Combine(Environment.SystemDirectory,"cmd.exe");
+        var options = bash == null
+            ? " /d" + (line == null ? "" : " /s /c \""+line+"\"")
+            : " --noprofile --norc " + (probe ? "-c \"echo ICE_BASH_$BASH_VERSION\"" : "-i");
+        var cmd = new StringBuilder("\""+shell+"\""+options);
         ProcessInfo proc;
-        Check(CreateProcess(shell,cmd,zero,zero,true,0x80004,zero,cwd,ref start,out proc),"launch isolated cmd");
+        Check(CreateProcess(shell,cmd,zero,zero,true,0x80004,zero,cwd,ref start,out proc),"launch isolated shell");
         try {
             Check(AssignProcessToJobObject(job,proc.process),"attach job");
+            // Ctrl+C is broadcast to the entire ConPTY console. The interactive
+            // shell handles it; exiting the supervisor would close the Job and
+            // kill the shell as well. Register after spawning the child.
+            if (line == null && !probe) Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) {
+                if (e.SpecialKey == ConsoleSpecialKey.ControlC) e.Cancel = true;
+            };
             Check(ResumeThread(proc.thread)!=uint.MaxValue,"start shell");
             Check(WaitForSingleObject(proc.process,uint.MaxValue)==0,"wait for shell");
             int code;
@@ -127,7 +137,9 @@ static class Sandbox {
     static int Run(string[] args) {
         string root = args[0], cwd = args[1], id = args[2];
         bool cleanup = args.Length>3 && args[3]=="--cleanup";
-        string line = args.Length>3 && !cleanup ? Encoding.Unicode.GetString(Convert.FromBase64String(args[3])) : null;
+        bool probe = args.Length == 5 && args[3] == "--probe-bash";
+        string bash = args.Length == 5 && (probe || args[3] == "--bash") ? args[4] : null;
+        string line = args.Length>3 && !cleanup && bash==null ? Encoding.Unicode.GetString(Convert.FromBase64String(args[3])) : null;
         using (var mutex = new Mutex(false, @"Local\"+id)) {
             try { mutex.WaitOne(); } catch (AbandonedMutexException) {}
             FileStream lease = null;
@@ -144,8 +156,10 @@ static class Sandbox {
                 Marshal.ThrowExceptionForHR(hr);
                 lease = new FileStream(lockPath,FileMode.OpenOrCreate,FileAccess.ReadWrite,FileShare.ReadWrite);
                 string bin = Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"bin");
-                if (Directory.Exists(bin)) Access(bin,new SecurityIdentifier(sid),true,true);
-                Access(root,new SecurityIdentifier(sid),true);
+                if (!probe) {
+                    if (Directory.Exists(bin)) Access(bin,new SecurityIdentifier(sid),true,true);
+                    Access(root,new SecurityIdentifier(sid),true);
+                }
             } catch {
                 if (lease != null) {
                     lease.Dispose();
@@ -163,7 +177,17 @@ static class Sandbox {
                 // Node otherwise resolves scripts by enumerating the root of
                 // each drive, which the AppContainer is not allowed to do.
                 Environment.SetEnvironmentVariable("NODE_OPTIONS","--preserve-symlinks --preserve-symlinks-main");
-                return Launch(cwd,line,sid);
+                // Check the staged Node runtime, which may differ from Electron.
+                if (bash == null && args.Length == 5 && File.Exists(Path.Combine(tools,"node.exe"))) {
+                    var version = System.Diagnostics.FileVersionInfo.GetVersionInfo(Path.Combine(tools,"node.exe"));
+                    if (version.FileMajorPart == 22 && version.FileMinorPart >= 8) {
+                        line = Encoding.Unicode.GetString(Convert.FromBase64String(args[4]));
+                        Console.Error.WriteLine("[iceCoder] Windows AppContainer: node --test uses --experimental-test-isolation=none.");
+                    }
+                }
+                // A failed MSYS initialization can leave a stack dump. Keep
+                // probe output and files out of the user's terminal/project.
+                return Launch(probe ? home : cwd,line,sid,bash,probe);
             } finally {
                 try { mutex.WaitOne(); } catch (AbandonedMutexException) {}
                 try {
@@ -173,8 +197,13 @@ static class Sandbox {
             }
         }
     }
+    ${WINDOWS_ACCOUNT_LAUNCHER}
     static int Main(string[] args) {
-        try { return Run(args); }
+        try {
+            if (args[0]=="--offline-child") return OfflineChild(args);
+            if (args.Length>=5 && (args[3]=="--account" || args[3]=="--release-account")) return Offline(args);
+            return Run(args);
+        }
         catch (Exception e) { Console.Error.WriteLine("[iceCoder sandbox] "+e.Message); return 125; }
     }
 }`;

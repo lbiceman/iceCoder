@@ -1,3 +1,4 @@
+import { getMemoryDecayStatus } from '../memory/file-memory/memory-age.js';
 import type { MemoryHeader } from '../memory/file-memory/types.js';
 import { updateRecallMetadata } from '../memory/file-memory/memory-recall.js';
 import type { UnifiedMessage } from '../llm/types.js';
@@ -24,6 +25,7 @@ export async function projectMemory(
   const matched = new Set(items.map(item => item.filename));
   const explicit = rows.filter(row => !matched.has(row.filename)
     && row.type === 'project' && row.evidenceStrength === 'explicit'
+    && getMemoryDecayStatus(row) !== 'expired'
     && /^ws-[a-f0-9]{20}--/.test(row.filename)).slice(0, 12);
   const pinned = await buildStructuredMemoryItems(explicit, []);
   const method = match?.method ?? 'workspace';

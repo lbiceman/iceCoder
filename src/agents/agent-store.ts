@@ -3,6 +3,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic, seedDataFile } from '../runtime/data-write.js';
 import path from 'node:path';
 
 import { applyRuntimeDataEnvDefaults, REPO_DATA_DIR, resolvePackagedDataDir } from '../cli/paths.js';
@@ -71,14 +72,7 @@ export async function readAgent(id: string, dir = getAgentsDir()): Promise<Agent
 async function writeProfile(dir: string, profile: AgentProfile): Promise<void> {
   await fs.mkdir(dir, { recursive: true });
   const file = fileFor(dir, profile.id);
-  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await fs.writeFile(temp, `${JSON.stringify(profile, null, 2)}\n`, 'utf-8');
-    await fs.rename(temp, file);
-  } catch (error) {
-    await fs.unlink(temp).catch(() => {});
-    throw error;
-  }
+  await writeFileAtomic(file, `${JSON.stringify(profile, null, 2)}\n`);
 }
 
 export async function createAgent(body: AgentDraft, dir = getAgentsDir()): Promise<AgentProfile> {
@@ -205,7 +199,7 @@ export async function ensureDefaultPlanAgent(dir = getAgentsDir()): Promise<void
   } catch {
     /* 不存在才写入 */
   }
-  await fs.writeFile(file, await defaultPlanAgentText(), 'utf-8');
+  await seedDataFile(file, await defaultPlanAgentText());
 }
 
 export async function deleteAgent(id: string, dir = getAgentsDir()): Promise<void> {

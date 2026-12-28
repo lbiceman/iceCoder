@@ -8,8 +8,8 @@
  */
 
 import { execFile } from 'node:child_process';
-import path from 'node:path';
-import { augmentPathForShellSpawn, isExecutableFile } from '../shell-spawn-env.js';
+import { resolveGitExecutable } from '../shell-spawn-env.js';
+export { resolveGitExecutable };
 import type { RegisteredTool, ToolResult } from '../types.js';
 
 /** 命令执行超时 */
@@ -50,30 +50,6 @@ export class GitArgParseError extends Error {
     super(message);
     this.name = 'GitArgParseError';
   }
-}
-
-let cachedGit: { searchPath: string; executable: string } | undefined;
-
-/**
- * 解析 git 可执行文件。
- * Windows 上优先 git.exe。execFile 不能启动 git.cmd，否则会退回 shell。
- */
-export function resolveGitExecutable(): string {
-  const override = process.env.ICE_GIT_EXECUTABLE?.trim();
-  if (override) return override;
-  if (process.platform !== 'win32') return 'git';
-
-  const searchPath = process.env.PATH ?? '';
-  if (cachedGit?.searchPath === searchPath) return cachedGit.executable;
-  for (const dir of augmentPathForShellSpawn(searchPath).split(';')) {
-    const location = dir.trim().replace(/^"(.*)"$/, '$1');
-    if (!path.isAbsolute(location)) continue;
-    const candidate = path.join(location, 'git.exe');
-    if (!isExecutableFile(candidate)) continue;
-    cachedGit = { searchPath, executable: candidate };
-    return candidate;
-  }
-  return 'git';
 }
 
 /**

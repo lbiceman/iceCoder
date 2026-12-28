@@ -74,6 +74,10 @@ export default defineConfig({
     port: vitePort,
     // 将 API 请求代理到 Express 后端（PORT / VITE_PORT 可覆盖，开发不锁死端口）
     proxy: {
+      '/api/config/data-directory': {
+        target: `http://localhost:${apiPort}`,
+        changeOrigin: false,
+      },
       '/api/workspace/': {
         target: `http://localhost:${apiPort}`,
         changeOrigin: false,

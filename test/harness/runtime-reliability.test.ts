@@ -165,25 +165,35 @@ describe('run reliability', () => {
   });
 
   it.each(['chat', 'stream'])('interrupts uncooperative %s, skips a second summary and releases run state', async mode => {
-    const agent = harness({loop: {maxRounds: 4, timeout: 160}});
-    const events: string[] = [];
-    let signal: AbortSignal | undefined;
-    const late = vi.fn(async (s?: AbortSignal) => {
-      signal = s;
-      await new Promise(resolve => setTimeout(resolve, 450));
-      return done;
-    });
-    const result = await agent.run('hello', (_, opts) => late(opts.signal),
-      event => events.push(event.type), undefined, mode === 'chat' ? undefined :
-        (_, callback, opts) => { setTimeout(() => callback('late delta', false), 320); return late(opts.signal); });
-    expect(result.loopState.stopReason).toBe('timeout');
-    expect(result.completionStatus).toBe('interrupted');
-    expect(late).toHaveBeenCalledTimes(1);
-    expect(signal?.aborted).toBe(true);
-    const next = await agent.run('hello again', async () => done);
-    expect(next.loopState.stopReason).toBe('model_done');
-    await new Promise(resolve => setTimeout(resolve, 200));
-    expect(events).not.toContain('stream_delta');
+    // Keep the real deadline code, but do not charge fixture IO or host load against 160ms.
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const agent = harness({loop: {maxRounds: 4, timeout: 160}});
+      const events: string[] = [];
+      let entered!: () => void;
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      let signal: AbortSignal | undefined;
+      const late = vi.fn(async (s?: AbortSignal) => {
+        signal = s;
+        entered();
+        await new Promise(resolve => setTimeout(resolve, 450));
+        return done;
+      });
+      const running = agent.run('hello', (_, opts) => late(opts.signal),
+        event => events.push(event.type), undefined, mode === 'chat' ? undefined :
+          (_, callback, opts) => { setTimeout(() => callback('late delta', false), 320); return late(opts.signal); });
+      await started;
+      await vi.advanceTimersByTimeAsync(160);
+      const result = await running;
+      expect(result.loopState.stopReason).toBe('timeout');
+      expect(result.completionStatus).toBe('interrupted');
+      expect(late).toHaveBeenCalledTimes(1);
+      expect(signal?.aborted).toBe(true);
+      const next = await agent.run('hello again', async () => done);
+      expect(next.loopState.stopReason).toBe('model_done');
+      await vi.advanceTimersByTimeAsync(300);
+      expect(events).not.toContain('stream_delta');
+    } finally { vi.useRealTimers(); }
   });
 
   it('respects larger explicit model limits and bills final summaries without persisting summary instructions', async () => {

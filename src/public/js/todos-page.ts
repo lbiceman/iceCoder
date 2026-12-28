@@ -12,7 +12,6 @@ export const TodosPage = (() => {
   let rootEl = null;
   let pollTimer = null;
   let loadGen = 0;
-  let onKey = null;
   let saving = false;
   let pendingImage = null;
   const IMAGE_MAX_EDGE = 1600;
@@ -42,10 +41,6 @@ export const TodosPage = (() => {
     loadGen += 1;
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = null;
-    if (onKey) {
-      document.removeEventListener('keydown', onKey);
-      onKey = null;
-    }
     rootEl = null;
     saving = false;
     pendingImage = null;
@@ -72,26 +67,11 @@ export const TodosPage = (() => {
     return data;
   }
 
-  function closeLightbox() {
-    if (!rootEl) return;
-    const box = rootEl.querySelector('.todo-lightbox');
-    if (box) box.hidden = true;
-  }
-
-  function openLightbox(url) {
-    if (!rootEl || !url) return;
-    const box = rootEl.querySelector('.todo-lightbox');
-    const img = rootEl.querySelector('.todo-lightbox img');
-    if (!box || !img) return;
-    img.src = url;
-    box.hidden = false;
-  }
-
   function itemHtml(todo) {
     const done = todo.doneAt != null;
     const text = todo.text ? `<p class="todo-item-text">${escapeHtml(todo.text)}</p>` : '';
     const shot = todo.image
-      ? `<button type="button" class="todo-shot" data-todo-preview="${escapeHtml(todo.id)}" data-todo-url="${escapeHtml(todo.image.url)}">` +
+      ? `<button type="button" class="todo-shot" title="${t('chat.viewLarge')}">` +
           `<img src="${escapeHtml(todo.image.url)}" alt="${t('todos.shot')}">` +
         '</button>'
       : '';
@@ -261,7 +241,6 @@ export const TodosPage = (() => {
   async function deleteTodo(id) {
     try {
       await api('DELETE', `/api/todos/${encodeURIComponent(id)}`);
-      closeLightbox();
       await load();
     } catch (err) {
       setError(err.message || t('todos.notDeleted'));
@@ -269,15 +248,6 @@ export const TodosPage = (() => {
   }
 
   function onRootClick(event) {
-    const preview = event.target.closest('[data-todo-preview]');
-    if (preview) {
-      openLightbox(preview.getAttribute('data-todo-url'));
-      return;
-    }
-    if (event.target.closest('[data-todo-close]')) {
-      closeLightbox();
-      return;
-    }
     if (event.target.closest('[data-todo-pick]')) {
       const file = rootEl && rootEl.querySelector('.todo-file');
       if (file) file.click();
@@ -352,17 +322,13 @@ export const TodosPage = (() => {
               '<span class="todo-count">' + t('todos.openCount', { n: 0 }) + '</span>' +
             '</div>' +
             '<div class="todo-compose-shot pending-image-item" hidden>' +
-              '<img class="pending-image-thumb" alt="' + t('todos.pendingShot') + '">' +
+              '<img class="pending-image-thumb" role="button" tabindex="0" alt="' + t('todos.pendingShot') + '">' +
               '<button type="button" class="pending-image-remove" data-todo-clear-shot title="' + t('tasks.removeImage') + '" aria-label="' + t('tasks.removeImage') + '">×</button>' +
             '</div>' +
             '<p class="todo-error" hidden></p>' +
             '<div class="todo-list-host"><div class="skills-empty">' + t('common.loadingPage') + '</div></div>' +
           '</div>' +
         '</section>' +
-        '<div class="todo-lightbox" hidden>' +
-          '<button type="button" class="todo-lightbox-hit" data-todo-close aria-label="' + t('todos.closeShot') + '"></button>' +
-          '<img alt="' + t('todos.shot') + '">' +
-        '</div>' +
       '</div>';
     rootEl = parentEl.querySelector('.tasks-root');
     const header = parentEl.querySelector('.tasks-header');
@@ -378,10 +344,6 @@ export const TodosPage = (() => {
     if (textInput) textInput.addEventListener('paste', onPaste);
     rootEl.addEventListener('click', onRootClick);
     rootEl.addEventListener('change', onRootChange);
-    onKey = (event) => {
-      if (event.key === 'Escape') closeLightbox();
-    };
-    document.addEventListener('keydown', onKey);
     load();
     pollTimer = setInterval(load, POLL_MS);
   }

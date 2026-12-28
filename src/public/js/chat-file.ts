@@ -211,6 +211,9 @@ export const ChatFile = (() => {
         img.src = pendingImages[idx].dataUrl;
         img.className = 'pending-image-thumb';
         img.alt = t('chat.pendingImage');
+        img.tabIndex = 0;
+        img.setAttribute('role', 'button');
+        if (pendingImages[idx].file?.name) img.dataset.filename = pendingImages[idx].file.name;
         wrapper.appendChild(img);
 
         const removeBtn = document.createElement('button');

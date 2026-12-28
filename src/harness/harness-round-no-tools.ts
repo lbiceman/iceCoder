@@ -1,7 +1,7 @@
 import type { LLMResponse } from '../llm/types.js';
 import { buildTotalTokenUsageWithContext } from './context-usage-display.js';
 import { shouldApplyCasualHarness } from './casual-mode.js';
-import { resolveVerificationPlan } from './verification-plan.js';
+import { resolveVerificationPlan, skipsAutomaticVerification } from './verification-plan.js';
 import type { CheckpointDeps } from './harness-checkpoint.js';
 import { recordTelemetrySummary, saveTaskCheckpoint } from './harness-checkpoint.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
@@ -73,6 +73,7 @@ function pushAssistantForHistory(
 }
 
 export interface NoToolRoundDeps extends CheckpointDeps, ResilienceBridgeDeps {
+  team?: import('./agents/team-board.js').TeamBoard;
   loopController: LoopController;
   memoryIntegration: HarnessMemoryIntegration;
   stopHookManager: StopHookManager;
@@ -286,6 +287,36 @@ export async function handleNoToolCalls(
   const taskSnap = state.taskState.snapshot();
   const workspaceRoot = deps.workspaceRoot;
   const pendingWork = hasPendingWork(taskSnap, workspaceRoot);
+  const jobs = deps.skipCompletionGate ? [] : deps.team?.unfinished() ?? [];
+  // A restricted agent losing read_file must not turn an unrelated observation into delivery evidence.
+  const unread = state.interruptedTargets ?? [];
+  const canInspect = currentTools.some(tool => tool.name === 'read_file');
+  const needsInspection = !deps.skipCompletionGate && (unread.length > 0 ||
+    (state.interruptedEffects?.length && !state.observedAfterInterruption));
+  if (jobs.length || needsInspection) {
+    const openItems = [
+      ...(unread.length ? [(canInspect ? 'Read pending write targets with read_file: ' :
+        'Pending files require inspection in a session with read_file available: ') + JSON.stringify(unread)] : []),
+      ...(jobs.length ? ['Unfinished team jobs: ' + jobs.join(', ') + '. Check agent_team list, verify the actual work, and finish or reassign ready jobs. Do not poll a running worker.'] : []),
+      ...(needsInspection && state.interruptedEffects?.length ? ['Interrupted tools without confirmed results: ' + state.interruptedEffects.join(', ') +
+        '. Inspect the affected files, process or external receipts before reporting completion. Never blindly replay a write.'] : []),
+    ].join('\n');
+    if (currentTools.length && (!unread.length || canInspect) && !state.deliveryCheckIssued) {
+      state.deliveryCheckIssued = true;
+      pushAssistantForHistory(msgs, response);
+      injectContinuationUserMessage(deps, state, msgs, '[System] ' + openItems);
+      state.transition = 'no_tool_execution_recovery';
+      return { action: 'continue' };
+    }
+    const reason = /\p{Script=Han}/u.test(userMessage) ? [
+      ...(unread.length ? ['尚未核对的文件：' + unread.join('、')] : []),
+      ...(jobs.length ? ['待交付的协作任务：' + jobs.join('、')] : []),
+      ...(needsInspection && state.interruptedEffects?.length ? ['中断的操作尚未核实：' + state.interruptedEffects.join('、') + '。请先检查实际结果，避免重复执行。'] : []),
+    ].join('\n') : openItems;
+    return finishNoToolRound(deps, { ...args, response: { ...response, content: reason } }, {
+      status: 'paused', reason: 'operation_pending', stopReason: 'completion_paused', content: reason,
+    });
+  }
 
   // 不带工具调用的回复就是模型的完成决定。启发式只换来一次带证据的自检，不改写终态。
   if (
@@ -379,6 +410,17 @@ export async function handleNoToolCalls(
 
   const hasExplicitUserPlan = resolution.kind === 'resolved'
     && resolution.plan.source === 'user';
+  // The user can scope a task to editing alone. Do not run a discovered project
+  // command or issue a verification receipt. Explicit obligations still take precedence.
+  if (hasEngineeringChanges && !hasExplicitUserPlan && skipsAutomaticVerification(userMessage)) {
+    const failed = state.verificationState.lastResult?.status === 'failed';
+    return finishNoToolRound(deps, args, {
+      status: failed ? 'completed_unverified' : 'completed',
+      reason: failed ? 'verification_failed' : 'verification_not_required',
+      stopReason: 'model_done',
+      content: sanitizeAssistantContentForUser(response.content),
+    });
+  }
   // question / inspect / 纯阅读直接结束；严格用户验收 marker 则按 test-only 任务执行。
   if (
     (taskSnap.intent === 'question' || taskSnap.intent === 'inspect')
@@ -642,6 +684,23 @@ async function finishNoToolRound(
   }
   state.completionStatus = terminal.status;
   state.completionReason = terminal.reason;
+  const saved = await saveTaskCheckpoint(
+    deps, checkpointStatusForCompletion(terminal.status),
+    resolveCheckpointUserGoal(state, userMessage), state.messages, state, terminal.stopReason, 'final_draft',
+  );
+  if (saved === 'failed' && (terminal.status === 'completed' || terminal.status === 'completed_unverified')) {
+    const warning = /\p{Script=Han}/u.test(userMessage)
+      ? '最终检查点未保存，任务已暂停。操作可能已生效，请核对文件和外部回执后再继续。'
+      : 'Final checkpoint could not be saved. Paused. Check files and external receipts before continuing.';
+    const content = [terminal.content, warning].filter(Boolean).join('\n\n');
+    const last = state.messages.at(-1);
+    if (last?.role === 'assistant' && !last.toolCalls?.length) last.content = content;
+    else state.messages.push({ role: 'assistant', content });
+
+    terminal = { status: 'paused', reason: 'error', stopReason: 'completion_paused', content };
+    state.completionStatus = terminal.status;
+    state.completionReason = terminal.reason;
+  }
   emitLightweightSnapshotBoundary({
     boundary: 'gate_decision',
     detail: `${terminal.status}:${terminal.reason}`,
@@ -652,15 +711,6 @@ async function finishNoToolRound(
     terminal.stopReason,
     finalState.currentRound,
     finalState.totalToolCalls,
-  );
-  await saveTaskCheckpoint(
-    deps,
-    checkpointStatusForCompletion(terminal.status),
-    resolveCheckpointUserGoal(state, userMessage),
-    state.messages,
-    state,
-    terminal.stopReason,
-    'final_draft',
   );
   recordTelemetrySummary(deps, terminal.stopReason, state, {
     status: terminal.status,

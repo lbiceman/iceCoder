@@ -172,7 +172,6 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
       } catch (rebindErr) {
         console.warn('[chat-ws] switch_session rebind bg task failed:', rebindErr);
       }
-      const newRunningTurn = snapshotRunningTurn(targetId);
       const workspace = await resolveSessionWorkspacePayload(targetId);
       const bgTasks = await buildBgTasksForSession(targetId);
       const shellCollabActive = await resolveShellCollabActive(targetId, SESSIONS_DIR);
@@ -183,6 +182,7 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
         : null;
       const runtimeExtras = await buildConnectedPayloadExtras(targetId);
       if (ws.readyState !== 1) return;
+      const newRunningTurn = snapshotRunningTurn(targetId);
       subscribeWsToSession(ws, targetId);
       setActiveSessionId(targetId);
       void persistLastActiveSessionId(targetId);
@@ -343,6 +343,9 @@ export function createInboundMessageHandler(deps: ChatRunDeps) {
         cancelPendingStructuredSave(sid);
         const result = await getRuntimeRestoreCoordinator().restore({
           requireWriteReceipts: true,
+          approvedReadOnly: Array.isArray(msg.approvedReadOnly)
+            ? msg.approvedReadOnly.filter((file: unknown): file is string => typeof file === 'string')
+            : [],
           sessionDir: SESSIONS_DIR,
           sessionId: sid,
           messageId,

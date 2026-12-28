@@ -1,6 +1,7 @@
 import { current, el, tr } from './review-ui.ts';
+import { keys } from './models/shortcut-keys.ts';
 import { action, mark } from './views/preview-controls.ts';
-import { createTabStrip, fileTabLabel } from './views/workspace-tabs.ts';
+import { createTabStrip, fileTabLabel, groupFor } from './views/workspace-tabs.ts';
 import { createWorkspaceSwitch } from './views/workspace-switch.ts';
 import { previewAddress, previewLabel } from './models/preview-url.ts';
 import { installPreviewLayout } from './preview-layout.ts';
@@ -71,41 +72,62 @@ function createDock() {
   panel.hidden = true;
   panel.id = 'workspace-dock';
   panel.ariaLabel = tr('右侧工作区', 'Side workspace');
-  const layout = installPreviewLayout(panel);
+  const layout = installPreviewLayout(panel, updateSplit);
   const tools = el('div', 'workspace-tools');
-  const strip = createTabStrip();
+  const strip = createTabStrip(tabs, tab => activate(tab), close, () => open('files'), tool => createTab(tool,tool));
   const pages = el('div', 'preview-pages');
+  let wide = false;
+  // Update on the same turn as maximize/Escape, before any subsequent file click.
+  function updateSplit(width: number) {
+    if (panel.hidden) return;
+    const next = width >= 760;
+    if (next === wide) return;
+    wide = next;
+    syncExplorer();
+  }
+  const splitObserver = new ResizeObserver(([entry]) => updateSplit(entry.contentRect.width));
+  splitObserver.observe(panel);
   const labels = {
     execution: tr('执行', 'Activity'),
+    context: tr('上下文与记忆', 'Context & memory'),
     review: tr('审查', 'Review'), files: tr('文件', 'Files'), terminal: tr('终端', 'Terminal'),
     preview: tr('预览', 'Preview'), file: tr('文件', 'File'),
   };
+  const nav = el('nav','workspace-nav');
+  nav.ariaLabel = panel.ariaLabel;
+  const buttons = new Map<string,HTMLButtonElement>();
   for (const tool of ['execution', 'review', 'files', 'terminal', 'preview'] as const) {
-    const btn = action(tool === 'preview' ? 'browser' : tool, labels[tool], () => open(tool));
+    const btn = action(tool === 'preview' ? 'browser' : tool, labels[tool], () => {
+      // Return to the document being read. A second click opens the explorer.
+      const last = tool === 'files' && active && groupFor(active.tool) !== tool
+        ? recent('files',true) : undefined;
+      if (last?.tool === 'file') activate(last, 'file');
+      else open(tool);
+    });
     btn.className = 'workspace-tool';
     btn.dataset.tool = tool;
-    btn.append(labels[tool]);
-    const group = el('div', 'workspace-tool-group');
-    group.append(btn);
-    if (tool === 'terminal' || tool === 'preview') {
-      const label = tool === 'preview' ? tr('新建预览标签页', 'New preview tab') : tr('新建终端', 'New terminal');
-      const add = action('add', label, () => createTab(tool, tool));
-      add.classList.add('workspace-add');
-      group.append(add);
+    if (tool === 'terminal' && document.documentElement.dataset.shell !== 'mobile') {
+      btn.title = labels.terminal + ' · ' + keys.terminal;
+      btn.setAttribute('aria-keyshortcuts', 'Control+`');
     }
-    tools.append(group);
+    btn.append(el('span','',labels[tool]));
+    buttons.set(tool, btn);
+    nav.append(btn);
   }
   const { group: switches, detail: collapse } = createWorkspaceSwitch('detail', hide);
-  const search = action('search', tr('搜索文件、命令和会话', 'Search files, commands and sessions') + ' · Ctrl / ⌘ K', () => openQuickSearch());
-  tools.append(search, switches);
-  panel.append(tools, strip.strip, pages);
+  tools.append(nav);
+  if (!document.querySelector('.caption-search')) {
+    tools.append(action('search', tr('搜索文件、命令和会话', 'Search files, commands and sessions') + ' · ' + keys.search, () => openQuickSearch()));
+  }
+  tools.append(strip.picker, layout.expand, switches);
+  panel.append(tools, strip.menu, strip.strip, pages);
   document.body.append(panel);
   // Refresh mounted readers only. The preview and terminal own live user state.
   function invalidateViews(except?: Tab) {
     for (const tab of tabs) {
       if (tab === except || !tab.view?.refresh) continue;
       tab.stale = true;
-      if (tab !== active || panel.hidden) continue;
+      if (tab.host.page.hidden || panel.hidden) continue;
       if (tab.tool === 'review' && tab.host.page.querySelector('input:focus, textarea:focus, select:focus')) continue;
       refreshIfStale(tab);
     }
@@ -126,21 +148,25 @@ function createDock() {
   updatePhase();
 
   function park() {
-    if (!active?.view || panel.hidden) return;
-    active.parked = active.view.position?.();
-    active.view.deactivate?.();
+    if (panel.hidden) return;
+    for (const tab of tabs) {
+      if (!tab.host.page.hidden && tab.view) tab.parked = tab.view.position?.();
+    }
+    active?.view?.deactivate?.();
   }
   function hide() {
     if (panel.hidden) return;
+    strip.dismiss();
     park();
     layout.hide();
     const returnTo = previousFocus?.getClientRects().length ? previousFocus : document.querySelector<HTMLElement>('#chat-input');
     returnTo?.focus({ preventScroll: true });
   }
-  function recent(tool?: WorkspaceTool) {
+  function recent(tool?: WorkspaceTool, includeDocuments = false) {
     let latest: Tab | undefined;
     for (const tab of tabs) {
-      if ((!tool || tab.tool === tool) && (!latest || tab.lastUsed > latest.lastUsed)) latest = tab;
+      if (tool && (includeDocuments ? groupFor(tab.tool) : tab.tool) !== tool) continue;
+      if (!latest || tab.lastUsed > latest.lastUsed) latest = tab;
     }
     return latest;
   }
@@ -148,7 +174,40 @@ function createDock() {
     const paths = tabs.flatMap(tab => tab.file ? [tab.file] : []);
     for (const tab of tabs) if (tab.file) tab.host.label(fileTabLabel(tab.file, paths), tab.file);
   }
+  // Reuse the session's explorer in wide views, including its query, directory
+  // and scroll offset. Do not move mounted terminals or preview frames.
+  function syncExplorer() {
+    if (!active) return;
+    const split = wide && active.tool === 'file' && !panel.hidden;
+    let files = recent('files');
+    if (split && !files) {
+      const directory = active.file.split('/').slice(0,-1).join('/');
+      createTab('files', 'files', undefined, undefined, undefined, {tool:'files',position:{directory}});
+      files = recent('files');
+    }
+    pages.classList.toggle('with-explorer',split);
+    if (files) {
+      if (!split && !files.host.page.hidden && files.host.page.classList.contains('workspace-explorer')) {
+        files.parked = files.view?.position?.();
+      }
+      files.host.page.hidden = active !== files && !split;
+      files.host.page.classList.toggle('workspace-explorer',split);
+      files.item.classList.toggle('is-companion',split);
+      if (split && files.lazy) {
+        const saved = files.lazy;
+        files.lazy = undefined;
+        void mount(files, undefined, saved);
+      }
+      if (split) refreshIfStale(files);
+      if (active.file) files.view?.highlightFile?.(active.file);
+    }
+    strip.update(active);
+  }
   function activate(tab: Tab, target?: WorkspaceTarget, line?: number) {
+    if (tab.tool === 'files' && active?.tool === 'file' && tab.host.page.classList.contains('workspace-explorer') && !panel.hidden) {
+      tab.view?.activate?.('files');
+      return;
+    }
     if (active !== tab) park();
     active = tab;
     tab.lastUsed = ++lastUsed;
@@ -161,7 +220,8 @@ function createDock() {
       item.host.page.hidden = !selected;
     }
     panel.dataset.active = tab.tool;
-    strip.update();
+    for (const [name,btn] of buttons) btn.ariaPressed = String(name === groupFor(tab.tool));
+    syncExplorer();
     if (tab.lazy && !panel.hidden) {
       const saved = tab.lazy;
       tab.lazy = undefined;
@@ -198,11 +258,14 @@ function createDock() {
     }
     if (tab.file) nameFiles();
     if (active === tab) {
-      const next = recent();
+      const next = (tab.tool === 'terminal' || tab.tool === 'preview' ? recent(tab.tool) : undefined) || recent();
       active = undefined;
-      next.select.focus();
       activate(next);
+      if (document.activeElement === document.body) {
+        (strip.strip.hidden ? buttons.get(groupFor(next.tool)) : next.select)?.focus({ preventScroll:true });
+      }
     } else {
+      if (tab.tool === 'files') pages.classList.remove('with-explorer');
       strip.update();
       active?.view?.syncBackButton?.();
     }
@@ -213,20 +276,26 @@ function createDock() {
     try {
       if (tool === 'execution') tab.view = mountExecution(host);
       else if (tool === 'preview') tab.view = mountPreview(host, url);
-      else if (tool === 'review') {
+      else if (tool === 'context') {
+        const { mountContext } = await import('./workspace-context.ts');
+        if (host.isOpen()) tab.view = mountContext(host);
+      } else if (tool === 'review') {
         const { mountReview } = await import('./review-panel.ts');
         if (host.isOpen()) tab.view = mountReview(host);
       } else if (tool === 'terminal') {
         const { mountTerminal } = await import('./workspace-terminal.ts');
         if (host.isOpen()) tab.view = mountTerminal(host);
       } else if (tool === 'file') {
-        const { mountText } = await import('./workspace-source.ts');
-        if (host.isOpen()) tab.view = mountText(host, tab.file);
+        const mountFile = /\.(png|jpe?g|gif|webp|bmp|ico|avif)$/i.test(tab.file)
+          ? (await import('./workspace-image.ts')).mountImage
+          : (await import('./workspace-source.ts')).mountText;
+        if (host.isOpen()) tab.view = mountFile(host, tab.file);
       } else {
         const { mountFiles } = await import('./workspace-files.ts');
         if (host.isOpen()) tab.view = mountFiles(host);
       }
       if (host.isOpen() && saved?.position) tab.view?.restore?.(saved.position);
+      if (host.isOpen() && tool === 'files' && active?.file) tab.view?.highlightFile?.(active.file);
       if (host.isOpen() && active === tab && !panel.hidden) present(tab);
     } catch (error) {
       if (host.isOpen()) host.page.replaceChildren(el('p', 'preview-error', (error as Error).message));
@@ -241,6 +310,8 @@ function createDock() {
     const page = el('div', 'workspace-page');
     select.id = id;
     select.setAttribute('role', 'tab');
+    select.tabIndex = -1;
+    select.ariaSelected = 'false';
     select.setAttribute('aria-controls', id + '-page');
     page.id = id + '-page';
     page.setAttribute('role', 'tabpanel');
@@ -267,6 +338,7 @@ function createDock() {
       canReturn: () => jumps.at(-1)?.to === file,
       returnToSource,
       openPreview: url => open('preview', url.href),
+      newTab: tool => createTab(tool, tool),
       isOpen: () => page.isConnected && key === scope(),
       close: () => close(tab),
       toChat: () => { if (panel.classList.contains('is-full')) hide(); },
@@ -279,16 +351,18 @@ function createDock() {
       previewCount++;
       host.label(previewCount === 1 ? labels.preview : labels.preview + ' ' + previewCount);
     }
+    else if (tool === 'files') host.label(tr('项目文件','Project files'));
     else host.label(file?.split('/').pop() || labels[tool], file);
     select.onclick = () => activate(tab);
     select.onauxclick = event => { if (event.button === 1) close(tab); };
     select.onkeydown = event => {
-      const index = tabs.indexOf(tab);
+      const visible = tabs.filter(t => !t.item.hidden);
+      const index = visible.indexOf(tab);
       if (event.key === 'Delete') return close(tab);
-      const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: tabs.length - 1 }[event.key];
+      const next = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: visible.length - 1 }[event.key];
       if (next == null) return;
       event.preventDefault();
-      activate(tabs[(next + tabs.length) % tabs.length]);
+      activate(visible[(next + visible.length) % visible.length]);
       active.select.focus();
     };
     item.append(select, remove);
@@ -317,7 +391,7 @@ function createDock() {
     if (target === 'toggle' && previousFocus?.matches('.workspace-expand')) collapse.focus({ preventScroll: true });
     if (target === 'toggle' && active) return activate(active);
     const tool = target === 'toggle' ? 'execution' : target === 'git' || target === 'trees' ||
-      target === 'context' || target === 'delivery' ? 'review' : target;
+      target === 'delivery' || target === 'history' || target === 'branches' ? 'review' : target;
     const url = tool === 'preview' && value ? previewAddress(value) : undefined;
     if (tool === 'preview' && url) {
       const match = tabs.find(t => (t.view?.url || t.lazy?.address) === url.href);
@@ -342,7 +416,13 @@ function createDock() {
       return;
     }
     if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
-      const input = active.host.page.querySelector<HTMLInputElement>('.workspace-search:enabled');
+      if (active.view?.find && !(event.target as Element).closest('.workspace-explorer')) {
+        event.preventDefault();
+        active.view.find();
+        return;
+      }
+      const input = (event.target as Element).closest('.workspace-page')?.querySelector<HTMLInputElement>('.workspace-search:enabled')
+        || active.host.page.querySelector<HTMLInputElement>('.workspace-search:enabled');
       if (input) {
         event.preventDefault();
         input.focus();
@@ -353,6 +433,7 @@ function createDock() {
     if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented) return;
     if ((event.target as Element).closest('.workspace-console, select')) return;
     event.stopPropagation();
+    if (layout.restoreSplit()) return;
     hide();
   };
   function saveAndDispose() {
@@ -365,7 +446,7 @@ function createDock() {
         latest = tab.lastUsed;
         selected = saved.length;
       }
-      const position = tab === active && !panel.hidden ? tab.view?.position?.() : tab.parked || tab.view?.position?.();
+      const position = !tab.host.page.hidden && !panel.hidden ? tab.view?.position?.() : tab.parked || tab.view?.position?.();
       saved.push(tab.lazy || { tool: tab.tool, file: tab.file, position,
         address: tab.tool === 'preview' ? restorableAddress(tab.view?.url) : undefined });
     }
@@ -383,6 +464,7 @@ function createDock() {
     window.removeEventListener('pagehide', dispose);
     for (const tab of tabs) tab.view?.dispose?.();
     strip.dispose();
+    splitObserver.disconnect();
     layout.dispose();
     panel.remove();
     live = undefined;

@@ -11,6 +11,7 @@ import { createActionsSection, createSystemSection, createToolUsageSection } fro
 import type { AssembledPrompt } from './types.js';
 
 interface TurnContextOptions {
+  modelLimits?: import('./sections.js').PromptLimits;
   assembled: AssembledPrompt;
   tools: ToolDefinition[];
   workspaceRoot: string;
@@ -47,7 +48,7 @@ export async function buildTurnContext(options: TurnContextOptions): Promise<Con
   if (names.length && options.subAgents && !shell) names.push('task', 'check_agent', 'agent_team');
 
   const base = withSharedRules(assembled, !!agent, disabled);
-  const aligned = alignPromptWithAvailableTools(base, names);
+  const aligned = alignPromptWithAvailableTools(base, names, options.modelLimits);
   const mode = applyRuntimeModePrompt(aligned, { toolsDisabled: disabled, shellCollabActive: shell });
   const prompt = applyAgentPrompt(mode, agent);
   const dynamic = harnessOverlayToContextFields(prompt);

@@ -12,9 +12,11 @@ import { createGitTool } from '../src/tools/builtin/git-tool.js';
 import { InteractiveShellManager } from '../src/tools/interactive-shell-manager.js';
 import { getBackgroundTaskManagerFor, disposeBackgroundTaskManagerForSession } from '../src/tools/background-task-manager.js';
 import { writeSandboxEnabledToMainConfig } from '../src/config/main-config.js';
+import { withSandboxGrant } from '../src/tools/sandbox/policy.js';
+import { hasWindowsSandboxAccount } from '../src/tools/sandbox/windows-setup.js';
 
 const win = process.platform === 'win32';
-const base = fs.mkdtempSync(path.join(os.tmpdir(),'ice-shell-isolation-'));
+const base = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(),'ice-shell-isolation-')));
 const work = path.join(base,'project with spaces');
 fs.mkdirSync(work);
 const config = path.join(base,'config.json');
@@ -52,6 +54,33 @@ async function exercise() {
   const escape = await run('echo blocked > ../outside.txt');
   assert(!escape.success && !outside('outside.txt'),JSON.stringify(escape));
   console.log('PASS foreground and workspace boundary');
+  if (win && hasWindowsSandboxAccount() && process.argv.includes('--devtools')) {
+    const tools = await run('bash --version && git --version && node -v && npm -v');
+    assert(tools.success,JSON.stringify(tools));
+    assert.match(tools.output,/GNU bash/i);
+    assert.match(tools.output,/git version/i);
+    console.log('PASS Git Bash, Git, Node and npm through run_command');
+  }
+  if (!win || hasWindowsSandboxAccount()) {
+    const other = path.join(base,'other project');
+    fs.mkdirSync(other);
+    const second = new InteractiveShellManager(other,session+'-second');
+    try {
+      const active = second.start();
+      assert(active.taskId,active.error);
+      assert(second.writeCommand(active.taskId,'echo ready > ready.txt').ok);
+      await until(()=>fs.existsSync(path.join(other,'ready.txt')),'second workspace ready');
+      const write = (file:string) => run('echo test > "'+path.join(other,file)+'"');
+      assert(!(await write('before.txt')).success && !fs.existsSync(path.join(other,'before.txt')));
+      const approved = await withSandboxGrant({workspace:work,files:[],directories:[other]},()=>write('approved.txt'));
+      assert(approved.success,JSON.stringify(approved));
+      assert.equal(fs.readFileSync(path.join(other,'approved.txt'),'utf8').trim(),'test');
+      assert(!(await write('after.txt')).success && !fs.existsSync(path.join(other,'after.txt')));
+      assert(second.writeCommand(active.taskId,'exit').ok);
+      await until(()=>!second.getActiveTask(),'second workspace exit');
+      console.log('PASS one-command directory grant with two active workspaces');
+    } finally { second.dispose(); }
+  }
   if (win) {
     fs.writeFileSync(path.join(work,'probe.cjs'),[
       "const fs=require('node:fs');",
@@ -76,6 +105,11 @@ async function exercise() {
     assert.equal(fs.readFileSync(path.join(base,'canary'),'utf8'),'original');
     assert(['EPERM','EACCES','ETIMEDOUT','timeout'].includes(result.network));
     assert.equal(connections,1);
+  } else {
+    const probe = await run('test -z "$ICE_TEST_SECRET" && test "$npm_config_offline" = true && test -d "$HOME" && echo ok > "$TMPDIR/check"');
+    assert(probe.success,JSON.stringify(probe));
+    const linked = await run('echo blocked > link/escaped');
+    assert(!linked.success && !outside('escaped'),JSON.stringify(linked));
   }
   const task = bg.spawn('echo ok > bg.txt && echo blocked > ../bg-outside',30000);
   assert(task.taskId,task.error);

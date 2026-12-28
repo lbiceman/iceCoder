@@ -22,9 +22,13 @@ import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import type { IceCoderConfigFile } from '../web/types.js';
 import { applyWindowsPathDefaults } from '../tools/shell-spawn-env.js';
-import { ensureDirWritable } from './ensure-dir-writable.js';
+import { DataDirPermissionError, ensureDirWritable } from './ensure-dir-writable.js';
+import { DEFAULT_SKILL_FILES, managedDataFiles } from './data-permissions.js';
+import { prepareDataFile } from '../runtime/windows-data-access.js';
+import { seedDataFile } from '../runtime/data-write.js';
 import {
   readPersistedDataDirectory,
+  resolveSharedShellDir,
   resolveSharedDefaultWorkDir,
 } from '../runtime/shell-identity.js';
 
@@ -322,8 +326,9 @@ async function exists(p: string): Promise<boolean> {
   try {
     await fs.access(p);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
   }
 }
 
@@ -331,41 +336,40 @@ async function exists(p: string): Promise<boolean> {
  * 若不存在则创建 `mcp.json`。
  * 首次创建时：优先从旧版 `data/mcp.json` 或主配置中的 `mcpServers` 迁移；否则写入占位模板。
  */
-export async function ensureMcpConfigFile(mainConfigPath?: string): Promise<void> {
-  const mcpPath = resolveMcpConfigPath();
+export async function ensureMcpConfigFile(mainConfigPath?: string, mcpPath = resolveMcpConfigPath()): Promise<void> {
   const dir = path.dirname(mcpPath);
   await fs.mkdir(dir, { recursive: true });
   if (await exists(mcpPath)) return;
 
   const legacyDevMcp = path.join(REPO_DATA_DIR, 'mcp.json');
-  if (await exists(legacyDevMcp)) {
+  if (path.relative(legacyDevMcp, mcpPath) && await exists(legacyDevMcp)) {
+    const raw = await fs.readFile(legacyDevMcp, 'utf-8');
+    let valid = true;
     try {
-      const raw = await fs.readFile(legacyDevMcp, 'utf-8');
       JSON.parse(raw);
-      await fs.writeFile(mcpPath, raw.endsWith('\n') ? raw : `${raw}\n`, 'utf-8');
+    } catch { valid = false; }
+    if (valid) {
+      await seedDataFile(mcpPath, raw.endsWith('\n') ? raw : `${raw}\n`);
       console.log(`[iceCoder] 已从 ${legacyDevMcp} 迁移 MCP 配置至 ${mcpPath}`);
       return;
-    } catch {
-      /* 使用下方占位 */
     }
   }
 
   if (mainConfigPath && (await exists(mainConfigPath))) {
+    const raw = await fs.readFile(mainConfigPath, 'utf-8');
+    let servers;
     try {
-      const raw = await fs.readFile(mainConfigPath, 'utf-8');
-      const parsed = JSON.parse(raw) as { mcpServers?: Record<string, Record<string, unknown>> };
-      if (parsed.mcpServers && typeof parsed.mcpServers === 'object' && Object.keys(parsed.mcpServers).length > 0) {
-        await fs.writeFile(mcpPath, `${JSON.stringify({ mcpServers: parsed.mcpServers }, null, 2)}\n`, 'utf-8');
-        console.log(`[iceCoder] 已从主配置迁移 mcpServers 至 ${mcpPath}`);
-        return;
-      }
-    } catch {
-      /* 使用下方占位 */
+      servers = JSON.parse(raw)?.mcpServers;
+    } catch { /* Invalid JSON cannot supply a legacy MCP configuration. */ }
+    if (servers && typeof servers === 'object' && Object.keys(servers).length > 0) {
+      await seedDataFile(mcpPath, `${JSON.stringify({ mcpServers: servers }, null, 2)}\n`);
+      console.log(`[iceCoder] 已从主配置迁移 mcpServers 至 ${mcpPath}`);
+      return;
     }
   }
 
   const initial = { mcpServers: { ...MCP_SERVERS_TEMPLATE } };
-  await fs.writeFile(mcpPath, `${JSON.stringify(initial, null, 2)}\n`, 'utf-8');
+  await seedDataFile(mcpPath, `${JSON.stringify(initial, null, 2)}\n`);
 }
 
 /**
@@ -373,31 +377,45 @@ export async function ensureMcpConfigFile(mainConfigPath?: string): Promise<void
  * 返回 true 表示是首次初始化（需要提示用户配置 API Key）。
  */
 export async function ensureDataDir(paths: DataPaths): Promise<boolean> {
-  let isFirstRun = false;
-
   await ensureDirWritable(paths.dataDir);
-  await fs.mkdir(paths.sessionsDir, { recursive: true });
-  await fs.mkdir(paths.memoryDir, { recursive: true });
-  await fs.mkdir(paths.memoryFilesDir, { recursive: true });
-  await fs.mkdir(paths.userMemoryDir, { recursive: true });
-  await fs.mkdir(paths.skillsDir, { recursive: true });
-  await fs.mkdir(paths.agentsDir, { recursive: true });
-  await fs.mkdir(paths.outputDir, { recursive: true });
-  await fs.mkdir(path.join(paths.dataDir, 'imagesCache'), { recursive: true });
-  await fs.mkdir(getMcpCacheDir(), { recursive: true });
+  const runtime = path.join(paths.dataDir, 'runtime');
+  const dirs = new Set([paths.sessionsDir, paths.memoryDir, paths.memoryFilesDir, paths.userMemoryDir,
+    paths.skillsDir, paths.agentsDir, paths.outputDir, path.join(paths.dataDir, 'imagesCache'),
+    getMcpCacheDir(), runtime, path.dirname(paths.configPath), path.dirname(paths.mcpConfigPath),
+    path.dirname(paths.systemPromptPath)]);
+  dirs.delete(paths.dataDir);
+  await Promise.all([...dirs].map(async dir => {
+    if (process.platform !== 'win32') {
+      await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+      return;
+    }
+    try { await ensureDirWritable(dir); }
+    catch (error) {
+      // A locked optional cache must not prevent opening the settings page.
+      if (!(error instanceof DataDirPermissionError) || !await exists(dir)) throw error;
+      console.warn('[iceCoder]', error.message);
+    }
+  }));
 
-  if (!(await exists(paths.configPath))) {
-    await fs.writeFile(paths.configPath, JSON.stringify(createDefaultConfig(), null, 2), 'utf-8');
-    isFirstRun = true;
+  if (process.platform === 'win32') {
+    const files = managedDataFiles(paths.dataDir, paths);
+    if (usesUserDataRoot() && (!process.env.VITEST || process.env.ICE_SHELL_IDENTITY_DIR)) {
+      const shell = resolveSharedShellDir();
+      await ensureDirWritable(shell).catch(error => console.warn('[iceCoder]', error.message));
+      for (const name of ['data-directory.json', 'workspace.json', 'screen-ping.json']) {
+        files.push(path.join(shell, name));
+      }
+    }
+    // Do not walk arbitrary session histories or projects on every launch.
+    await Promise.all(files.map(file => prepareDataFile(file).catch(error => {
+      console.warn('[iceCoder] 无法确认文件可写，保留原文件：', file, (error as NodeJS.ErrnoException).code);
+    })));
   }
 
-  await ensureMcpConfigFile(paths.configPath);
-
-  if (!(await exists(paths.systemPromptPath))) {
-    await fs.writeFile(paths.systemPromptPath, DEFAULT_SYSTEM_PROMPT, 'utf-8');
-  }
-
-  await fs.mkdir(path.join(paths.dataDir, 'runtime'), { recursive: true });
+  const isFirstRun = !(await exists(paths.configPath)) &&
+    await seedDataFile(paths.configPath, JSON.stringify(createDefaultConfig(), null, 2));
+  await ensureMcpConfigFile(paths.configPath, paths.mcpConfigPath);
+  if (!(await exists(paths.systemPromptPath))) await seedDataFile(paths.systemPromptPath, DEFAULT_SYSTEM_PROMPT);
   await ensureDefaultSkillFiles(paths.skillsDir);
   const { ensureDefaultPlanAgent } = await import('../agents/agent-store.js');
   await ensureDefaultPlanAgent(paths.agentsDir);
@@ -406,8 +424,6 @@ export async function ensureDataDir(paths: DataPaths): Promise<boolean> {
 }
 
 const BUNDLED_SKILLS_DIR = 'skills';
-/** 安装包内自带的技能模板（见 scripts/bundled-data-files.cjs） */
-const DEFAULT_SKILL_FILES = ['创建技能.md', '创建Agent.md'] as const;
 
 /**
  * 若不存在则从包内写入默认技能（全局安装 → ~/.iceCoder/skills/）。
@@ -437,7 +453,7 @@ async function ensureOneDefaultSkill(skillsDir: string, filename: string): Promi
   }
 
   const normalized = content.endsWith('\n') ? content : `${content}\n`;
-  await fs.writeFile(target, normalized, 'utf-8');
+  await seedDataFile(target, normalized);
   console.log(`[iceCoder] 已初始化技能 ${target}`);
 }
 

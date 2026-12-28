@@ -1,5 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setStubUserData } from './electron-stub.js';
@@ -60,6 +60,16 @@ describe('desktop paths（userData 持久化读写）', () => {
       'utf8',
     );
     expect(readDataDirectory()).toBeNull();
+  });
+
+  it.runIf(process.platform === 'win32')('旧目录记录和工作区设置只读时仍能保存', () => {
+    writeDataDirectory(realDir);
+    writeWorkspace(realDir);
+    for (const name of ['workspace.json','data-directory.json']) chmodSync(path.join(tmp,name),0o444);
+    writeDataDirectory(null);
+    writeWorkspace(null);
+    expect(readDataDirectory()).toBeNull();
+    expect(readWorkspace()).toBeNull();
   });
 
   it('resolveDataDirectory 未设置时回退 ~/.iceCoder', () => {

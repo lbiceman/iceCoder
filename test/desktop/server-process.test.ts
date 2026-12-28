@@ -4,12 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildServerEnv, startServerProcess } from '../../desktop/src/server-process.js';
 import { isPortFree } from '../../desktop/src/port-utils.js';
+import { freePort } from './free-port.js';
 
 const BUNDLE_ENTRY = path.join(__dirname, '../../desktop/server-bundle/dist/index.js');
-
-function randomPort(): number {
-  return 20_000 + Math.floor(Math.random() * 40_000);
-}
 
 describe('桌面端子进程的命令搜索路径', () => {
   it.runIf(process.platform === 'win32').each(['Path', 'PATH', 'pAtH'])('保留普通对象中的 %s 和自定义安装目录', key => {
@@ -42,10 +39,21 @@ describe('startServerProcess（server 子进程管理，bundle 存在时）', ()
     }
   })();
 
+  it.skipIf(!bundleExists)('加载阶段从托盘退出也会停止服务', async () => {
+    const port = await freePort();
+    const controller = new AbortController();
+    const pending = startServerProcess({
+      port, cwd: os.tmpdir(), signal: controller.signal, electronRunAsNode: false, nodeBin: process.execPath,
+    });
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({name:'AbortError'});
+    expect(await isPortFree(port)).toBe(true);
+  }, 10000);
+
   it.skipIf(!bundleExists)(
     '启动 server、健康检查通过、stop 后端口释放',
     async () => {
-      const port = randomPort();
+      const port = await freePort();
       const cwd = mkdtempSync(path.join(os.tmpdir(), 'ice-server-cwd-'));
 
       try {

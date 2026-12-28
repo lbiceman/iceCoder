@@ -1,4 +1,6 @@
 // @ts-nocheck
+import { loadRestorePreview } from './views/restore-preview.ts';
+import { createSnapshotSync } from './models/chat-snapshot-sync.ts';
 import { t } from './i18n.ts';
 import { reuseComposerContent } from './models/composer-content.ts';
 import { createWorkspaceSwitch } from './views/workspace-switch.ts';
@@ -49,7 +51,6 @@ export const ChatPage = (() => {
   let tunnelReadyAnnounced = false;
   let lastWsConnectedFetchMs = 0;
   let lastActivateFetchMs = 0;
-  let lastSyncMessagesMs = 0;
   let initialHistoryPainted = false;
   let pendingInitialPaint = false;
 
@@ -1517,7 +1518,7 @@ export const ChatPage = (() => {
     }
   }
 
-  function dispatchRestoreRuntime(messageId) {
+  function dispatchRestoreRuntime(messageId, approvedReadOnly) {
     if (!messageId) return;
     if (runtimeRestoreInFlight) {
       notifyUser(t('chat.rollbackPending'), 'warning', { duration: 4000 });
@@ -1534,7 +1535,7 @@ export const ChatPage = (() => {
     }
     runtimeRestoreInFlight = true;
     notifySnapshotRestoreAvailability();
-    const sent = WS.sendRestoreRuntime(messageId);
+    const sent = WS.sendRestoreRuntime(messageId, approvedReadOnly);
     if (sent === false) {
       runtimeRestoreInFlight = false;
       notifySnapshotRestoreAvailability();
@@ -1545,18 +1546,9 @@ export const ChatPage = (() => {
   async function showRestoreConfirmDialog(messageId) {
     const sid = Session.getActiveId();
     const en = document.documentElement.lang === 'en';
-    const lines = [];
+    let preview;
     try {
-      const res = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/chapters/' +
-        encodeURIComponent(messageId) + '/restore-preview', { cache: 'no-store' });
-      if (!res.ok) throw new Error();
-      const plan = await res.json();
-      for (const [key, label] of [['preserve', en ? 'Keep external or unverified changes' : '保留外部改动及无法核验的文件'],
-        ['remove', en ? 'Remove' : '删除'], ['restore', en ? 'Restore' : '恢复']]) {
-        const paths = plan[key];
-        if (!paths.length) continue;
-        lines.push(label + ' (' + paths.length + ')\n' + paths.slice(0, 6).join('\n') + (paths.length > 6 ? '\n…' : ''));
-      }
+      preview = await loadRestorePreview(sid, messageId, en);
     } catch {
       notifyUser(en ? 'Unable to preview changes. Rollback cancelled.' : '无法预览文件变更，已取消回滚。', 'error');
       return;
@@ -1565,14 +1557,15 @@ export const ChatPage = (() => {
 
     Modal.confirm({
       title: t('chat.rollbackTitle'),
-      message: [t('chat.rollbackBody'), ...lines].join('\n\n'),
+      message: t('chat.rollbackBody'),
+      content: preview.content,
       dangerConfirm: true,
       defaultFocus: 'cancel',
       type: 'warning',
       confirmText: t('chat.rollbackAction'),
       cancelText: t('common.cancel'),
     }).then((ok) => {
-      if (ok && sid === Session.getActiveId()) dispatchRestoreRuntime(messageId);
+      if (ok && sid === Session.getActiveId()) dispatchRestoreRuntime(messageId, [...preview.selected]);
     });
   }
 
@@ -1960,66 +1953,20 @@ export const ChatPage = (() => {
     });
   }
 
-  function getSyncMessagesGapMs() {
-    return isMobileShell() ? 12000 : 30000;
-  }
-
-  function syncMessages(force) {
-    if (shouldSkipServerSnapshotSync()) return;
-    const allowThrottleBypass = !!force || needsInitialHistoryPaint();
-    if (!allowThrottleBypass) {
-      const now = Date.now();
-      if (now - lastSyncMessagesMs < getSyncMessagesGapMs()) return;
-    }
-    lastSyncMessagesMs = Date.now();
-    Session.fetchServerMessages((serverMsgs) => {
-      // F5 重连：onWsOpen 发起的 fetch 可能在 connected+restore 之后才返回；
-      // 此时若仍 renderMessagesOnly 会清掉 runningTurn 刚还原的工具时间线/流式气泡。
-      if (shouldSkipServerSnapshotSync()) return;
-      if (!serverMsgs || serverMsgs.length === 0) return;
-      const separated = Session.separateToolTraces(serverMsgs);
-      const updated = Session.applyServerChatSnapshot(separated, { fullRender: false }, isStreaming, WS.isProcessing());
-      if (updated) {
-        renderChatHistoryWithFetch(false, () => {
-          Session.saveMessages();
-          initialHistoryPainted = true;
-          pendingInitialPaint = false;
-        });
-      } else if (needsInitialHistoryPaint() && serverMsgs && serverMsgs.length > 0) {
-        renderChatHistoryWithFetch(false, () => {
-          Session.saveMessages();
-          initialHistoryPainted = true;
-          pendingInitialPaint = false;
-        });
-      }
-    });
-  }
-
-  function pullServerChatSnapshotAuthoritative(done) {
-    if (shouldSkipServerSnapshotSync()) {
-      if (done) done(false);
-      return;
-    }
-    Session.fetchServerMessages((serverMsgs, result) => {
-      if ((result && result.ok === false) || shouldSkipServerSnapshotSync()) {
-        if (done) done(false);
-        return;
-      }
-      const raw = Array.isArray(serverMsgs) ? serverMsgs : [];
-      const separated = Session.separateToolTraces(raw);
-      const updated = Session.applyServerChatSnapshot(
-        separated,
-        { fullRender: false, authoritative: true },
-        isStreaming,
-        WS.isProcessing(),
-      );
-      if (updated) {
-        renderChatHistoryWithFetch(false);
-        Session.saveMessages();
-      }
-      if (done) done(true);
-    });
-  }
+  const { syncMessages, pullServerChatSnapshotAuthoritative } = createSnapshotSync({
+    session: () => Session.getActiveId?.() || '',
+    busy: shouldSkipServerSnapshotSync,
+    mobile: isMobileShell,
+    needsPaint: needsInitialHistoryPaint,
+    fetch: done => Session.fetchServerMessages(done),
+    separate: messages => Session.separateToolTraces(messages),
+    apply: (snapshot, authoritative) => Session.applyServerChatSnapshot(
+      snapshot, { fullRender: false, authoritative }, isStreaming, WS.isProcessing(),
+    ),
+    paint: done => renderChatHistoryWithFetch(false, done),
+    save: () => Session.saveMessages(),
+    painted() { initialHistoryPainted = true; pendingInitialPaint = false; },
+  });
 
   function paintRemoteUserMessagesWithoutDom(msgs) {
     let painted = false;
@@ -2399,7 +2346,7 @@ export const ChatPage = (() => {
       '<div class="chat-page">' +
         '<div class="chat-main">' +
         '<div class="chat-messages" id="chat-messages"><div class="chat-messages-anchor" id="chat-anchor"></div></div>' +
-        '<div class="session-pet-indicator" id="agent-status-bar">' +
+        '<div class="session-pet-indicator" id="agent-status-bar" hidden>' +
           '<div class="pet-bubble" id="pet-bubble" role="status" aria-live="polite"></div>' +
           '<canvas class="pet-canvas" id="pet-canvas" width="48" height="48" tabindex="0" role="button" aria-label="' +
           t('chat.petCanvas', { name: window.SESSION_PET_DISPLAY_NAME || t('pet.name') }) +
@@ -2616,6 +2563,7 @@ export const ChatPage = (() => {
     if (window.SessionPet) {
       sessionPet?.dispose?.();
       sessionPet = window.SessionPet.create(elStatusBar, {
+        preferences: window.EtlPrefs,
         open() { window.ChatExecutionPlan?.requestExpandFromPet?.(); },
       });
       if (Pet && typeof Pet.init === 'function') Pet.init(sessionPet);

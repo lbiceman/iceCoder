@@ -41,6 +41,11 @@ type Document<T> = ReturnType<typeof indexEntry<T>>;
 
 function excluded<T>(doc: Document<T>, intent: SearchIntent) {
   if (intent.inspecting && doc.mutating) return true;
+  // A noun-only MCP search must not activate deletion as a side effect of
+  // matching the resource. Apply the same rule to alternative queries.
+  if (doc.name.startsWith('mcp_') && doc.primary && ['remove', 'purge'].includes(doc.primary[0])
+      && !intent.verbs.some(verb => ['remove', 'purge'].includes(verb[0])) && doc.name !== intent.positive.toLowerCase()
+      && !doc.aliases.includes(intent.positive.toLowerCase())) return true;
   for (const term of intent.blockedTerms) {
     if (doc.named.matches(term) || doc.alternate?.matches(term) || doc.described.matches(term)) return true;
   }

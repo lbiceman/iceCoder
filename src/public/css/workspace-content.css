@@ -125,7 +125,6 @@
 .workspace-quick-results p { margin: 0; padding: 18px; text-align: center; color: var(--text-secondary); }
 .workspace-quick-results button svg { flex-shrink: 0; }
 @container (max-width: 350px) {
-  .workspace-tools .workspace-add { width: 22px; }
   .workspace-tools .workspace-tool { padding-inline: 3px; }
   .workspace-bar { flex-wrap: wrap; }
 }

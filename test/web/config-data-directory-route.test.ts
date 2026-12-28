@@ -89,4 +89,51 @@ describe('GET/PUT /api/config/data-directory', () => {
     });
     expect(put.status).toBe(400);
   });
+
+  it('拒绝把普通文件当作数据目录，保留上次保存的路径', async () => {
+    process.env.NODE_ENV = 'production';
+    const url = `http://127.0.0.1:${await listen()}/api/config/data-directory`;
+    const save = (value: string) => fetch(url, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ dataDir: value }),
+    });
+    expect((await save(dataDir)).status).toBe(200);
+    const file = path.join(dataDir, 'ordinary.txt');
+    await fs.writeFile(file, 'untouched');
+    expect((await save(file)).status).toBe(400);
+    expect(await (await fetch(url)).json()).toMatchObject({ persistedDataDir: dataDir });
+  });
+
+  it.runIf(process.platform === 'win32')('无需模型，修复刚保存的目录，旧目录、无关文件和配置内容保持原样', async () => {
+    process.env.NODE_ENV = 'production';
+    process.env.ICE_DATA_DIR = dataDir;
+    const origin = `http://127.0.0.1:${await listen()}`;
+    const url = origin + '/api/config/data-directory';
+    const chosen = path.join(dataDir, '自选 路径');
+    await fs.mkdir(chosen);
+    const file = path.join(chosen, 'config.json');
+    const old = path.join(dataDir, 'config.json');
+    const other = path.join(chosen, 'notes.json');
+    for (const f of [file, old, other]) {
+      await fs.writeFile(f, '{"providers":[]}');
+      await fs.chmod(f, 0o444);
+    }
+    const headers = { 'Content-Type': 'application/json', Origin: origin, 'X-Ice-Repair': '1' };
+    function repair(dir: string, extra = {}) {
+      return fetch(url + '/repair', {method:'POST', headers:{...headers,...extra}, body:JSON.stringify({dataDir:dir})});
+    }
+    expect((await fetch(url, { method:'PUT', headers, body:JSON.stringify({dataDir:chosen}) })).status).toBe(200);
+    for (const extra of [{Origin:'https://example.com'},{'X-Forwarded-For':'127.0.0.1'},{'X-Ice-Repair':''}]) {
+      expect((await repair(chosen,extra)).status).toBe(403);
+    }
+    for (const invalid of [path.parse(chosen).root, 'relative', os.homedir(), 'C:/Windows', identityDir]) {
+      expect((await repair(invalid)).status).toBe(400);
+    }
+    expect((await fs.stat(file)).mode & 0o200).toBe(0);
+    expect(await (await repair(chosen)).json()).toMatchObject({dataDir:chosen, repaired:1, failed:[]});
+    expect(await (await repair(chosen)).json()).toMatchObject({repaired:0, failed:[]});
+    expect((await fs.stat(file)).mode & 0o200).toBeTruthy();
+    expect(await fs.readFile(file, 'utf8')).toBe('{"providers":[]}');
+    for (const f of [old,other]) expect((await fs.stat(f)).mode & 0o200).toBe(0);
+    expect(await (await fetch(url)).json()).toMatchObject({dataDir, persistedDataDir:chosen});
+  });
 });

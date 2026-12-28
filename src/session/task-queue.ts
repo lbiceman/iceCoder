@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { publishDataFile } from '../runtime/data-write.js';
 import path from 'node:path';
 import { withStoreClaim } from '../core/process-claims.js';
 import { parseReasoningEffort, type ReasoningEffort } from '../llm/reasoning-effort.js';
@@ -105,7 +106,7 @@ export class TaskQueueManager {
     const tmp = file + '.' + randomUUID() + '.tmp';
     try {
       await fs.writeFile(tmp, JSON.stringify(queue), { flag: 'wx', mode: 0o600, flush: true });
-      await fs.rename(tmp, file);
+      await publishDataFile(tmp, file);
     } catch (err) {
       await fs.unlink(tmp).catch(() => {});
       throw err;

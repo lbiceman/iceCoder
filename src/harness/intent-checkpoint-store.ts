@@ -13,7 +13,7 @@ import { readWriteReceipt, writeReceiptKey } from './write-receipt.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
-import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
+import { writeSessionFileAtomic } from '../runtime/data-write.js';
 import type { UnifiedMessage } from '../llm/types.js';
 import type {
   CheckpointIndexEntry,
@@ -175,7 +175,7 @@ async function saveCheckpointIndex(
   sessionId: string,
   index: CheckpointIndexFile,
 ): Promise<void> {
-  await writeFileAtomic(indexPath(sessionDir, sessionId), JSON.stringify(index, null, 2));
+  await writeSessionFileAtomic(indexPath(sessionDir, sessionId), JSON.stringify(index, null, 2));
 }
 
 /** 读出归档 JSON；文件缺失、无法解析或与 messageId 不符时返回 null。 */
@@ -340,7 +340,7 @@ export async function mergeIntentCheckpointWorkspaceFiles(
       tracked.add(key);
     }
     await setStoredWorkspaceFiles(store, stored, refs, [...tracked]);
-    await writeFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
+    await writeSessionFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
     if (converted) await sweepIntentBlobsQuietly(sessionDir, sessionId);
     return true;
   });
@@ -384,7 +384,7 @@ export async function updateIntentCheckpointConversation(
     if (!next) return false;
     const { stored } = await rethrowAsCorrupt(messageId, () => storedForUpdate(store, sessionId, parsed));
     await setStoredConversation(store, stored, next.uiMessages, next.structuredMessages);
-    await writeFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
+    await writeSessionFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
     return true;
   });
 }
@@ -414,7 +414,7 @@ export async function migrateIntentCheckpointStorage(
         if (!parsed || isStoredIntentCheckpointV2(parsed)) return false;
         const store = new IntentBlobStore(sessionDir, sessionId);
         const { stored } = await storedForUpdate(store, sessionId, parsed);
-        await writeFileAtomic(archivePath(sessionDir, sessionId, entry.messageId), JSON.stringify(stored));
+        await writeSessionFileAtomic(archivePath(sessionDir, sessionId, entry.messageId), JSON.stringify(stored));
         return true;
       });
       if (converted) result.converted++;
@@ -457,7 +457,7 @@ export async function compressIntentCheckpointBlobs(sessionDir: string, sessionI
       return batchSaved;
     });
   }
-  await writeFileAtomic(marker, '');
+  await writeSessionFileAtomic(marker, '');
   return saved;
 }
 
@@ -726,7 +726,7 @@ async function writeExternalizedArchive(
   archive: IntentCheckpointArchive,
 ): Promise<void> {
   const stored = await externalizeIntentCheckpoint(new IntentBlobStore(sessionDir, sessionId), archive);
-  await writeFileAtomic(dest, JSON.stringify(stored));
+  await writeSessionFileAtomic(dest, JSON.stringify(stored));
 }
 
 async function sweepIntentBlobsQuietly(sessionDir: string, sessionId: string): Promise<void> {

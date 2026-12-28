@@ -9,8 +9,8 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../../runtime/data-write.js';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 
 import type { UnifiedMessage } from '../../llm/types.js';
 import type {
@@ -66,9 +66,7 @@ function messagesPath(sessionsDir: string, parentSessionId: string, agentId: str
 
 async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(value), 'utf-8');
-  await fs.rename(tmp, file);
+  await writeFileAtomic(file, JSON.stringify(value));
 }
 
 async function readJson<T>(file: string): Promise<T | null> {

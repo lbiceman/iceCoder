@@ -74,6 +74,8 @@ function claim(view: RecordView) {
   });
 }
 
+export class WorkspaceBusyError extends Error {}
+
 /** Synchronous check and claim. Hold through rollback on failure. */
 export function beginWorkspaceOperation(root: string, description: string, sessionId?: string) {
   const key = canonical(root);
@@ -84,7 +86,7 @@ export function beginWorkspaceOperation(root: string, description: string, sessi
   const result = conflict ? {ok:false as const,conflict} : claim(view);
   if (!result.ok) {
     const owner = result.conflict.sessionId ? '会话 ' + result.conflict.sessionId + ' · ' : '';
-    throw new Error(owner + result.conflict.description + ' 正在修改工作区。请等待任务结束或使用独立工作树。');
+    throw new WorkspaceBusyError(owner + result.conflict.description + ' 正在修改工作区。请等待任务结束或使用独立工作树。');
   }
   const token = Symbol();
   exclusive.set(key, {...view,owner:token,release:result.release});

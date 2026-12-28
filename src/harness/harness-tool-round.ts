@@ -39,6 +39,7 @@ import { classifyToolRoundProgress } from './tool-round-progress.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
 import { getToolMetadata } from '../tools/tool-metadata.js';
 import { redactToolCalls } from '../tools/tool-argument-redaction.js';
+import { pendingWriteTargets, stillUninspected } from './interrupted-writes.js';
 import { recordToolOperationOutcomes } from './operation-outcome.js';
 import {
   importAgentVerificationEvidence,
@@ -180,7 +181,8 @@ export async function runHarnessToolRound(
     .map(t => t.name.slice(0, 100));
   if (pendingEffects.length) {
     const marker = await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage),
-      msgs.slice(0, beforeBatch), state, undefined, undefined, pendingEffects);
+      msgs.slice(0, beforeBatch), state, undefined, undefined, pendingEffects,
+      pendingWriteTargets(deps.workspaceRoot, executableToolCalls));
     if (marker === 'failed') {
       msgs.length = beforeBatch;
       return pauseForCheckpointFailure(deps, args, 'before');
@@ -221,6 +223,17 @@ export async function runHarnessToolRound(
   const workspaceMutatedRunCommandIds = new Set(
     toolStats.workspaceMutatedRunCommandIds,
   );
+  // Require a fresh observation in this process. Restored outcomes, coordination
+  // messages and failed or denied calls cannot satisfy the recovery check.
+  if (state.interruptedTargets?.length) {
+    state.interruptedTargets = stillUninspected(deps.workspaceRoot, state.interruptedTargets, executableToolCalls, recordedOutcomes);
+  }
+  if (state.interruptedEffects?.length && recordedOutcomes.some(o =>
+    o.disposition === 'executed' && o.status === 'completed' && !o.legacySynthetic &&
+    !['agent_team', 'search_skills', 'search_mcp_tools', 'read_skill'].includes(o.toolName) &&
+    (o.effect === 'observe' || (o.toolName === 'run_command' && !workspaceMutatedRunCommandIds.has(o.toolCallId))))) {
+    state.observedAfterInterruption = true;
+  }
   for (const outcome of recordedOutcomes) {
     if (!workspaceMutatedRunCommandIds.has(outcome.toolCallId)) continue;
     state.operationOutcomes?.record({ ...outcome, effect: 'local_change' });

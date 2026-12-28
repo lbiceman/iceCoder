@@ -49,6 +49,7 @@ export const IPC = {
   WINDOW_MINIMIZE: 'window:minimize',
   WINDOW_TOGGLE_MAXIMIZE: 'window:toggle-maximize',
   WINDOW_CLOSE: 'window:close',
+  WINDOW_EDIT: 'window:edit',
   /** 渲染进程拉取当前是否最大化、是否聚焦。 */
   WINDOW_CHROME_STATE: 'window:chrome-state',
   WINDOW_MAXIMIZED_CHANGED: 'window:maximized-changed',

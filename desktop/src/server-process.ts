@@ -16,6 +16,7 @@ import {
 import { writeConsole } from './console-output';
 
 export interface ServerProcessOptions {
+  signal?: AbortSignal;
   port: number;
   cwd: string;
   env?: NodeJS.ProcessEnv;
@@ -140,6 +141,7 @@ async function waitForServer(port: number, exited:()=>boolean, host = '127.0.0.1
 export async function startServerProcess(
   opts: ServerProcessOptions,
 ): Promise<ServerProcessHandle> {
+  opts.signal?.throwIfAborted();
   const startedAt = Date.now();
   const serverRoot = getServerRoot();
   const entry = path.join(serverRoot, 'dist', 'index.js');
@@ -176,9 +178,10 @@ export async function startServerProcess(
 
   let launchError:Error|undefined;
   child.on('error',err=>{ launchError=err; });
-  const ready = await waitForServer(opts.port,()=>!!launchError || child.exitCode!==null || child.signalCode!==null);
-  if (!ready) {
+  const ready = await waitForServer(opts.port,()=>!!launchError || !!opts.signal?.aborted || child.exitCode!==null || child.signalCode!==null);
+  if (!ready || opts.signal?.aborted) {
     if(child.pid) await stopServer(child);
+    opts.signal?.throwIfAborted();
     if(launchError)throw launchError;
     const hint = stderrLines.length
       ? `\n最近 server stderr:\n${stderrLines.map((l) => `  ${l}`).join('\n')}`

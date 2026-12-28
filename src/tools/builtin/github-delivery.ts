@@ -1,3 +1,4 @@
+import { GitWorkspaceError, type GitMessageCode } from './git-review-errors.js';
 import { withStoreClaim } from '../../core/process-claims.js';
 import { beginWorkspaceOperation } from '../../core/workspace-coordinator.js';
 import { execFile } from 'node:child_process';
@@ -12,8 +13,8 @@ export type GitHubApi = (endpoint:string, payload?:Record<string,unknown>)=>Prom
 type Fields = Record<string,unknown>;
 const obj = (v:unknown):Fields => v && typeof v === 'object' && !Array.isArray(v) ? v as Fields : {};
 const str = (v:unknown) => typeof v === 'string' ? v : '';
-const error = (message:string):never=>{ throw new Error(message); };
-const items = (v:unknown) => Array.isArray(v) ? v.map(obj) : error('GitHub 响应不完整，请重新检查。');
+const error = (code: GitMessageCode): never => { throw new GitWorkspaceError(code); };
+const items = (v:unknown) => Array.isArray(v) ? v.map(obj) : error('github_response');
 const same = (a:unknown,b:string) => str(a).toLowerCase() === b.toLowerCase();
 const limit = 4 * 1024 * 1024;
 
@@ -21,16 +22,14 @@ export function githubApi(signal?:AbortSignal):GitHubApi {
   const token = process.env.ICE_GITHUB_TOKEN?.trim();
   return async (endpoint, body) => {
     signal?.throwIfAborted();
-    if (!endpoint.startsWith('/repos/') || endpoint.includes('..')) error('Invalid GitHub path');
+    if (!endpoint.startsWith('/repos/') || endpoint.includes('..')) error('github_path');
     if (!token) {
       return new Promise((resolve,reject)=>{
         const cmd = execFile('gh',['api','--hostname','github.com',endpoint,...(body?['--method','POST','--input','-']:[])],
           {cwd:homedir(),env:{...process.env,GH_PROMPT_DISABLED:'1'},timeout:16000,windowsHide:true,signal,maxBuffer:limit},
           (err,stdout)=>{
-            if (err) return reject(new Error(err.code==='ENOENT'
-              ? '请安装并登录 GitHub CLI，或在服务端设置 ICE_GITHUB_TOKEN。'
-              : 'GitHub CLI 请求失败，请检查授权、分支是否已推送和网络状态。'));
-            try { resolve(JSON.parse(stdout)); } catch { reject(new Error('Invalid GitHub response')); }
+            if (err) return reject(new GitWorkspaceError(err.code === 'ENOENT' ? 'gh_missing' : 'gh_failed'));
+            try { resolve(JSON.parse(stdout)); } catch { reject(new GitWorkspaceError('github_response')); }
           });
         cmd.stdin?.on('error',()=>{});
         cmd.stdin?.end(body?JSON.stringify(body):undefined);
@@ -42,7 +41,7 @@ export function githubApi(signal?:AbortSignal):GitHubApi {
       headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','Content-Type':'application/json'},
       body:body?JSON.stringify(body):undefined,
     });
-    if (!response.ok || !response.body) error('GitHub HTTP '+response.status+'。请检查权限及远端分支。');
+    if (!response.ok || !response.body) throw new GitWorkspaceError('github_http', { status: response.status });
     const reader=response.body!.getReader();
     const parts:Uint8Array[]=[];
     let bytes=0;
@@ -51,7 +50,7 @@ export function githubApi(signal?:AbortSignal):GitHubApi {
         const next=await reader.read();
         if(next.done)break;
         bytes+=next.value.length;
-        if(bytes>limit)error('GitHub response too large');
+        if(bytes>limit)error('github_limit');
         parts.push(next.value);
       }
     } finally {await reader.cancel().catch(()=>{});}
@@ -72,12 +71,14 @@ async function checkPages(api: GitHubApi, url: string, key: 'check_runs' | 'stat
   if (seen.size !== rows.length || !Number.isSafeInteger(total) || total < rows.length) return partial();
   if (total === rows.length) return first;
   if (seen.has('')) return partial();
-  const firstPage = JSON.stringify(rows.map(r => [identity(r),r.head_sha,r.status,r.state,r.conclusion]));
+  const snapshot = (batch:Fields[]) => JSON.stringify(batch.map(r => [identity(r),r.head_sha,r.status,r.state,r.conclusion]));
+  const pages = [{url, snapshot:snapshot(rows)}];
   for (let page = 2; page <= 10 && rows.length < total; page++) {
     const part = obj(await api(url + '&page=' + page));
     if (part.total_count !== total || (key === 'statuses' && part.sha !== head)) return partial();
     const batch = items(part[key]);
     if (!batch.length) return partial();
+    pages.push({url:url + '&page=' + page, snapshot:snapshot(batch)});
     for (const row of batch) {
       const id = identity(row);
       if (!id || seen.has(id)) return partial();
@@ -86,10 +87,12 @@ async function checkPages(api: GitHubApi, url: string, key: 'check_runs' | 'stat
     }
   }
   if (total !== rows.length) return partial();
-  // Check that the front of a paginated result did not move as jobs completed.
-  const again = obj(await api(url));
-  if (again.total_count !== total || (key === 'statuses' && again.sha !== head) ||
-      firstPage !== JSON.stringify(items(again[key]).map(r => [identity(r),r.head_sha,r.status,r.state,r.conclusion]))) return partial();
+  // Jobs on any page may complete or restart while reading the other pages.
+  for (const page of pages) {
+    const again = obj(await api(page.url));
+    if (again.total_count !== total || (key === 'statuses' && again.sha !== head) ||
+        page.snapshot !== snapshot(items(again[key]))) return partial();
+  }
   return {...first, [key]:rows};
 }
 
@@ -143,6 +146,34 @@ async function reviewPages(api: GitHubApi, url: string, head: string) {
   return { comments, commentsPartial };
 }
 
+/** GitHub returns reviews in chronological order. A comment alone does not cancel a requested change. */
+export async function readReviewDecisions(api: GitHubApi, url: string, head: string): Promise<NonNullable<Delivery['reviews']>> {
+  const byAuthor = new Map<string, NonNullable<Delivery['reviews']>['decisions'][number]>();
+  const seen = new Set<number>();
+  let partial = false;
+  for (let page = 1; page <= 5; page++) {
+    let batch: Fields[];
+    try { batch = items(await api(url + '?per_page=100&page=' + page)); }
+    catch { partial = true; break; }
+    for (const review of batch) {
+      const id = Number(review.id);
+      const author = str(obj(review.user).login);
+      if (!author || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) { partial = true; continue; }
+      seen.add(id);
+      if (review.commit_id !== head) continue;
+      const key = author.toLowerCase();
+      const state = str(review.state).toLowerCase();
+      if (state === 'dismissed') byAuthor.delete(key);
+      if (state === 'approved' || state === 'changes_requested') {
+        byAuthor.set(key,{author,state,text:str(review.body).slice(0,600)});
+      }
+    }
+    if (batch.length < 100) break;
+    if (page === 5) partial = true;
+  }
+  return { partial, decisions:[...byAuthor.values()] };
+}
+
 /** Diagnostic excerpts are optional, untrusted and never count toward a CI pass. */
 async function failedAnnotations(api: GitHubApi, repoPath: string, runs: unknown, head: string) {
   const failed = items(obj(runs).check_runs).filter(row => row.head_sha === head &&
@@ -171,7 +202,7 @@ async function failedAnnotations(api: GitHubApi, repoPath: string, runs: unknown
 export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promise<Delivery> {
   const status=await reviewStatus(root);
   const {branch,head}=status;
-  if (!head || branch==='HEAD') error('请先切换到已提交的分支。');
+  if (!head || branch==='HEAD') error('detached');
   const repo=await reviewOrigin(root);
   const path='/repos/'+repo;
   const branchInfo=async (name:string)=>obj(await api(path+'/branches/'+encodeURIComponent(name)));
@@ -183,44 +214,48 @@ export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promis
     });
   };
   const [info,remote,open]=await Promise.all([api(path),branchInfo(branch),find()]);
-  if (!same(obj(info).full_name,repo) || remote.name!==branch) error('远端仓库或分支已变化。');
-  if (open.length>1) error('该分支有多个 PR，请到 GitHub 确认目标分支。');
+  if (!same(obj(info).full_name,repo) || remote.name!==branch) error('remote_changed');
+  if (open.length>1) error('multiple_prs');
   const current=open[0];
   const base=current?str(obj(current.base).ref):str(obj(info).default_branch);
-  if(!base || base===branch) error('请选择已推送的功能分支。');
+  if(!base || base===branch) error('feature_branch');
   const baseHead=str(obj((await branchInfo(base)).commit).sha);
   const pushed=str(obj(remote.commit).sha);
-  if (![baseHead,pushed].every(value=>/^[a-f0-9]{40,64}$/.test(value))) error('无法确认远端提交。');
+  if (![baseHead,pushed].every(value=>/^[a-f0-9]{40,64}$/.test(value))) error('unknown_remote_commit');
   const number=current?.number;
   if(current && (!Number.isSafeInteger(number) || Number(number)<1 || obj(current.head).sha!==pushed)) {
-    error('PR 正在更新，请刷新后重试。');
+    error('updating_pr');
   }
-  const [runs,statuses,feedback] = await Promise.all([
+  const [runs,statuses,feedback,reviews] = await Promise.all([
     checkPages(api,path+'/commits/'+pushed+'/check-runs?per_page=100','check_runs',pushed),
     checkPages(api,path+'/commits/'+pushed+'/status?per_page=100','statuses',pushed),
     current ? reviewPages(api, path+'/pulls/'+number+'/comments', pushed) : { comments: [] },
+    current ? readReviewDecisions(api, path+'/pulls/'+number+'/reviews', pushed) : undefined,
   ]);
   const ci=summarizeChecks(runs,statuses,pushed);
   const diagnostics = ci.state === 'failure' ? await failedAnnotations(api, path, runs, pushed) : {};
-  const [latest,origin,tip,baseTip] = await Promise.all([reviewStatus(root),reviewOrigin(root),branchInfo(branch),branchInfo(base)]);
+  const [latest,origin,tip,baseTip,latestPr] = await Promise.all([reviewStatus(root),reviewOrigin(root),branchInfo(branch),branchInfo(base),find()]);
+  if (latestPr.length !== open.length || (current && (latestPr[0].number !== number ||
+      obj(latestPr[0].head).sha !== pushed || obj(latestPr[0].base).ref !== base ||
+      latestPr[0].draft !== current.draft))) error('updating_pr');
   if (latest.revision!==status.revision || origin!==repo || obj(tip.commit).sha!==pushed || obj(baseTip.commit).sha!==baseHead) {
-    error('检查期间分支已更新，请刷新。');
+    error('branch_changed');
   }
   const pr=current?{number:Number(number),title:str(current.title),url:'https://github.com/'+repo+'/pull/'+number,
     draft:current.draft===true}:null;
   const version=createHash('sha256').update(JSON.stringify([status.revision,repo,base,baseHead,pushed,number])).digest('hex');
-  return {version,repo,head,branch,pushed,base,baseHead,pr,ci,...feedback,...diagnostics,dirty:latest.files.length>0,
+  return {version,repo,head,branch,pushed,base,baseHead,pr,ci,reviews,...feedback,...diagnostics,dirty:latest.files.length>0,
     matchesHead:head===pushed, verified:head===pushed && !latest.files.length && ci.state==='success'};
 }
 
 export async function createDraft(root:string, request:{version:string;title:string;body:string}, api:GitHubApi=githubApi(), sessionId?:string) {
   if (typeof request.title!=='string' || !request.title.trim() || request.title.length>200
-      || typeof request.body!=='string' || request.body.length>30000) error('请填写合适的 PR 标题和说明。');
+      || typeof request.body!=='string' || request.body.length>30000) error('invalid_draft');
   const release = beginWorkspaceOperation(root, '创建草稿 PR', sessionId);
   try {
     const view=await readDelivery(root,api);
     if (view.version!==request.version || view.pr || !view.matchesHead || view.dirty || view.head===view.baseHead) {
-      error('请确认改动已提交并推送，且没有现有 PR，然后刷新。');
+      error('review_draft');
     }
     // Survive a lost receipt or service restart. Never store PR text, credentials
     // or the repository path. All worktrees targeting this same PR share a key.
@@ -234,7 +269,7 @@ export async function createDraft(root:string, request:{version:string;title:str
       });
       if (pending) {
         if (!pending.isFile() || Date.now() - pending.mtimeMs < 120000) {
-          error('近期已提交同一草稿请求，请先在 GitHub 核实，等待两分钟后再刷新。');
+          error('duplicate_draft');
         }
         await fs.unlink(marker);
       }
@@ -263,7 +298,7 @@ export async function createDraft(root:string, request:{version:string;title:str
           obj(pr.base).sha===view.baseHead && same(obj(obj(pr.base).repo).full_name,view.repo)) {
         return {number:Number(pr.number),head:view.head,reconciled:true};
       }
-      throw new Error('未确认创建结果。请先刷新并检查 GitHub，避免重复创建。');
+      throw new GitWorkspaceError('unverified_draft');
     }
     return {number:Number(result.number),head:view.head};
   } finally { release(); }

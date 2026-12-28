@@ -13,12 +13,16 @@ const MAX_SCHEMA_TOKENS = 4096;
 const PAGE_SIZE = 5;
 const ACTIVE_LIMIT = 10;
 
-export function shouldDeferMcp(tools: readonly (string | ToolDefinition)[]) {
+function schemaBudget(contextTokens?: number) {
+  return Math.max(512, Math.min(MAX_SCHEMA_TOKENS, Math.floor((contextTokens || 81920) / 20)));
+}
+
+export function shouldDeferMcp(tools: readonly (string | ToolDefinition)[], contextTokens?: number) {
   const nameOf = (t: string | ToolDefinition) => typeof t === 'string' ? t : t.name;
   if (tools.some(t => nameOf(t) === MCP_SEARCH_NAME)) return false;
   const mcp = tools.filter(t => nameOf(t).startsWith('mcp_'));
   return mcp.length > MCP_DIRECT_LIMIT ||
-    estimateToolsTokens(mcp.filter((t): t is ToolDefinition => typeof t !== 'string')) > MAX_SCHEMA_TOKENS;
+    estimateToolsTokens(mcp.filter((t): t is ToolDefinition => typeof t !== 'string')) > schemaBudget(contextTokens);
 }
 
 const searchTool: ToolDefinition = {
@@ -73,6 +77,7 @@ export class McpDiscoveryExecutor extends ToolExecutor {
   private readonly catalog: ToolDefinition[];
   private readonly search;
   private readonly budget: number;
+  private readonly remainingContext: number;
   private readonly costs = new Map<ToolDefinition, number>();
 
   constructor(private inner: ToolExecutor, offered: ToolDefinition[], private publish: (tools: ToolDefinition[]) => void,
@@ -81,7 +86,11 @@ export class McpDiscoveryExecutor extends ToolExecutor {
     this.catalog = offered.filter(t => t.name.startsWith('mcp_'));
     this.local = [...offered.filter(t => !t.name.startsWith('mcp_')), searchTool];
     this.search = createMcpSearch(this.catalog);
-    this.budget = Math.max(512, Math.min(MAX_SCHEMA_TOKENS, Math.floor((contextTokens || 81920) / 20)));
+    this.budget = schemaBudget(contextTokens);
+    // Even a single schema plus the always-on tools must fit. Leave the rest
+    // of the request (messages, response reserve) to the actual request guard.
+    this.remainingContext = contextTokens && contextTokens > 0
+      ? Math.max(0, contextTokens - estimateToolsTokens(this.local)) : Infinity;
     this.publish(this.local);
   }
 
@@ -123,11 +132,16 @@ export class McpDiscoveryExecutor extends ToolExecutor {
         (alternatives.length && !query.trim())) return failure('Invalid MCP search alternatives');
     const {ranked, keep, matchedQuery} = this.search(query.trim(), server.trim(), offset + PAGE_SIZE + 1, alternatives);
     const matches: ToolDefinition[] = [];
+    const tooLarge: {name: string; schemaTokens: number}[] = [];
     let used = 0;
     for (const item of ranked.slice(offset, offset + PAGE_SIZE)) {
       // An oversized tool can still be reached on its own. Never skip or split a schema.
       const cost = this.cost(item);
-      if (matches.length && used + cost > this.budget) break;
+      if (cost >= this.remainingContext) {
+        tooLarge.push({name:item.name, schemaTokens:cost});
+        continue;
+      }
+      if (matches.length && used + cost > Math.min(this.budget,this.remainingContext)) break;
       used += cost;
       matches.push(item);
     }
@@ -135,19 +149,20 @@ export class McpDiscoveryExecutor extends ToolExecutor {
     this.active = previous.filter(t => isToolAvailable(t) && !matches.includes(t) && keep(t));
     used += this.active.reduce((n, t) => n + this.cost(t), 0);
     this.active.push(...matches);
-    while (this.active.length > 1 && (this.active.length > ACTIVE_LIMIT || used > this.budget)) {
+    while (this.active.length > 1 && (this.active.length > ACTIVE_LIMIT || used > Math.min(this.budget,this.remainingContext))) {
       used -= this.cost(this.active.shift()!);
     }
     const evicted = previous.filter(t => !this.active.includes(t)).map(t => t.name);
     this.publish([...this.local, ...this.active]);
-    const end = offset + matches.length;
+    const end = offset + matches.length + tooLarge.length;
     return {success: true, effect: 'observe', output: JSON.stringify({
       availableNextRound: matches.map(t => ({name: t.name, description: t.description?.slice(0, 240)})),
       catalogSize: this.catalog.length,
+      ...(tooLarge.length ? {tooLarge, budgetHint:'These schemas cannot fit this model context. Choose a smaller tool or a larger context.'} : {}),
       ...(matchedQuery ? {matchedQuery} : {}),
       nextOffset: ranked.length > end ? end : null,
       ...(evicted.length ? {evicted} : {}),
-      ...(matches.length ? {} : {
+      ...(matches.length || tooLarge.length ? {} : {
         servers: [...new Set(this.catalog.filter(isToolAvailable).map(namespaceOf))].slice(0, 32),
         hint: 'Try another keyword or browse one server by name. Do not guess a tool name.',
       }),

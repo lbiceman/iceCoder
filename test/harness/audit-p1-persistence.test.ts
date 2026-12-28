@@ -462,5 +462,6 @@ describe('#33 工作区快照写回：逐文件原子写 + RestoreFailedError', 
     await applyWorkspaceFileSnapshot(tmp, { 'ro.txt': 'restored' });
 
     expect(await fs.readFile(file, 'utf-8')).toBe('restored');
+    expect((await fs.stat(file)).mode & 0o200).toBe(0);
   });
 });

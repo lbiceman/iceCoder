@@ -42,7 +42,6 @@ import {
   broadcastTunnelReady,
   clearBroadcastState,
   getMcpReadySnapshot,
-  getSubscribedSessionId,
   getTunnelReadySnapshot,
   removeChatClient,
   sendJSON,
@@ -203,9 +202,11 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
       await ensureActiveSessionBootstrapped();
 
       let isRemote = false;
+      let sequenced = false;
       let resume: string | null = null;
       try {
         const reqUrl = new URL(request.url || '', 'http://localhost');
+        sequenced = reqUrl.searchParams.get('seq') === '1';
         const token = reqUrl.searchParams.get('token');
         isRemote = Boolean(token);
         const remote = token ? getSession(token) : undefined;
@@ -223,67 +224,41 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
         : getActiveSessionId();
 
       if (ws.readyState !== WebSocket.OPEN) return;
-      addChatClient(ws);
-      subscribeWsToSession(ws, subscribeSid);
-      void rebindBgTaskPusher(subscribeSid).catch(() => {});
       startChatRuntimePrewarm();
+      const sid = subscribeSid;
+      const [runtimeExtras, bgTasks, shellCollabExtras, agentModeExtras, meta, workspace] = await Promise.all([
+        buildConnectedPayloadExtras(sid), buildBgTasksForSession(sid),
+        buildShellCollabWsExtras(sid), buildAgentModeWsExtras(sid),
+        resolveDefaultChatModelMeta().catch(() => undefined),
+        resolveSessionWorkspacePayload(sid).catch(() => ({workspaceRoot: DEFAULT_WORK_DIR, defaultWorkDir: DEFAULT_WORK_DIR})),
+      ]);
+      if (ws.readyState !== WebSocket.OPEN) return;
+      // Take the live snapshot and attach the stream in one synchronous turn.
+      // A delta delivered during bootstrap must not precede its older snapshot.
+      const runningTurn = snapshotRunningTurn(sid);
+      const mcpReadySnapshot = getMcpReadySnapshot();
+      const tunnelReadySnapshot = getTunnelReadySnapshot();
+      addChatClient(ws, sequenced);
       ws.once('close', () => {
         removeChatClient(ws);
         unsubscribeWsFromAll(ws);
       });
-
-      const features = { executionPlan: true, deliveryServerId, deliveryCheck: true,
-        ...(resume && !canResume ? { resumeUnavailable:true } : {}) };
-      const sid = getSubscribedSessionId(ws) || subscribeSid;
-      const runningTurn = snapshotRunningTurn(sid);
-      const runtimeExtras = await buildConnectedPayloadExtras(sid);
-      const bgTasks = await buildBgTasksForSession(sid);
-      const [shellCollabExtras, agentModeExtras] = await Promise.all([
-        buildShellCollabWsExtras(sid),
-        buildAgentModeWsExtras(sid),
-      ]);
-      const mcpReadySnapshot = getMcpReadySnapshot();
-      const tunnelReadySnapshot = getTunnelReadySnapshot();
-      const sessionRunStates = buildSessionRunStatesSnapshot();
-      try {
-        const [meta, workspace] = await Promise.all([
-          resolveDefaultChatModelMeta(),
-          resolveSessionWorkspacePayload(sid),
-        ]);
-        sendJSON(ws, {
-          type: 'connected',
-          message: '连接成功',
-          features,
-          activeSessionId: sid,
-          sessionRunStates,
-          ...(meta ? { modelContext: meta } : {}),
-          ...workspace,
-          ...shellCollabExtras,
-          ...agentModeExtras,
-          ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
-          ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
-          ...(runningTurn ? { runningTurn } : {}),
-          bgTasks,
-          ...runtimeExtras,
-        });
-      } catch {
-        sendJSON(ws, {
-          type: 'connected',
-          message: '连接成功',
-          features,
-          activeSessionId: sid,
-          sessionRunStates,
-          workspaceRoot: DEFAULT_WORK_DIR,
-          defaultWorkDir: DEFAULT_WORK_DIR,
-          ...shellCollabExtras,
-          ...agentModeExtras,
-          ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
-          ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
-          ...(runningTurn ? { runningTurn } : {}),
-          bgTasks,
-          ...runtimeExtras,
-        });
-      }
+      sendJSON(ws, {
+        type: 'connected',
+        message: '连接成功',
+        features: { executionPlan: true, deliveryServerId, deliveryCheck: true,
+          ...(resume && !canResume ? { resumeUnavailable:true } : {}) },
+        activeSessionId: sid,
+        sessionRunStates: buildSessionRunStatesSnapshot(),
+        ...(meta ? { modelContext: meta } : {}),
+        ...workspace, ...shellCollabExtras, ...agentModeExtras,
+        ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
+        ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
+        ...(runningTurn ? { runningTurn } : {}),
+        bgTasks, ...runtimeExtras,
+      });
+      subscribeWsToSession(ws, sid);
+      void rebindBgTaskPusher(sid).catch(() => {});
       if (runningTurn?.isProcessing) {
         sendJSON(ws, { type: 'status', status: 'processing', sessionId: sid });
       }

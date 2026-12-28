@@ -1,6 +1,9 @@
 import { t } from '../i18n.ts';
 
-interface ActivityTool {
+export interface ActivityTool {
+  status?: string;
+  resultTs?: number;
+  callTs?: number;
   toolName: string;
   toolCallId?: string;
   detail?: string;

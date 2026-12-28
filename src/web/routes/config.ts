@@ -1,3 +1,5 @@
+import { isLocalWorkbenchRequest } from '../workspace-access.js';
+import { setupWindowsSandbox } from '../../tools/sandbox/windows-setup.js';
 /**
  * 配置 API 路由。
  * 处理提供者配置的保存和加载（data/config.json）。
@@ -34,11 +36,9 @@ import {
   parseModelNames,
   resolveActiveModelName,
 } from '../../config/parse-model-names.js';
-import { applyRuntimeDataEnvDefaults, getRuntimeDataDir, USER_DATA_DIR, usesUserDataRoot } from '../../cli/paths.js';
-import {
-  readPersistedDataDirectory,
-  writePersistedDataDirectory,
-} from '../../runtime/shell-identity.js';
+import { applyRuntimeDataEnvDefaults } from '../../cli/paths.js';
+import { registerDataDirectoryRoutes } from './config-data-directory.js';
+import { accessDenied } from '../../runtime/windows-data-access.js';
 import {
   DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
   getModelMaxContext,
@@ -229,6 +229,14 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
       res.json({ success: true, message: '配置已保存', setupComplete, setupRequired: !setupComplete });
     } catch (err) {
       const message = err instanceof Error ? err.message : '未知错误';
+      const busy = (err as NodeJS.ErrnoException).code === 'EBUSY';
+      if (busy || accessDenied(err)) {
+        res.status(500).json({
+          code: busy ? 'config_busy' : 'config_denied',
+          error: busy ? '配置文件被占用，请关闭占用它的程序后重试。' : '配置无法保存，请在设置的通用页面修复数据目录权限。',
+        });
+        return;
+      }
       res.status(500).json({ error: `保存配置失败：${message}` });
     }
   });
@@ -338,7 +346,9 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
     }
     try {
       await writeSandboxEnabledToMainConfig(configFile,enabled);
-      res.json({success:true,sandboxEnabled:enabled});
+      const local = enabled && process.platform === 'win32' && isLocalWorkbenchRequest(req);
+      const fallback = local && !(await setupWindowsSandbox().catch(() => false));
+      res.json({success:true,sandboxEnabled:enabled,...(fallback ? {compatibilitySandbox:true} : {})});
     } catch {
       res.status(500).json({error:'更新沙箱设置失败，请检查配置文件。'});
     }
@@ -370,49 +380,7 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
     }
   });
 
-
-  /**
-   * GET /api/config/data-directory — 当前数据目录与是否可持久化（npm 包 / Electron 共用指针）。
-   */
-  router.get('/data-directory', (_req: Request, res: Response): void => {
-    applyRuntimeDataEnvDefaults();
-    res.json({
-      dataDir: getRuntimeDataDir(),
-      defaultDataDir: USER_DATA_DIR,
-      persistedDataDir: readPersistedDataDirectory(),
-      canPersist: usesUserDataRoot(),
-    });
-  });
-
-  /**
-   * PUT /api/config/data-directory — 写入共享指针，重启后 Electron 与 iceCoder start 同时生效。
-   * body: { dataDir: string | null }
-   */
-  router.put('/data-directory', (req: Request, res: Response): void => {
-    if (!usesUserDataRoot()) {
-      res.status(400).json({ error: '开发模式使用项目 data/，不能改生产数据目录指针' });
-      return;
-    }
-    const body = req.body as { dataDir?: unknown };
-    if (body.dataDir !== null && typeof body.dataDir !== 'string') {
-      res.status(400).json({ error: 'dataDir 必须是绝对路径或 null' });
-      return;
-    }
-    try {
-      writePersistedDataDirectory(body.dataDir);
-      res.json({
-        success: true,
-        dataDir: body.dataDir ? path.resolve(body.dataDir) : USER_DATA_DIR,
-        defaultDataDir: USER_DATA_DIR,
-        persistedDataDir: readPersistedDataDirectory(),
-        canPersist: true,
-        restartRequired: true,
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '未知错误';
-      res.status(400).json({ error: message });
-    }
-  });
+  registerDataDirectoryRoutes(router);
 
   return router;
 }

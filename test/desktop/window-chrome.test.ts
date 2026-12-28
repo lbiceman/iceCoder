@@ -3,7 +3,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import {
+  applyEditCommand,
   applyWindowCommand,
+  loadStartupDocument,
   mainWindowChromeFields,
   startupDocumentHtml,
   windowChromeKind,
@@ -64,9 +66,28 @@ describe('主窗口自绘标题栏', () => {
     expect(escaped).not.toContain('data-window-action="close"');
   });
 
-  it('标题栏只声明 drag，按钮只声明 no-drag，缩放时不再改写命中区域', () => {
+  it('在初始空文档中显示启动页，避免导航后保留 data: 页的原生拖动区', async () => {
+    const loadURL = vi.fn().mockResolvedValue(undefined);
+    const executeJavaScript = vi.fn().mockResolvedValue(undefined);
+    await loadStartupDocument({loadURL, webContents:{executeJavaScript}} as unknown as Parameters<typeof loadStartupDocument>[0], 'iceCoder');
+    expect(loadURL).toHaveBeenCalledExactlyOnceWith('about:blank');
+    expect(executeJavaScript).toHaveBeenCalledWith(expect.stringContaining(JSON.stringify(startupDocumentHtml('iceCoder'))));
+  });
+
+  it('只把七个已知的编辑操作交给当前窗口', () => {
+    const target = {undo:vi.fn(), redo:vi.fn(), cut:vi.fn(), copy:vi.fn(), paste:vi.fn(), delete:vi.fn(), selectAll:vi.fn(), close:vi.fn()};
+    for (const action of ['undo','redo','cut','copy','paste','delete','selectAll'] as const) {
+      applyEditCommand(target, action);
+      expect(target[action]).toHaveBeenCalledOnce();
+    }
+    for (const action of ['close','constructor',null,['close']]) applyEditCommand(target, action);
+    expect(target.close).not.toHaveBeenCalled();
+  });
+
+  it('只有标题栏空白处声明 drag，缩放时不改写命中区域', () => {
     const html = startupDocumentHtml('iceCoder', { controls: true });
-    expect(html).toContain('-webkit-app-region:drag');
+    expect(html).toMatch(/\.window-caption-drag\{[^}]*-webkit-app-region:drag/);
+    expect(html).not.toMatch(/\.window-caption\{[^}]*-webkit-app-region:drag/);
     expect(html).toContain('-webkit-app-region:no-drag');
     expect(html).not.toContain('regionGen');
     expect(html).not.toContain('resize');
@@ -82,7 +103,8 @@ describe('主窗口自绘标题栏', () => {
       path.join(path.dirname(fileURLToPath(import.meta.url)), '../../src/public/css/window-chrome.css'),
       'utf8',
     );
-    expect(css).toContain('-webkit-app-region: drag');
+    expect(css).toMatch(/\.window-caption-drag\s*\{[^}]*-webkit-app-region: drag/);
+    expect(css.match(/-webkit-app-region:\s*drag/g)).toHaveLength(1);
     expect(css).toContain('-webkit-app-region: no-drag');
   });
 

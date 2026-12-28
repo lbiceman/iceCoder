@@ -280,7 +280,9 @@ describe('eval: runtime skip / failed log tail / memory persist', () => {
     process.env.ICE_CONTEXT_WINDOW = '128000';
     const sessionDir = mkdtempSync(join(tmpdir(), 'ice-eval-spill-read-'));
     const log = Array.from({ length: 4_000 }, (_, i) => (
-      i === 2_100 ? 'ERROR module=kestrel-42 checksum mismatch' : `[build] step ${i} ok: compiled module m${i}`
+      // The diagnostic is sampled, but its ordinary detail line still requires the spill file.
+      i === 2_099 ? 'ERROR checksum mismatch' :
+      i === 2_100 ? '  module=kestrel-42' : `[build] step ${i} ok: compiled module m${i}`
     )).join('\n');
     const tools = [makeTool('run_command'), makeTool('read_file')];
     const executor = createToolExecutor(tools, async (name, args) => {
@@ -314,10 +316,11 @@ describe('eval: runtime skip / failed log tail / memory persist', () => {
     }
 
     const firstView = String(captured[1]?.find(m => m.toolCallId === 'build')?.content ?? '');
+    expect(firstView).toContain('ERROR checksum mismatch');
     expect(firstView).not.toContain('kestrel-42');
     expect(firstView).toContain('Total output lines: 4000');
     expect(spillPath).toMatch(/eval-spill-read[\\/]build\.log$/);
-    expect(String(captured[2]?.find(m => m.toolCallId === 'reread')?.content)).toContain('ERROR module=kestrel-42');
+    expect(String(captured[2]?.find(m => m.toolCallId === 'reread')?.content)).toContain('ERROR checksum mismatch\n  module=kestrel-42');
 
     await new Promise(r => setTimeout(r, 50));
     const telemetry = (await fs.readFile(join(sessionDir, 'eval-spill-read.telemetry.jsonl'), 'utf-8'))

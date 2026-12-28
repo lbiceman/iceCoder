@@ -263,7 +263,8 @@ export const ChatPetBridge = (() => {
     modelDoneResetTimer = setTimeout(() => {
       modelDoneResetTimer = null;
       modelDoneNoticeActive = false;
-      if (!sessionPet || !sessionPet.isVisible()) return;
+      // Expire transient state even while hidden so enabling the pet shows the current task.
+      if (!sessionPet) return;
       sessionPet.setState('idle');
       sessionPet.setBubbleText('');
       syncExecPlanFoot();

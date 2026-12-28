@@ -368,7 +368,7 @@ export const ScheduledTasksPage = (() => {
       imageBar.innerHTML = images.map((img, i) =>
         `<div class="pending-image-item${img.status === 'failed' || img.status === 'missing' ? ' is-failed' : ''}${img.status === 'uploading' ? ' is-uploading' : ''}" data-index="${i}"` +
           `${img.status === 'missing' ? ' title="' + escapeHtml(t('tasks.missingImage')) + '"' : ''}>` +
-          `<img class="pending-image-thumb" src="${escapeHtml(img.preview)}" alt="${escapeHtml(t('tasks.taskImage'))}">` +
+          `<img class="pending-image-thumb" role="button" tabindex="0" src="${escapeHtml(img.preview)}" alt="${escapeHtml(t('tasks.taskImage'))}">` +
           `<button type="button" class="pending-image-remove" title="${escapeHtml(t('tasks.removeImage'))}">×</button>` +
         '</div>').join('');
       imageBar.classList.toggle('hidden', !images.length);

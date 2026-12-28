@@ -2,8 +2,11 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { button, el, tr } from './review-ui.ts';
+import { openProject } from './review-actions.ts';
 import { localOrigins } from './models/preview-url.ts';
 import { action } from './views/preview-controls.ts';
+import { singleTabActions } from './views/workspace-tabs.ts';
+import { terminalSelections } from './views/caption-edit.ts';
 import { attachReference } from './workspace-references.ts';
 import type { TabHost, TabView } from './workspace-types.ts';
 
@@ -11,17 +14,32 @@ export function mountTerminal(host: TabHost): TabView {
   const bar = el('div', 'workspace-bar');
   const state = el('span', 'workspace-path');
   state.setAttribute('role', 'status');
+  const notice = el('div', 'workspace-terminal-notice');
+  notice.setAttribute('role', 'status');
+  const reason = el('span');
+  const project = button(tr('打开项目', 'Open project'), () => {
+    void openProject().catch(error => window.alert(error.message));
+  });
+  project.title = tr('选择项目并创建新会话', 'Choose a project and create a new session');
+  notice.append(reason, project);
   const surface = el('div', 'workspace-console');
   const term = new Terminal({
     fontFamily: 'Cascadia Mono, Consolas, monospace',
     fontSize: 13, lineHeight: 1.25, cursorBlink: true,
-    scrollback: 5000, disableStdin: true,
+    scrollback: 5000, scrollOnUserInput: true,
     theme: { background:'#171a1e', foreground:'#e6e9ed', cursor:'#f0f3f6' },
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
   let socket: WebSocket;
   let ready = false;
+  // Scope type-ahead to the current connection, never replay it on restart.
+  let pendingInput = '';
+  let focusFrame = 0;
+  let resizeTimer: ReturnType<typeof setTimeout>;
+  let sentCols = 0;
+  let sentRows = 0;
+  let gitBash = false;
   let disposed = false;
   let suggestion: URL | undefined;
   let scan: ReturnType<typeof setTimeout>;
@@ -32,7 +50,7 @@ export function mountTerminal(host: TabHost): TabView {
     term.focus();
   });
   const clear = button(tr('清屏', 'Clear'), () => { term.clear(); term.focus(); });
-  const interrupt = button('Ctrl+C', () => { send({data:'\x03'}); term.focus(); });
+  const interrupt = button('Ctrl+C', () => { writeInput('\x03'); term.focus(); });
   const quote = action('chat', tr('引用选中的终端输出', 'Attach selected terminal output'), () => {
     const selected = term.getSelection();
     if (selected) attachReference(host, tr('终端输出', 'Terminal output'), selected);
@@ -40,9 +58,38 @@ export function mountTerminal(host: TabHost): TabView {
   quote.onmousedown = event => event.preventDefault();
   quote.disabled = true;
   term.onSelectionChange(() => { quote.disabled = !term.hasSelection(); });
-  bar.append(state, preview, quote, clear, interrupt, retry);
-  host.page.append(bar, surface);
+  bar.classList.add('workspace-terminal-bar');
+  bar.append(state, preview, quote, clear, interrupt, retry, singleTabActions('terminal',host));
+  host.page.append(bar, notice, surface);
   term.open(surface);
+  if (term.textarea) {
+    term.textarea.ariaLabel = tr('终端输入', 'Terminal input');
+    terminalSelections.set(term.textarea, term);
+  }
+  surface.addEventListener('mousedown', event => {
+    if (event.target === surface) {
+      event.preventDefault();
+      term.focus();
+    }
+  });
+  surface.addEventListener('keydown', event => event.stopPropagation());
+  term.attachCustomKeyEventHandler(event => {
+    if ((!event.ctrlKey && !event.metaKey) || event.altKey || event.isComposing) return true;
+    const key = event.key.toLowerCase();
+    // Let the browser deliver native copy/paste events to xterm. Without a
+    // selection, Ctrl+C must reach the foreground process as SIGINT.
+    if (key === 'c' && term.hasSelection()) return false;
+    if (key === 'v' && !event.shiftKey) return false;
+    if (key === 'v' && event.shiftKey && event.type === 'keydown' && navigator.clipboard) {
+      event.preventDefault();
+      const connection = socket;
+      void navigator.clipboard.readText().then(text => {
+        if (ready && !disposed && connection === socket && surface.contains(document.activeElement)) term.paste(text);
+      }).catch(() => { state.title = tr('请用系统粘贴快捷键', 'Use the system paste shortcut'); });
+      return false;
+    }
+    return true;
+  });
 
   function send(packet: object) {
     if (ready && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(packet));
@@ -52,8 +99,53 @@ export function mountTerminal(host: TabHost): TabView {
   }
   const observer = new ResizeObserver(resize);
   observer.observe(surface);
-  term.onData(data => send({ data }));
-  term.onResize(({ cols, rows }) => send({ cols, rows }));
+  function writeInput(data: string) {
+    // A pasted command may exceed the 128 KiB JSON frame limit. Account for
+    // escaped control characters, and don't split a UTF-16 surrogate pair.
+    for (let i = 0; i < data.length;) {
+      let end = Math.min(i + 16384, data.length);
+      if (end < data.length && /[\uD800-\uDBFF]/.test(data[end-1])) end--;
+      send({ data:data.slice(i, end) });
+      i = end;
+    }
+    if (gitBash && /[\r\n\x03]/.test(data)) schedulePtyResize();
+  }
+  // A hidden tab can switch between two layouts during a drag. Fit xterm
+  // immediately, but only resize ConPTY once the visible layout settles.
+  function syncSize() {
+    if (!ready || (term.cols === sentCols && term.rows === sentRows) || !surface.clientWidth) return;
+    sentCols = term.cols;
+    sentRows = term.rows;
+    send({ cols:sentCols, rows:sentRows });
+  }
+  function schedulePtyResize() {
+    if (!ready || (term.cols === sentCols && term.rows === sentRows)) return;
+    clearTimeout(resizeTimer);
+    resizeTimer = setTimeout(() => {
+      resizeTimer = undefined;
+      // Git Bash on Windows can swallow a keystroke if ConPTY redraws
+      // a prompt, even just after Enter. Retry when the command runs.
+      const buffer = term.buffer.active;
+      if (gitBash && buffer.type === 'normal') {
+        const line = buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true) || '';
+        if (/^\$(?: |$)/.test(line)) return;
+      }
+      syncSize();
+    }, 160);
+  }
+  term.onData(data => {
+    if (resizeTimer) schedulePtyResize();
+    if (ready) return writeInput(data);
+    if (disposed || term.options.disableStdin) return;
+    if (pendingInput.length + data.length > 128 * 1024) {
+      // Never submit a truncated paste when the server becomes ready.
+      pendingInput = '';
+      term.writeln(tr('连接中输入过长，已取消。请连接后重新粘贴。', 'Input discarded while connecting. Paste again when connected.'));
+      return;
+    }
+    pendingInput += data;
+  });
+  term.onResize(schedulePtyResize);
   // Read rendered rows so ANSI formatting and split PTY packets don't break links.
   term.onWriteParsed(() => {
     if (scan || disposed) return;
@@ -77,58 +169,113 @@ export function mountTerminal(host: TabHost): TabView {
 
   function connect() {
     if (disposed || (socket && socket.readyState !== WebSocket.CLOSED)) return;
+    clearTimeout(scan);
+    scan = undefined;
     if (socket) term.reset();
     suggestion = undefined;
     preview.hidden = true;
     ready = false;
     retry.hidden = true;
     interrupt.disabled = true;
-    term.options.disableStdin = true;
-    state.textContent = tr('连接本机终端…', 'Connecting to terminal…');
+    pendingInput = '';
+    term.options.disableStdin = false;
+    notice.hidden = true;
+    state.textContent = state.title = tr('连接本机终端…', 'Connecting to terminal…');
     const url = new URL('/api/workspace/terminal', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('sessionId', host.session);
-    socket = new WebSocket(url);
+    resize();
+    sentCols = term.cols;
+    sentRows = term.rows;
+    url.searchParams.set('cols',String(term.cols));
+    url.searchParams.set('rows',String(term.rows));
+    const connection = socket = new WebSocket(url);
     let end = '';
     socket.onmessage = event => {
-      if (disposed) return;
+      if (disposed || connection !== socket) return;
       const packet = JSON.parse(event.data);
       if (packet.ready) {
         ready = true;
         term.options.disableStdin = false;
         interrupt.disabled = false;
-        state.textContent = (packet.sandbox ? tr('沙箱', 'Sandbox') : tr('本机', 'Local')) + ' · ' + packet.cwd;
-        state.title = packet.shell + ' · ' + packet.cwd;
+        const mode = packet.sandbox ? tr('沙箱', 'Sandbox') : tr('本机', 'Local');
+        const name = String(packet.shell || '').split(/[\\/]/).pop().replace(/\.exe$/i,'').toLowerCase();
+        const shell = name === 'bash' ? 'Bash' : name === 'cmd' ? 'CMD' : name;
+        gitBash = shell === 'Bash' && /bash\.exe$/i.test(packet.shell);
+        state.textContent = [shell, mode, packet.cwd].filter(Boolean).join(' · ');
+        state.title = [packet.shell,mode,packet.cwd].filter(Boolean).join(' · ');
+        const hints: string[] = [];
+        if (packet.standalone) {
+          hints.push(tr('当前目录受限，已使用会话独立目录。', 'The current folder is restricted. Using a separate folder for this session.'));
+          // Input typed before the location was known could modify the wrong files.
+          if (pendingInput) {
+            pendingInput = '';
+            hints.push(tr('请重新输入命令。', 'Please re-enter your command.'));
+          }
+        }
+        if (shell === 'CMD') {
+          hints.push(packet.sandbox
+            ? tr('沙箱内无法启动 Bash，已使用 CMD。', 'Bash is unavailable in the sandbox. Using CMD.')
+            : tr('未找到可用的 Bash，已使用 CMD。', 'No working Bash found. Using CMD.'));
+        }
+        reason.textContent = hints.join(' ');
+        project.hidden = !packet.standalone;
+        notice.hidden = !hints.length;
         resize();
-        send({ cols: term.cols, rows: term.rows });
+        schedulePtyResize();
+        writeInput(pendingInput);
+        pendingInput = '';
       }
       if (packet.data) term.write(packet.data);
       if (packet.error) end = packet.error;
       if (packet.exitCode != null) end = tr('进程已退出，退出码 ', 'Exited with code ') + packet.exitCode;
     };
     socket.onclose = () => {
-      if (disposed) return;
+      if (disposed || connection !== socket) return;
+      clearTimeout(resizeTimer);
+      resizeTimer = undefined;
+      pendingInput = '';
       end ||= ready ? tr('连接中断，未重放输入。', 'Disconnected. No input was replayed.')
         : tr('无法连接，请在本机打开工作区。', 'Unavailable. Open the workspace locally.');
       ready = false;
+      notice.hidden = true;
       term.options.disableStdin = true;
       interrupt.disabled = true;
       state.textContent = state.title = end;
       term.writeln('\r\n' + end);
       retry.hidden = false;
+      if (surface.contains(document.activeElement)) retry.focus({preventScroll:true});
     };
   }
   connect();
   return {
     activate() {
-      resize();
-      if (surface.clientWidth) term.focus();
+      cancelAnimationFrame(focusFrame);
+      const focus = () => {
+        if (disposed || !surface.clientWidth) return;
+        resize();
+        schedulePtyResize();
+        if (retry.hidden) term.focus();
+        else retry.focus({preventScroll:true});
+      };
+      if (surface.clientWidth) focus();
+      else focusFrame = requestAnimationFrame(focus);
+    },
+    deactivate() {
+      cancelAnimationFrame(focusFrame);
+      clearTimeout(resizeTimer);
+      resizeTimer = undefined;
+      term.blur();
     },
     dispose() {
+      cancelAnimationFrame(focusFrame);
+      pendingInput = '';
       disposed = true;
       clearTimeout(scan);
+      clearTimeout(resizeTimer);
       observer.disconnect();
       socket?.close();
+      if (term.textarea) terminalSelections.delete(term.textarea);
       term.dispose();
     },
   };

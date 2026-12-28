@@ -119,6 +119,11 @@ function startPendingConfirm(
   tryWireConfirmHooks();
   const confirmId = nextConfirmId();
   const unattended = unattendedSessions.get(sessionId);
+  if (unattended && toolName === 'sandbox_access') {
+    unattended.lastDenied = toolName;
+    resolve(false);
+    return confirmId;
+  }
   if (unattended) {
     if (!unattended.approve) unattended.lastDenied = toolName;
     const outcome = unattended.approve ? '自动通过' : '拒绝需要确认的操作';

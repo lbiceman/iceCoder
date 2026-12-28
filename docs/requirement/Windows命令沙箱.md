@@ -1,6 +1,6 @@
 # iceCoder 轻量命令沙箱
 
-> **历史设计提案**　下文保留早期一次性副本方案和验证记录。当前版本的 Shell 沙箱默认关闭，开启后命令直接修改真实项目，Windows 使用 AppContainer 和 Job Object。请以[使用文档](../使用文档.md#shell-沙箱)和[进程启动实现](../../src/tools/sandbox/launch.ts)为准。
+> **历史设计提案**　下文保留早期一次性副本方案和验证记录。当前版本的 Shell 沙箱默认关闭，开启后命令直接修改真实项目，Windows 优先使用独立离线账户、受限令牌和 Job Object，保留 AppContainer 兼容模式。请以[使用文档](../使用文档.md#shell-沙箱)和[进程启动实现](../../src/tools/sandbox/launch.ts)为准。
 
 ## 原提案
 

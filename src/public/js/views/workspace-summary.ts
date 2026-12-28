@@ -1,4 +1,5 @@
 import { getLocale, t } from '../i18n.ts';
+import { mark } from '../views/workspace-icons.ts';
 
 type FileChange = { path: string; op: string };
 type Checkpoint = { messageId: string; preview: string; createdAt: string; userMessageTime: number | null };
@@ -6,7 +7,7 @@ type Timeline = { files: FileChange[]; entries: Checkpoint[]; cursorMessageId: s
 type Agent = { id: string; name: string; state: string; label: string };
 type Actions = {
   session: () => string;
-  open: (target: 'git' | 'file' | 'context' | 'execution', value?: string) => void;
+  open: (target: 'git' | 'file' | 'context' | 'execution' | 'files' | 'terminal' | 'preview', value?: string) => void;
   showList: (kind: 'tools' | 'files') => void;
 };
 
@@ -62,7 +63,16 @@ export function createWorkspaceSummary(switches: HTMLElement, actions: Actions) 
   const en = getLocale() === 'en';
   const root = node('div', 'workspace-summary');
   const header = node('header', 'summary-header');
-  header.append(node('strong', '', en ? 'Session summary' : '会话摘要'), switches);
+  const shortcuts = node('div','summary-shortcuts');
+  for (const [tool, title] of [
+    ['files', en ? 'Browse files' : '浏览文件'],
+    ['terminal', en ? 'Open terminal' : '打开终端'],
+    ['preview', en ? 'Open preview' : '打开预览'],
+  ] as const) {
+    const button = action('', () => actions.open(tool), 'preview-icon');
+    shortcuts.append(mark(button,tool === 'preview' ? 'browser' : tool,title));
+  }
+  header.append(node('strong', '', en ? 'Session summary' : '会话摘要'), shortcuts, switches);
   const body = node('div', 'summary-body');
   const files = section(en ? 'Changes' : '更改', 6, en);
   const agents = section(en ? 'Subagents' : '子智能体', 4, en);
@@ -78,7 +88,7 @@ export function createWorkspaceSummary(switches: HTMLElement, actions: Actions) 
   const meter = node('span', 'summary-meter');
   const fill = node('span', '');
   meter.append(fill);
-  context.append(node('span', '', t('etl.context')), usage, meter);
+  context.append(node('span', '', en ? 'Context & memory' : '上下文与记忆'), usage, meter);
   const tools = action(en ? 'Tool calls' : '工具调用', () => actions.showList('tools'), 'summary-metric etl-foot-tool');
   tools.id = 'etl-foot-tool';
   tools.setAttribute('title', t('etl.toolsTip'));

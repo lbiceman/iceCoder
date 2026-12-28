@@ -86,7 +86,22 @@ export const ChatWsRestoreHandlers = (() => {
       const shellInfo = data.shellMandatory || null;
       let modalOpts;
 
-      if (isShellMandatory && shellInfo) {
+      if (data.toolName === 'sandbox_access' && Array.isArray(data.args?.paths)) {
+        const request = data.args;
+        const detail = request.mode === 'command' ? 'confirm.sandboxCommand'
+          : request.mode === 'read' ? 'confirm.sandboxRead' : 'confirm.sandboxWrite';
+        const lines = [
+          t('confirm.sandboxWorkspace') + ' · ' + request.workspace,
+          [request.tool,request.operation].filter(Boolean).join(' · '),
+          ...(request.command ? [request.command] : []),
+          '', t(detail), ...request.paths,
+        ];
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.sandbox'), message: lines.join('\n'),
+          type:'danger', dangerConfirm:true, defaultFocus:'cancel',
+          confirmText:t('confirm.sandboxOnce'), cancelText:t('confirm.deny'),
+        };
+      } else if (isShellMandatory && shellInfo) {
         const lines = [
           'Session: ' + (shellInfo.sessionId || ''),
           t('confirm.command') + (shellInfo.command || ''),

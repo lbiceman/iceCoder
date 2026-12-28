@@ -259,6 +259,20 @@ describe('Harness D-prime stop loop', () => {
     expect(saved.execution.lastStopReason).toBe('model_done');
   });
 
+  it('honors an explicit opt-out even when a default test script is available', async () => {
+    const root = await workspace({ packageTest: true });
+    const commands: string[] = [];
+    const run = harness(root, executorFor(root, () => ({success:true, output:'ok'}), commands),
+      path.join(root, 'sessions-no-check'));
+    const result = await run.run('修改标题，不要运行测试。', chat([
+      calls([{id:'write', name:'write_file', arguments:{path:'src/a.ts', content:'export const title = 1;'}}]),
+      final('已编辑。未执行测试。'),
+    ]));
+    expect(commands).toEqual([]);
+    expect(result.completionStatus).toBe('completed');
+    expect(result.completionReason).toBe('verification_not_required');
+  });
+
   it('uses one continuation then degrades repeated runtime-default failure to unverified', async () => {
     const root = await workspace({ packageTest: true });
     const sessionDir = path.join(root, 'sessions-default-failure');

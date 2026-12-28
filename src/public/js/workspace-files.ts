@@ -13,7 +13,8 @@ export function mountFiles(host: TabHost): TabView {
   filter.placeholder = tr('查找文件或输入 文件名:行号', 'Find file or filename:line');
   filter.ariaLabel = filter.placeholder;
   const head = el('div', 'workspace-bar');
-  const path = el('span', 'workspace-path');
+  const path = el('nav', 'workspace-path workspace-breadcrumbs');
+  path.ariaLabel = tr('项目路径','Project path');
   const list = el('div', 'workspace-file-list');
   const status = el('div', 'workspace-status');
   status.setAttribute('role', 'status');
@@ -22,18 +23,51 @@ export function mountFiles(host: TabHost): TabView {
   let controller: AbortController;
   let openFirst = false;
   let scrollTop = 0;
-  const up = button('←', () => browse(directory.split('/').slice(0, -1).join('/')), 'preview-icon');
-  up.ariaLabel = up.title = tr('上一级', 'Parent folder');
+  let currentFile = '';
+  let inSearch = false;
+  const offsets = new Map<string,number>();
+  const parent = () => directory.split('/').slice(0, -1).join('/');
+  const up = action('back',tr('上一级', 'Parent folder'), () => browse(filter.value ? directory : parent()));
   head.append(up, path, action('reload', tr('刷新文件', 'Refresh files'), refresh));
   host.page.append(head, filter, list, status);
 
   function browse(next: string) {
+    if (!filter.value) offsets.set(directory,list.scrollTop);
+    scrollTop = offsets.get(next) || 0;
     directory = next;
     openFirst = false;
     filter.value = '';
     if (list.contains(document.activeElement) && !window.matchMedia('(pointer: coarse)').matches) filter.focus();
     list.replaceChildren();
     refresh();
+  }
+  function showPath(searching: boolean) {
+    inSearch = searching;
+    up.hidden = !directory && !searching;
+    if (searching) {
+      path.textContent = tr('搜索结果','Search results');
+      return;
+    }
+    const parts = directory.split('/').filter(Boolean);
+    path.replaceChildren();
+    [tr('项目文件','Project files'), ...parts].forEach((name,index) => {
+      if (index) path.append(el('span','','/'));
+      if (index === parts.length) {
+        const leaf = el('strong','',name);
+        leaf.title = directory || name;
+        path.append(leaf);
+      } else {
+        const crumb = button(name, () => browse(parts.slice(0,index).join('/')));
+        crumb.title = parts.slice(0,index).join('/') || name;
+        path.append(crumb);
+      }
+    });
+    path.scrollLeft = path.scrollWidth;
+  }
+  function highlightFile(file: string) {
+    if (file === currentFile) return;
+    currentFile = file;
+    for (const row of list.querySelectorAll('button')) row.ariaCurrent = String(row.title === file);
   }
   async function refresh() {
     clearTimeout(timer);
@@ -43,9 +77,7 @@ export function mountFiles(host: TabHost): TabView {
     const {query,line} = fileQuery(filter.value);
     const params = new URLSearchParams({ sessionId: host.session });
     params.set(query ? 'q' : 'dir', query || directory);
-    up.disabled = !directory;
-    path.textContent = query ? tr('搜索结果', 'Search results') : directory || tr('项目文件', 'Project files');
-    path.title = path.textContent;
+    showPath(!!query);
     status.textContent = tr('正在读取…', 'Loading…');
     try {
       const response = await fetch('/api/workspace/' + (query ? 'search' : 'browse') + '?' + params, {signal, cache:'no-store'});
@@ -57,7 +89,10 @@ export function mountFiles(host: TabHost): TabView {
         const file = item.relativePath || relative(item.path, data.workspaceRoot);
         const row = button('', () => item.isDirectory ? browse(file) : host.openFile(file,line), 'workspace-file');
         mark(row, item.isDirectory ? 'files' : 'file', file);
-        row.append(el('span', '', query ? file : item.name));
+        row.ariaCurrent = String(currentFile === file);
+        if (item.isDirectory) row.dataset.folder = 'true';
+        row.append(el('span', '', item.name || file.split('/').pop()));
+        if (query && file.includes('/')) row.append(el('small','workspace-parent',file.slice(0,file.lastIndexOf('/'))));
         if (item.isDirectory) row.append(el('small', '', '›'));
         else if (line) row.append(el('small', '', ':'+line));
         rows.append(row);
@@ -85,6 +120,8 @@ export function mountFiles(host: TabHost): TabView {
     clearTimeout(timer);
     controller?.abort();
     openFirst = false;
+    if (filter.value && list.childElementCount && !inSearch) offsets.set(directory,list.scrollTop);
+    scrollTop = filter.value ? 0 : offsets.get(directory) || 0;
     list.replaceChildren();
     status.textContent = tr('搜索中…', 'Searching…');
     timer = setTimeout(refresh, 180);
@@ -113,6 +150,16 @@ export function mountFiles(host: TabHost): TabView {
   list.onkeydown = event => {
     const row = (event.target as HTMLElement).closest('button');
     if (!row || event.isComposing || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === 'ArrowLeft' && (directory || filter.value)) {
+      event.preventDefault();
+      up.click();
+      return;
+    }
+    if (event.key === 'ArrowRight' && row.dataset.folder) {
+      event.preventDefault();
+      row.click();
+      return;
+    }
     if (event.key === 'Escape') {
       event.stopPropagation();
       filter.focus();
@@ -128,6 +175,7 @@ export function mountFiles(host: TabHost): TabView {
   };
   void refresh();
   return {
+    highlightFile,
     refresh() {
       scrollTop = list.scrollTop || scrollTop;
       void refresh();

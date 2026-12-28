@@ -52,6 +52,7 @@ export interface TaskCheckpoint {
 export interface TaskCheckpointUpdate {
   status: TaskCheckpointStatus;
   pendingEffects?: string[];
+  pendingTargets?: string[];
   userGoal: string;
   taskState: TaskStateSnapshot;
   repoContext: RepoContextSnapshot;
@@ -139,7 +140,7 @@ export class TaskCheckpointManager {
       else delete projectCheckpoint.extensions.teamBoard;
     }
     if (durable && !existingProject) projectCheckpoint.snapshotMeta.sequence = durable.snapshotMeta.sequence;
-    if (this.workspaceRoot) await bindContinuity(projectCheckpoint, this.workspaceRoot, update.pendingEffects ?? [], existingProject, this.checkpointPath);
+    if (this.workspaceRoot) await bindContinuity(projectCheckpoint, this.workspaceRoot, update.pendingEffects ?? [], existingProject, this.checkpointPath, update.pendingTargets);
     if (this.store.isPersistBlocked()) throw new Error('Checkpoint blocked by an active tool batch');
     await this.store.save(projectCheckpoint);
     return view;

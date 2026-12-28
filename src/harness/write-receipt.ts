@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { decodeSnapshotContent, readSnapshotFileContent } from './snapshot-file-content.js';
-import { resolveInsideWorkspace } from './workspace-snapshot.js';
+import { resolveInsideWorkspace, snapshotTarget } from './workspace-snapshot.js';
 
 /** A session may switch workspaces between checkpoints. Receipts belong to an absolute path. */
 export function writeReceiptKey(root: string, rel: string): string {
@@ -19,7 +18,8 @@ export async function readWriteReceipt(root: string, rel: string): Promise<strin
   const file = resolveInsideWorkspace(root, rel);
   if (!file) return 'unknown';
   try {
-    const stat = await fs.lstat(file);
+    const stat = await snapshotTarget(root, file);
+    if (!stat) return 'absent';
     if (!stat.isFile() || stat.size > 16 * 1024 * 1024) return 'unknown';
     return snapshotReceipt(await readSnapshotFileContent(file));
   } catch (err) {
@@ -31,6 +31,7 @@ export interface RestorePreview {
   restore: string[];
   remove: string[];
   preserve: string[];
+  readOnly?: string[];
 }
 
 /** Only rewind files still matching the agent's last write. Never re-baseline skipped paths. */
@@ -50,8 +51,11 @@ export async function planFileRestore(
     if (current === 'unknown' || target === 'unknown') plan.preserve.push(key);
     else if (current === target) continue;
     else if (receipts && (!Object.hasOwn(receipts, scopedKey) || receipts[scopedKey] !== current)) plan.preserve.push(key);
-    else if (target === 'absent') plan.remove.push(key);
-    else plan.restore.push(key);
+    else {
+      const stat = await snapshotTarget(root, resolveInsideWorkspace(root, key)!);
+      if (stat && !(stat.mode & 0o200)) (plan.readOnly ??= []).push(key);
+      (target === 'absent' ? plan.remove : plan.restore).push(key);
+    }
   }
   return plan;
 }

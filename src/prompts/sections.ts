@@ -178,7 +178,14 @@ function buildMcpToolUsageBlock(): string {
   ].join('\n');
 }
 
-export function createToolUsageSection(toolNames?: readonly string[]): PromptSection {
+export interface PromptLimits {
+  maxContextTokens?: number;
+  maxOutputTokens?: number;
+}
+
+export function createToolUsageSection(toolNames?: readonly string[], limits?: PromptLimits): PromptSection {
+  const compact = (limits?.maxContextTokens ?? Infinity) <= 32_768;
+  const shortOutput = (limits?.maxOutputTokens ?? Infinity) <= 4096;
   const available = toolNames ? new Set(toolNames) : null;
   const has = (name: string) => available === null || available.has(name);
   const hasAny = (...names: string[]) => available === null || names.some((name) => available.has(name));
@@ -199,7 +206,11 @@ export function createToolUsageSection(toolNames?: readonly string[]): PromptSec
     hasMcpTools(toolNames)
       ? buildMcpToolUsageBlock()
       : '',
-    `## Tool arguments
+    shortOutput && hasAny('write_file','edit_file','batch_edit_file','patch_file')
+      ? 'Keep each edit small enough for one response. Check the previous result before sending the next edit. Never resend a truncated full file unchanged.' : '',
+    compact
+      ? 'Keep the working set small. Read only relevant ranges and retain failure lines and acceptance criteria. Use top-level JSON arguments matching the tool schema.'
+      : `## Tool arguments
 - Pass parameters as top-level JSON fields exactly as declared by the tool schema; never wrap the payload in a JSON string.
 ${has('write_file') ? '- write_file example: `{ "path": "<path>", "content": "..." }`.' : ''}
 ${has('run_command') ? '- run_command example: `{ "command": "<command>" }`.' : ''}
@@ -209,7 +220,7 @@ ${hasAny('patch_file', 'edit_file', 'append_file') ? '- If a large write is trun
 ${has('read_file') ? '- read_file: workspace files; use offset/limit for large files. Also use read_file (absolute path + offset/limit) for saved tool output ("Full output saved to: ...").' : ''}
 ${has('open_file') ? '- open_file: absolute paths outside the workspace.' : ''}`
       : '',
-    hasAny('write_file', 'edit_file', 'patch_file', 'append_file', 'batch_edit_file')
+    !compact && hasAny('write_file', 'edit_file', 'patch_file', 'append_file', 'batch_edit_file')
       ? `## File editing
 ${has('write_file') ? '- write_file: new files or full replacement of small files.' : ''}
 ${has('edit_file') ? '- edit_file: localized, uniquely identifiable changes.' : ''}
@@ -217,7 +228,7 @@ ${has('patch_file') ? '- patch_file: preferred for multi-line or large-file edit
 ${has('append_file') ? '- append_file: append content to a file.' : ''}
 ${has('batch_edit_file') ? '- batch_edit_file: several search/replace operations in one call.' : ''}`
       : '',
-    hasAny('glob', 'grep', 'web_search', 'fetch_url')
+    !compact && hasAny('glob', 'grep', 'web_search', 'fetch_url')
       ? `## Search
 Use only available search tools: ${['glob', 'grep', 'web_search', 'fetch_url'].filter(has).join(', ')}.`
       : '',

@@ -1,3 +1,4 @@
+import { approvedTarget, type SandboxGrant } from '../tools/sandbox/policy.js';
 import nodePath from 'node:path';
 
 import { isUnderRoot, realpathOfNearestExisting } from '../shared/path-scope.js';
@@ -14,6 +15,7 @@ import {
 import { analyzeShellSandbox } from '../tools/shell-sandbox.js';
 
 export interface ToolPreflightInput {
+  sandboxGrant?: SandboxGrant;
   toolName: string;
   args: Record<string, unknown>;
   completionFacts?: CompletionFactsView;
@@ -175,6 +177,7 @@ function isWriteTargetInsideWorkspace(rawPath: string, workspaceRoot: string): b
  * referenceReads 只允许读，因此同样被拦。未锁定工作区时不限制。
  */
 export function checkWorkspaceWriteBoundary(input: {
+  sandboxGrant?: SandboxGrant;
   toolName: string;
   args: Record<string, unknown>;
   workspaceRoot?: string;
@@ -185,7 +188,7 @@ export function checkWorkspaceWriteBoundary(input: {
     return { blocked: false };
   }
   for (const target of collectBoundaryWriteTargets(toolName, args)) {
-    if (isWriteTargetInsideWorkspace(target, workspaceRoot)) continue;
+    if (isWriteTargetInsideWorkspace(target, workspaceRoot) || approvedTarget(input.sandboxGrant,workspaceRoot,target)) continue;
     return {
       blocked: true,
       reason: 'outside_workspace',

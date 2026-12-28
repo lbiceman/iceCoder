@@ -9,6 +9,7 @@
  * awaiting_input 检测见 {@link detectPromptInTail}（任务 1.3）。
  */
 
+import { accountPty, accountTerminals } from './sandbox/windows-pty.js';
 import * as pty from 'node-pty';
 import type { IPty } from 'node-pty';
 import { mkdirSync, createWriteStream, type WriteStream } from 'node:fs';
@@ -16,7 +17,8 @@ import path from 'node:path';
 import { analyzeShellSandbox } from './shell-sandbox.js';
 import { classifyShellCollabCommandRisk } from './shell-collab-command-risk.js';
 import { buildShellChildEnv } from './shell-host-guard.js';
-import { prepareShellLaunch } from './sandbox/launch.js';
+import { launchWorkspaceShell } from './workspace-terminal-shell.js';
+import { prepareShellLaunch, sandboxInteractiveShell, type ShellLaunch } from './sandbox/launch.js';
 import { sandboxEnabled, sandboxRoot } from './sandbox/policy.js';
 import { resolveShellExecutable } from './shell-spawn-env.js';
 import { killWindowsProcessTree } from './shell-process-kill.js';
@@ -186,6 +188,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 export interface InteractiveShellManagerOptions {
+  /** Only the local, user-controlled workspace terminal opts into Bash and viewport sizing. */
+  workspaceTerminal?: { cols:number; rows:number; windowsSandboxBash?:string };
   logDir?: string | false;
   promptPatterns?: PromptPattern[];
   promptTailBytes?: number;
@@ -244,12 +248,14 @@ export class InteractiveShellManager {
   private readonly logDir: string | false;
   private readonly promptPatterns: PromptPattern[];
   private readonly promptTailBytes: number;
+  private readonly workspaceTerminal?: InteractiveShellManagerOptions['workspaceTerminal'];
 
   constructor(workDir: string, sessionId: string, options: InteractiveShellManagerOptions = {}) {
     this.workDir = path.resolve(workDir);
     this.sessionId = sessionId;
     this.logDir = options.logDir ?? path.join(this.workDir, 'data', 'sessions', sessionId, 'ish');
     this.promptPatterns = options.promptPatterns ?? DEFAULT_PROMPT_PATTERNS;
+    this.workspaceTerminal = options.workspaceTerminal;
     this.promptTailBytes = options.promptTailBytes ?? PROMPT_TAIL_BYTES;
   }
 
@@ -556,23 +562,40 @@ export class InteractiveShellManager {
       }
     }
 
-    const { file, args } = resolveInteractivePtySpawn();
+    const system = resolveInteractivePtySpawn();
+    let file = system.file;
     const cwd = this.workDir;
     let proc: IPty;
+    let releaseConptyOnExit = false;
     let root: string | undefined;
+    let cleanup: (() => void) | undefined;
     try {
-      const launch = prepareShellLaunch({file,args,cwd,env:buildShellChildEnv(this.sessionId)},cwd,true);
+      const launch = prepareShellLaunch({...system,cwd,env:buildShellChildEnv(this.sessionId)},cwd,true);
+      cleanup = launch.cleanup;
       root = launch.sandboxed ? sandboxRoot(cwd) : undefined;
-      proc = pty.spawn(launch.file, launch.args, {
-        name: 'xterm-color',
-        cols: 80,
-        rows: 24,
-        cwd: launch.cwd,
-        env: launch.env,
+      const terminal = this.workspaceTerminal;
+      const spawn = (input:ShellLaunch) => pty.spawn(input.file, input.args, {
+        name: terminal ? 'xterm-256color' : 'xterm-color',
+        cols: terminal?.cols ?? 80,
+        rows: terminal?.rows ?? 24,
+        cwd: input.cwd,
+        env: input.env,
       });
-      disableConptyConsoleListAgent(proc);
-      if (launch.cleanup) proc.onExit(launch.cleanup);
+      if (terminal && !launch.sandboxed) {
+        ({proc,file} = launchWorkspaceShell(launch,spawn));
+      } else {
+        if (terminal && process.platform === 'win32' && terminal.windowsSandboxBash) {
+          file = terminal.windowsSandboxBash;
+          launch.args.push('--bash', file);
+        } else if (terminal) file = sandboxInteractiveShell();
+        proc = process.platform === 'win32' && launch.sandboxed && launch.args[3] === '--account'
+          ? accountPty(launch, terminal?.cols ?? 80, terminal?.rows ?? 24)
+          : spawn(launch);
+      }
+      releaseConptyOnExit = disableConptyConsoleListAgent(proc);
+      if (cleanup) proc.onExit(cleanup);
     } catch (err) {
+      cleanup?.();
       const message = err instanceof Error ? err.message : String(err);
       return {
         taskId: '',
@@ -621,6 +644,12 @@ export class InteractiveShellManager {
     proc.onExit(({ exitCode }) => {
       if (task.status !== 'running') return;
       task.status = 'completed';
+      // On Windows a normal shell exit closes the output socket, but node-pty
+      // releases its Conout worker only on kill(). Never target a stale PID or
+      // invoke console discovery after the process has exited.
+      if (releaseConptyOnExit) {
+        try { proc.kill(); } catch { /* already released */ }
+      }
       task.exitCode = exitCode;
       task.endTime = Date.now();
       task.pty = null;
@@ -731,7 +760,11 @@ export class InteractiveShellManager {
         /* PTY already closed after child exit */
       }
     };
-    if (process.platform === 'win32' && rootPid != null && rootPid > 0) {
+    // The account supervisor owns a kill-on-close job, including children
+    // the host has no right to terminate via taskkill.
+    if (process.platform === 'win32' && task.sandboxRoot && p && accountTerminals.has(p)) {
+      release();
+    } else if (process.platform === 'win32' && rootPid != null && rootPid > 0) {
       // Closing ConPTY first can orphan a running dev server before taskkill sees the tree.
       killWindowsProcessTree(rootPid, release);
     } else {

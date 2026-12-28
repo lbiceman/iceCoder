@@ -1,10 +1,11 @@
 import { el, tr } from './review-ui.ts';
+import { mark } from './views/preview-controls.ts';
 
 const widthKey = 'ice-preview-width';
 const minWidth = 332;
 const chatWidth = 360;
 
-export function installPreviewLayout(panel: HTMLElement) {
+export function installPreviewLayout(panel: HTMLElement, onWidth?: (width: number) => void) {
   const divider = el('div', 'preview-divider');
   divider.tabIndex = 0;
   divider.setAttribute('role', 'separator');
@@ -16,6 +17,21 @@ export function installPreviewLayout(panel: HTMLElement) {
   try { preferred = Number(localStorage.getItem(widthKey)) || 0; } catch { /* private browsing */ }
   let width = 0;
   let maxWidth = 0;
+  let maximized = false;
+  const expand = el('button', 'preview-icon workspace-maximize');
+  expand.type = 'button';
+  const expandLabel = tr('放大工作区', 'Maximize workspace');
+  const restoreLabel = tr('恢复分栏', 'Restore split view');
+  function toggleSize() {
+    if (expand.hidden) return;
+    maximized = !maximized;
+    layout();
+  }
+  expand.onclick = toggleSize;
+  let frame = 0;
+  function schedule() {
+    if (!frame) frame = requestAnimationFrame(() => { frame = 0; layout(); });
+  }
   const save = () => {
     try { localStorage.setItem(widthKey, String(preferred)); } catch { /* optional */ }
   };
@@ -23,14 +39,24 @@ export function installPreviewLayout(panel: HTMLElement) {
     const left = document.querySelector('.app-main')?.getBoundingClientRect().left || 0;
     const room = window.innerWidth - left;
     maxWidth = Math.floor(room - chatWidth);
-    const full = maxWidth < minWidth || document.documentElement.dataset.shell === 'mobile';
-    width = full ? window.innerWidth : Math.round(Math.min(maxWidth, Math.max(minWidth, preferred || room * 0.52)));
+    const compact = maxWidth < minWidth || document.documentElement.dataset.shell === 'mobile';
+    expand.hidden = compact;
+    if (expand.ariaPressed !== String(maximized)) {
+      expand.ariaPressed = String(maximized);
+      expand.replaceChildren();
+      mark(expand, maximized ? 'restore' : 'maximize', maximized ? restoreLabel : expandLabel);
+    }
+    const full = compact || maximized;
+    const next = full ? window.innerWidth : Math.round(Math.min(maxWidth, Math.max(minWidth, preferred || room * 0.52)));
     panel.classList.toggle('is-full', full);
     divider.hidden = full;
     divider.setAttribute('aria-valuemin', String(minWidth));
     divider.setAttribute('aria-valuemax', String(maxWidth));
+    if (width === next) return;
+    width = next;
     divider.setAttribute('aria-valuenow', String(width));
     document.body.style.setProperty('--preview-width', width + 'px');
+    onWidth?.(width);
   }
   divider.onpointerdown = event => {
     if (event.button !== 0) return;
@@ -40,7 +66,7 @@ export function installPreviewLayout(panel: HTMLElement) {
   divider.onpointermove = event => {
     if (!divider.hasPointerCapture(event.pointerId)) return;
     preferred = Math.min(maxWidth, Math.max(minWidth, window.innerWidth - event.clientX));
-    layout();
+    schedule();
   };
   divider.onlostpointercapture = () => {
     panel.classList.remove('is-resizing');
@@ -60,6 +86,12 @@ export function installPreviewLayout(panel: HTMLElement) {
   if (main) observer.observe(main);
   window.addEventListener('resize', layout);
   return {
+    expand,
+    restoreSplit() {
+      if (!maximized || expand.hidden) return false;
+      toggleSize();
+      return true;
+    },
     show() {
       if (panel.hidden) window.ChatExecutionPlan?.minimize?.();
       panel.hidden = false;
@@ -68,9 +100,11 @@ export function installPreviewLayout(panel: HTMLElement) {
     },
     hide() {
       panel.hidden = true;
+      maximized = false;
       document.body.classList.remove('preview-open');
     },
     dispose() {
+      cancelAnimationFrame(frame);
       this.hide();
       window.removeEventListener('resize', layout);
       observer.disconnect();

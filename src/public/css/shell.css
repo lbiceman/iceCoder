@@ -121,6 +121,8 @@
     box-shadow: var(--shadow-md);
   }
   html[data-shell="desktop"] .app-shell > .chat-session-sidebar.is-narrow-open { display: flex; }
+  html.ice-window-chrome[data-shell="desktop"] .narrow-session-toggle { display: none; }
+  html.ice-window-chrome[data-shell="desktop"] .app-shell > .chat-session-sidebar { top: var(--window-caption-height); }
   .chat-session-sidebar .chat-sidebar-resizer { display: none; }
 }
 @media (max-width: 640px) {

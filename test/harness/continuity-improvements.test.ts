@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { readEffectiveContextWindowTokens, readCompactionContextWindowTokens, runWithContextWindow } from '../../src/harness/context-window-tier.js';
 import { trimMemoryPrompts } from '../../src/harness/memory-prompt-budget.js';
-import { mkdtemp, rm, writeFile, unlink } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile, unlink, mkdir, symlink, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { maybeCompact } from '../../src/harness/harness-compaction.js';
@@ -14,6 +14,7 @@ import { fitMemoryPrompt, HarnessMemoryIntegration, type StructuredMemoryItem } 
 import { userRequestText, DYNAMIC_CONTEXT_USER_SEPARATOR } from '../../src/harness/harness-message-utils.js';
 import { estimateMessageTokens } from '../../src/llm/token-estimator.js';
 import { contextInsights } from '../../src/web/context-insights.js';
+import { applyWorkspaceFileSnapshot } from '../../src/harness/workspace-snapshot.js';
 import { planFileRestore, readWriteReceipt } from '../../src/harness/write-receipt.js';
 import { isRetryableError } from '../../src/harness/harness-llm-log.js';
 import { retryAfterMs } from '../../src/harness/harness-llm-call.js';
@@ -152,7 +153,8 @@ describe('Long session continuity', () => {
   it('keeps only facts from the selected source files', async () => {
     const memory = new HarnessMemoryIntegration({});
     const fact = { type: 'user', factText: 'kept', tags: [], confidence: 1, mtimeMs: Date.now() };
-    const items = await (memory as any).buildStructuredMemoryItems([{ filename: 'chosen.md' }], [
+    const items = await (memory as any).buildStructuredMemoryItems([{ filename: 'chosen.md', mtimeMs:fact.mtimeMs }], [
+      { ...fact, sourceFile: 'chosen.md', mtimeMs:fact.mtimeMs-1000, factText:'outdated' },
       { ...fact, sourceFile: 'rejected.md', factText: 'wrong' },
       { ...fact, sourceFile: 'chosen.md' },
     ]);
@@ -180,6 +182,20 @@ describe('Long session continuity', () => {
     expect(prompts).toHaveLength(3);
   });
 
+  it('reserves room for later sources without splitting facts or surrogate pairs', () => {
+    const item: StructuredMemoryItem = {
+      filename: 'big.md', type:'project', freshness:'fresh', confidence:0.9, description:'',
+      age:'today', recallCount:1, content:'中文📌'.repeat(1800),
+    };
+    const items = [item, {...item, filename:'second.md', content:'简短的构建说明'},
+      {...item, filename:'constraint.md', fact:'禁止部署到生产环境', content:undefined}];
+    const {prompt, sources} = fitMemoryPrompt(items, 'keyword', 660);
+    expect([...sources]).toEqual(items.map(i=>i.filename));
+    expect(prompt).toContain('禁止部署到生产环境');
+    expect(prompt).not.toMatch(/\\ud83d/i);
+    expect(estimateMessageTokens({role:'user',content:prompt})).toBeLessThanOrEqual(660);
+  });
+
   it('deduplicates facts, measures the JSON envelope and exposes sources without exposing bodies', () => {
     const item: StructuredMemoryItem = {
       filename: 'one.md', type: 'user', freshness: 'fresh', confidence: 0.9, description: '',
@@ -202,6 +218,24 @@ describe('Long session continuity', () => {
     expect(isRetryableError(new Error('token budget 15000'))).toBe(false);
     expect(retryAfterMs({ headers: { 'retry-after': '2.5' } })).toBe(2500);
     expect(retryAfterMs({ headers: new Headers({ 'retry-after-ms': '900' }) })).toBe(900);
+  });
+
+  it('does not capture or replace files through a redirected checkpoint directory', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'ice-receipt-link-'));
+    const workspace = path.join(root, 'work');
+    const outside = path.join(root, 'outside');
+    try {
+      await mkdir(workspace);
+      await mkdir(outside);
+      await writeFile(path.join(outside, 'file'), 'other project');
+      await symlink(outside, path.join(workspace, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+      const desired = { 'link/file':'old', 'link/missing':'new' };
+      const plan = await planFileRestore(workspace, desired, [], undefined);
+      expect(plan.preserve).toEqual(Object.keys(desired));
+      await expect(applyWorkspaceFileSnapshot(workspace, desired)).rejects.toMatchObject({code:'RESTORE_FAILED'});
+      expect(await readFile(path.join(outside,'file'),'utf8')).toBe('other project');
+      await expect(readFile(path.join(outside,'missing'))).rejects.toMatchObject({code:'ENOENT'});
+    } finally { await rm(root,{recursive:true,force:true}); }
   });
 
   it('preserves a user edit or deletion made after preview, including new files', async () => {

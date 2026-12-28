@@ -4,6 +4,7 @@
  * 不得只用 Electron userData，否则 iceCoder start 读不到。
  */
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import { app } from 'electron';
@@ -30,8 +31,13 @@ export function resolveSharedShellDir(): string {
 
 function identityReadCandidates(fileName: string): string[] {
   const shared = path.join(resolveSharedShellDir(), fileName);
-  const legacy = path.join(app.getPath('userData'), fileName);
-  return shared === legacy ? [shared] : [shared, legacy];
+  if (process.env.ICE_SHELL_IDENTITY_DIR?.trim()) return [shared];
+  const base = path.dirname(resolveSharedShellDir());
+  return [...new Set([shared,
+    path.join(base, 'iceCoder消息', fileName),
+    path.join(base, 'icecoder-desktop', fileName),
+    path.join(app.getPath('userData'), fileName),
+  ])];
 }
 
 function readIdentityJson(fileName: string): unknown | null {
@@ -46,10 +52,22 @@ function readIdentityJson(fileName: string): unknown | null {
   return null;
 }
 
-function writeIdentityJson(fileName: string, value: unknown): void {
+export function writeIdentityJson(fileName: 'workspace.json' | 'data-directory.json' | 'screen-ping.json', value: unknown): void {
   const file = path.join(resolveSharedShellDir(), fileName);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value, null, 2));
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = file + '.' + randomUUID() + '.tmp';
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { flag: 'wx', mode: 0o600 });
+    if (process.platform === 'win32') {
+      const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+      if (stat?.isFile() && stat.nlink === 1 && !(stat.mode & 0o200)
+        && !path.relative(file, fs.realpathSync.native(file))) fs.chmodSync(file, stat.mode | 0o200);
+    }
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.unlinkSync(tmp); } catch { /* Keep the original error. */ }
+    throw error;
+  }
 }
 
 /** 用户选定的工作区目录（绝对路径），未设置时返回 null。 */
@@ -107,11 +125,6 @@ export function resolveServerCwd(): string {
     // 数据目录不存在或不可访问时，使用稳定存在的用户目录启动 server。
   }
   return os.homedir();
-}
-
-/** 复制示例数据文件到用户数据目录（首次启动）。 */
-export function ensureDataDirSeeded(): void {
-  // 简化：实际配置由 server 子进程通过 ICE_DATA_DIR 控制；此处仅占位。
 }
 
 /** server-bundle 是否就绪（dist/index.js 存在）。 */

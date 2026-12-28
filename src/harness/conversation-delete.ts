@@ -2,8 +2,8 @@
  * 从 UI / 结构化对话中删除单条用户消息（不回滚工作区）。
  */
 
-import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../runtime/data-write.js';
 import path from 'node:path';
 
 import type { UnifiedMessage } from '../llm/types.js';
@@ -306,9 +306,7 @@ async function scrubSessionNotesAfterDelete(
     const raw = await fs.readFile(file, 'utf-8');
     const next = scrubSessionNotesRuntimeAfterDelete(raw, deletedOnlyPaths);
     if (next === raw) return;
-    const tmp = `${file}.${randomUUID()}.tmp`;
-    await fs.writeFile(tmp, next, 'utf-8');
-    await fs.rename(tmp, file);
+    await writeFileAtomic(file, next);
   } catch {
     /* notes may be absent */
   }
@@ -356,9 +354,7 @@ async function writeStructuredMessages(
 ): Promise<void> {
   const file = path.join(sessionDir, `${sessionId}.structured.json`);
   await fs.mkdir(sessionDir, { recursive: true });
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(messages), 'utf-8');
-  await fs.rename(tmp, file);
+  await writeFileAtomic(file, JSON.stringify(messages));
 }
 
 export class DeleteMessageNotFoundError extends Error {

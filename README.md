@@ -210,6 +210,7 @@ Shell-collaboration sessions add `interactive_shell`, `shell_exec`, `shell_wait`
 - **Shell dual-track**: long `run_command` jobs go background, short ones stay foreground; a soft timeout can escalate.
 - **Diff viewer** embeds Git-style diffs for edit tools.
 - **confirm** without a UI callback defaults to **deny**. Skipping ordinary confirmations keeps the enabled Shell sandbox, catastrophic command blocks and host-process protection in force.
+- The **Shell sandbox** draws inspiration from OpenAI Codex. When enabled, it restricts writes outside the workspace by default. The agent can request one-time approval for a specific operation. iceCoder implements the sandbox independently and runs without Codex.
 - **Lazy document tools**: parse tools are offered when the turn needs them.
 
 ### Telemetry and observability

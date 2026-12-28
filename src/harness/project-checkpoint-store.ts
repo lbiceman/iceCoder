@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { publishDataFile } from '../runtime/data-write.js';
 
 import {
   PROJECT_CHECKPOINT_VERSION,
@@ -422,7 +423,7 @@ export class ProjectCheckpointStore {
     try {
       const content = JSON.stringify(durable);
       await fs.writeFile(tmp, sha256(content) + '\n' + content, { flag: 'wx' });
-      await fs.rename(tmp, this.previousPath);
+      await publishDataFile(tmp, this.previousPath, undefined, 'session');
     } catch (error) {
       console.warn('[checkpoint] Could not rotate previous generation', errorMessage(error));
       await fs.unlink(this.previousPath).catch(() => undefined);
@@ -521,7 +522,7 @@ export class ProjectCheckpointStore {
         throw new Error('Temporary checkpoint verification failed');
       }
       try {
-        await fs.rename(tmp, this.checkpointPath);
+        await publishDataFile(tmp, this.checkpointPath, undefined, 'session');
       } catch (error) {
         if (!isWindowsReplaceError(error)) throw error;
         try {

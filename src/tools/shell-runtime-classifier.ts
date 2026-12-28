@@ -1,3 +1,5 @@
+import { splitShellCommandSegments } from './shell-command-parser.js';
+
 /**
  * Shell 命令运行时分类器。
  *
@@ -79,8 +81,11 @@ export function classifyShellCommand(command: string): ShellClass {
   const trimmed = command.trim();
   if (!trimmed) return 'auto';
 
-  if (LONG_RUNNING.some((re) => re.test(trimmed))) return 'long';
-  if (SHORT_FAST.some((re) => re.test(trimmed))) return 'short';
+  // A short prelude such as cd must not cut off a following build or test.
+  // A pipeline with a long-lived producer can itself be bounded by the reader.
+  const parts = splitShellCommandSegments(trimmed);
+  if (parts.length === 1 && LONG_RUNNING.some(re => re.test(parts[0]))) return 'long';
+  if (parts.length && parts.every(part => SHORT_FAST.some(re => re.test(part)))) return 'short';
   return 'auto';
 }
 

@@ -8,7 +8,7 @@ const reads = [
 ];
 const writes = [
   'upload|uploads|uploading|上传', 'create|creates|creating|add|invite|新建|新增|创建|添加|邀请|建一个|加一条',
-  'remove|removes|removing|delete|deletes|deleting|删除|删掉|移除|去掉',
+  'remove|removes|removing|delete|deletes|deleting|wipe|删除|删掉|删去|移除|去掉',
   'update|updates|edit|edits|editing|updating|adjust|modify|modifies|modifying|更新|修改|更改|改写|改一下|编辑|调整|调到|改为|改成',
   'set|adjust|设置为|设为|设置成|设成|调整|调到|调成|调为|调一下|改为|改成',
   'send|sends|sending|发送', 'write|writes|writing|写入|写到',

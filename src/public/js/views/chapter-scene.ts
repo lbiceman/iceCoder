@@ -1,13 +1,7 @@
 import { t } from '../i18n.ts';
 
-interface Chapter {
-  messageId: string;
-  live?: boolean;
-  status?: string;
-  filesChangedCount?: number;
-  testVerdict?: string;
-  rounds?: { tools: { toolName: string; target?: string; status?: string; toolCallId?: string }[] }[];
-}
+import type { Chapter } from '../models/chapter-directory.ts';
+
 interface SceneFile { path: string; op: string }
 interface Summary { messageId: string; fileCount: number; test: string; sealed: boolean }
 interface Detail extends Summary { files: SceneFile[] }

@@ -69,13 +69,15 @@ export const SettingsPage = (() => {
             '<p class="settings-card-desc" id="settings-data-directory-desc">' + t('settings.data.pathHint') + '</p>' +
           '</div>' +
           '<div class="settings-data-directory-controls">' +
-            '<input class="settings-data-directory-input" id="settings-data-directory-input" type="text" spellcheck="false" aria-label="' + t('settings.data.pathLabel') + '" />' +
-            '<button type="button" class="btn btn-secondary" id="settings-data-directory-browse">' + t('settings.data.browse') + '</button>' +
+            '<input class="settings-data-directory-input" id="settings-data-directory-input" type="text" spellcheck="false" disabled aria-label="' + t('settings.data.pathLabel') + '" />' +
+            '<button type="button" class="btn btn-secondary" id="settings-data-directory-browse" disabled>' + t('settings.data.browse') + '</button>' +
+            '<button type="button" class="btn btn-secondary" id="settings-data-directory-repair" hidden title="' + t('settings.data.repairHint') + '">' + t('settings.data.repair') + '</button>' +
           '</div>' +
+          '<div id="settings-repair-result" role="status" aria-live="polite"></div>' +
           '<p class="settings-data-directory-note" id="settings-data-directory-note"></p>' +
           '<div class="settings-card-footer">' +
-            '<button type="button" class="btn btn-secondary" id="settings-data-directory-reset">' + t('settings.data.reset') + '</button>' +
-            '<button type="button" class="btn btn-primary" id="settings-data-directory-save">' + t('settings.data.save') + '</button>' +
+            '<button type="button" class="btn btn-secondary" id="settings-data-directory-reset" disabled>' + t('settings.data.reset') + '</button>' +
+            '<button type="button" class="btn btn-primary" id="settings-data-directory-save" disabled>' + t('settings.data.save') + '</button>' +
           '</div>' +
         '</div>' +
       '</section>';
@@ -129,6 +131,20 @@ export const SettingsPage = (() => {
           '<p class="settings-section-desc">' + t('settings.appearance.desc') + '</p>' +
           '<div class="settings-theme-options" role="radiogroup" aria-label="' + t('theme.group') + '">' +
             themeOptionsHtml +
+          '</div>' +
+          '<div class="settings-card">' +
+            '<div class="settings-card-row">' +
+              '<div class="settings-card-info">' +
+                '<label class="settings-card-title" for="settings-show-pet">' + t('settings.pet.show') + '</label>' +
+                '<p class="settings-card-desc" id="settings-pet-hint">' + t('settings.pet.hint') + '</p>' +
+              '</div>' +
+              '<div class="settings-card-control">' +
+                '<label class="config-default-switch settings-card-switch" title="' + t('settings.pet.show') + '">' +
+                  '<input type="checkbox" role="switch" id="settings-show-pet" aria-describedby="settings-pet-hint" disabled />' +
+                  '<span class="config-default-switch-track" aria-hidden="true"></span>' +
+                '</label>' +
+              '</div>' +
+            '</div>' +
           '</div>' +
         '</section>' +
         dataDirectorySection +
@@ -315,6 +331,8 @@ export const SettingsPage = (() => {
         : {};
     }
 
+    const showPet = parentEl.querySelector('#settings-show-pet');
+    if (showPet && !showPet.disabled) showPet.checked = prefs.showPet !== false;
     const showPanel = !!prefs.showTransparencyPanel;
     const subgroupDisabled = !showPanel;
 
@@ -407,6 +425,19 @@ export const SettingsPage = (() => {
 
     syncEtlSettingsUi(parentEl);
 
+    const showPet = parentEl.querySelector('#settings-show-pet');
+    showPet?.addEventListener('change', async () => {
+      showPet.disabled = true;
+      try {
+        if (!await window.EtlPrefs.set({ showPet: showPet.checked })) throw new Error(t('common.updateFailed'));
+      } catch (err) {
+        window.Notification?.error?.(err?.message || t('common.updateFailed'));
+      } finally {
+        showPet.disabled = false;
+        syncEtlSettingsUi(parentEl);
+      }
+    });
+
     const showPanelInput = parentEl.querySelector('#etl-show-panel');
     if (showPanelInput) {
       showPanelInput.addEventListener('change', () => {
@@ -462,6 +493,7 @@ export const SettingsPage = (() => {
     }
 
     window.EtlPrefs.whenReady().then(() => {
+      if (showPet) showPet.disabled = false;
       syncEtlSettingsUi(parentEl);
     });
 
@@ -523,101 +555,125 @@ export const SettingsPage = (() => {
 
   function bindDataDirectorySettings(parentEl) {
     const desktop = window.iceDesktop;
-    const migrationTip = t('settings.data.migration');
+    const field = name => parentEl.querySelector('#settings-data-directory-' + name);
+    const input = field('input');
+    const browse = field('browse');
+    const save = field('save');
+    const reset = field('reset');
+    const repair = field('repair');
+    const badge = field('env-badge');
+    const result = parentEl.querySelector('#settings-repair-result');
+    const canPick = typeof desktop?.pickDataDirectory === 'function';
+    let editable = false;
+    field('note').textContent = t('settings.data.migration');
+    if (!canPick) browse.title = t('settings.data.browserPath');
 
-    const input = parentEl.querySelector('#settings-data-directory-input');
-    const browseBtn = parentEl.querySelector('#settings-data-directory-browse');
-    const saveBtn = parentEl.querySelector('#settings-data-directory-save');
-    const resetBtn = parentEl.querySelector('#settings-data-directory-reset');
-    const badge = parentEl.querySelector('#settings-data-directory-env-badge');
-    const note = parentEl.querySelector('#settings-data-directory-note');
-    if (!input || !browseBtn || !saveBtn || !resetBtn) return;
+    function setBusy(busy) {
+      input.disabled = save.disabled = reset.disabled = busy || !editable;
+      browse.disabled = busy || !editable || !canPick;
+      repair.disabled = busy || !input.value.trim();
+    }
 
-    const canPickFolder = desktop && typeof desktop.pickDataDirectory === 'function';
-    if (!canPickFolder) {
-      browseBtn.disabled = true;
-      browseBtn.title = t('settings.data.browserPath');
+    function status(text, error = false) {
+      result.textContent = text;
+      result.dataset.error = String(error);
     }
 
     function applyPayload(data) {
-      if (!data) return;
-      input.value = data.dataDir || '';
-      const persistable = !!data.canPersist;
-      input.disabled = !persistable;
-      saveBtn.disabled = !persistable;
-      resetBtn.disabled = !persistable;
-      browseBtn.disabled = !persistable || !canPickFolder;
-      if (badge) {
-        badge.textContent = persistable ? t('settings.data.editable') : t('settings.data.dev');
-        badge.classList.remove('is-off');
-        badge.classList.toggle('is-ready', persistable);
-        badge.classList.toggle('is-starting', !persistable);
-      }
+      editable = !!data.canPersist;
+      input.value = data.pendingDir || data.dataDir || '';
+      badge.textContent = t(editable ? 'settings.data.editable' : 'settings.data.dev');
+      badge.classList.remove('is-off');
+      badge.classList.toggle('is-ready', editable);
+      badge.classList.toggle('is-starting', !editable);
+      repair.hidden = !data.canRepair;
+      setBusy(false);
+      status('');
     }
-
-    function showError(err) {
-      const message = (err && err.message) || t('common.operationFailed');
-      if (window.Notification) window.Notification.error(message);
-    }
-
-    if (note) note.textContent = migrationTip;
 
     fetch('/api/config/data-directory', { cache: 'no-store' })
-      .then((res) =>  res.json())
-      .then(applyPayload)
-      .catch(() => { showError({ message: t('settings.data.readFailed') }); });
+      .then(res => {
+        if (!res.ok) throw new Error();
+        return res.json();
+      })
+      .then(data => {
+        applyPayload(data);
+        const link = parentEl.closest('.settings-center')?.querySelector('#setup-data-repair');
+        if (!link || !data.canRepair) return;
+        link.hidden = false;
+        link.addEventListener('click', () => {
+          setActiveTab('general');
+          field('section').scrollIntoView({ block: 'center' });
+          repair.focus({ preventScroll: true });
+        });
+      })
+      .catch(() => status(t('settings.data.readFailed'), true));
 
-    browseBtn.addEventListener('click', () => {
-      if (!canPickFolder) return;
-      desktop.pickDataDirectory()
-        .then((dataDir) => {
-          if (dataDir) input.value = dataDir;
-        })
-        .catch(() => { showError({ message: t('settings.data.pickFailed') }); });
+    input.addEventListener('input', () => {
+      status('');
+      repair.disabled = !input.value.trim();
+    });
+    browse.addEventListener('click', async () => {
+      if (!canPick) return;
+      setBusy(true);
+      try {
+        const dir = await desktop.pickDataDirectory();
+        if (dir) { input.value = dir; status(''); }
+      } catch { status(t('settings.data.pickFailed'), true); }
+      finally { setBusy(false); }
     });
 
-    saveBtn.addEventListener('click', () => {
+    repair.addEventListener('click', async () => {
       const dataDir = input.value.trim();
-      if (!dataDir) {
-        showError({ message: t('settings.data.required') });
-        return;
+      if (!dataDir || repair.disabled || repair.hidden) return;
+      setBusy(true);
+      repair.textContent = t('settings.data.repairing');
+      status('');
+      try {
+        const res = await fetch('/api/config/data-directory/repair', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Ice-Repair': '1' },
+          body: JSON.stringify({ dataDir }),
+        });
+        const report = await res.json();
+        if (!res.ok) {
+          status(t('settings.data.' + (report.code || 'repairDenied')), true);
+          return;
+        }
+        const { failed, checked, repaired } = report;
+        if (failed.length) {
+          const files = failed.map(f => f.name === '.' ? dataDir : f.name).join(', ');
+          const busy = failed.some(f => f.code === 'busy');
+          status(t('settings.data.partial', { repaired, files }) + ' ' +
+            t(busy ? 'settings.data.fileBusy' : 'settings.data.repairDenied'), true);
+        } else {
+          status(t(repaired ? 'settings.data.repaired' : 'settings.data.healthy', { checked, repaired }));
+        }
+      } catch { status(t('common.operationFailed'), true); }
+      finally {
+        repair.textContent = t('settings.data.repair');
+        setBusy(false);
       }
-      saveBtn.disabled = true;
-      fetch('/api/config/data-directory', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataDir }),
-      })
-        .then((res) =>  res.json().then((data) => {
-            if (!res.ok) throw new Error(data && data.error || t('common.saveFailed'));
-            return data;
-          }))
-        .then((data) => {
-          applyPayload(data);
-          if (window.Notification) window.Notification.success(t('settings.data.saved'));
-        })
-        .catch(showError)
-        .finally(() => { saveBtn.disabled = false; });
     });
 
-    resetBtn.addEventListener('click', () => {
-      resetBtn.disabled = true;
-      fetch('/api/config/data-directory', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ dataDir: null }),
-      })
-        .then((res) =>  res.json().then((data) => {
-            if (!res.ok) throw new Error(data && data.error || t('settings.data.restoreFailed'));
-            return data;
-          }))
-        .then((data) => {
-          applyPayload(data);
-          if (window.Notification) window.Notification.success(t('settings.data.saved'));
-        })
-        .catch(showError)
-        .finally(() => { resetBtn.disabled = false; });
-    });
+    async function persist(dataDir) {
+      if (dataDir === '') { status(t('settings.data.required'), true); return; }
+      setBusy(true);
+      try {
+        const res = await fetch('/api/config/data-directory', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ dataDir }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || t('common.saveFailed'));
+        applyPayload(data);
+        window.Notification?.success?.(t('settings.data.saved'));
+      } catch (error) { status(error.message || t('common.saveFailed'), true); }
+      finally { setBusy(false); }
+    }
+    save.addEventListener('click', () => persist(input.value.trim()));
+    reset.addEventListener('click', () => persist(null));
   }
 
   function bindThemeOptions(parentEl, shell) {
@@ -845,7 +901,8 @@ export const SettingsPage = (() => {
         });
         const body = await res.json();
         if (!res.ok || !body.success || body.sandboxEnabled !== enabled) throw Error();
-        window.Notification?.success?.(t(enabled ? 'settings.sandbox.on' : 'settings.sandbox.off'));
+        if (body.compatibilitySandbox) window.Notification?.error?.(t('settings.sandbox.fallback'));
+        else window.Notification?.success?.(t(enabled ? 'settings.sandbox.on' : 'settings.sandbox.off'));
       } catch {
         sandbox.checked = !enabled;
         window.Notification?.error?.(t('common.updateFailed'));

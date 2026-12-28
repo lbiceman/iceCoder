@@ -32,6 +32,7 @@ describe('main-config-ice-etl-prefs', () => {
       panelWidth: 380,
     });
     expect(saved).toEqual({
+      showPet: true,
       showTransparencyPanel: false,
       panelDefaultExpanded: true,
       panelWidth: 380,
@@ -43,5 +44,10 @@ describe('main-config-ice-etl-prefs', () => {
     const raw = JSON.parse(await readFile(configPath, 'utf-8')) as { iceEtlPrefs: unknown };
     expect(raw.iceEtlPrefs).toEqual(saved);
     expect(await readIceEtlPrefsFromMainConfig(configPath)).toEqual(saved);
+    await writeIceEtlPrefsToMainConfig(configPath, { showPet: false });
+    await writeIceEtlPrefsToMainConfig(configPath, { showTransparencyPanel: true });
+    expect(await readIceEtlPrefsFromMainConfig(configPath)).toEqual({
+      ...saved, showPet: false, showTransparencyPanel: true,
+    });
   });
 });

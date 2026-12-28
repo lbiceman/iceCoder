@@ -169,8 +169,10 @@ describe('task 工具暴露', () => {
       backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final('done')})});
     const harness=(agentSpawner:AgentSpawner)=>new Harness(parentConfig(root,sessionsDir,{agentSpawner}),makeWorkspaceExecutor(root));
     let turn=0;
-    await harness(make()).run('更新接口并检查兼容性',async()=>++turn===1
+    const incomplete = await harness(make()).run('更新接口并检查兼容性',async()=>++turn===1
       ?calls([{id:'post',name:'agent_team',args:{action:'post',job:'check-api',text:'verify interfaces'}}]):final('saved'));
+    expect(incomplete.completionStatus).toBe('paused');
+    expect(incomplete.content).toContain('check-api');
     const saved=JSON.parse(await fs.readFile(path.join(sessionsDir,'parent-session.checkpoint.json'),'utf8'));
     expect(saved.extensions.teamBoard.jobs[0].id).toBe('check-api');
     const resumed=make();

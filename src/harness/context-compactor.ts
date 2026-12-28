@@ -652,10 +652,11 @@ export class ContextCompactor {
     repoContext: RepoContextSnapshot,
     completionFacts = CompletionFactsView.fromTaskSnapshot(taskState),
     interruptedEffects?: readonly string[],
+    interruptedTargets?: readonly string[],
   ): UnifiedMessage {
     const targetTokens = Math.min(this.config.maxRuntimeRecoveryTokens,
       Math.max(MIN_RUNTIME_RECOVERY_TOKENS, Math.floor(readCompactionContextWindowTokens() * 0.08)));
-    return buildRecoveryMessage(taskState, repoContext, completionFacts, targetTokens, interruptedEffects);
+    return buildRecoveryMessage(taskState, repoContext, completionFacts, targetTokens, interruptedEffects, interruptedTargets);
   }
 
   /**

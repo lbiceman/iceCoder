@@ -93,6 +93,13 @@
   overflow-y: auto;
 }
 
+.restore-preview { margin-top: 12px; }
+.restore-preview p { color: var(--text-primary); }
+.restore-preview summary { cursor: pointer; padding: 5px 0; font-weight: 600; }
+.restore-preview label { display: block; padding: 2px 0 2px 12px; overflow-wrap: anywhere; word-break: normal; }
+.restore-preview label:has(input) { cursor: pointer; }
+.restore-preview input { margin: 0 6px 0 0; vertical-align: middle; }
+
 .modal-footer {
   display: flex;
   justify-content: flex-end;

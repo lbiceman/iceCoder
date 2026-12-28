@@ -389,7 +389,7 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
     const project = req.body?.project;
     if (project !== undefined && (typeof project !== 'string' || !path.isAbsolute(project)
       || !isPlausibleWorkspaceRoot(project) || !(await fs.stat(project).catch(() => null))?.isDirectory())) {
-      res.status(400).json({ error: '请选择存在的项目目录，并使用完整路径。' });
+      res.status(400).json({ code: 'invalid_project_directory', error: '请选择存在的项目目录，并使用完整路径。' });
       return;
     }
     const meta = await createSessionRecord((req.body?.title as string) || '新会话', project);

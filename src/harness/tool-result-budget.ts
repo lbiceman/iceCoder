@@ -10,6 +10,7 @@
 import { DEFAULT_AGENT_MAX_OUTPUT_TOKENS } from '../config/model-capabilities.js';
 import type { ToolResultMeta, ToolResultStrategy, UnifiedMessage } from '../llm/types.js';
 import { estimateStringTokens } from '../llm/token-estimator.js';
+import { commandDiagnostics } from '../tools/command-diagnostics.js';
 import { truncateHeadTail } from '../tools/head-tail-truncate.js';
 import { repageReadFileOutput, type ReadFileRange } from '../tools/read-file-page.js';
 import {
@@ -287,13 +288,18 @@ export function shapeToolResult(input: {
   const tokenChars = budget.capTokens !== undefined ? charBudgetForTokens(output, budget.capTokens) : Infinity;
   const charBudget = Math.min(budget.capChars ?? Infinity, tokenChars, output.length);
   const marker = `\n...[输出已截断，原始长度 ${output.length} 字符]...${spillHint(spillPath)}\n`;
-  const truncated = truncateHeadTail(output, charBudget, { headRatio, marker });
+  const [from, to] = headTailOmitted(output.length, charBudget, headRatio);
+  const sample = budget.cls === 'command' || budget.cls === 'failed_command'
+    ? commandDiagnostics(output, from, to, Math.min(1600, Math.floor(charBudget / 6))) : '';
+  const excerpt = sample ? '\n[Diagnostics from omitted lines]\n' + sample + '\n' : '';
+  const kept = Math.max(2, charBudget - excerpt.length);
+  const truncated = truncateHeadTail(output, kept, { headRatio, marker: marker + excerpt });
   if (truncated === output) return finish(output, 'full');
   const view = budget.cls === 'command'
     ? `Total output lines: ${countLines(output)}\n${truncated}`
     : truncated;
   return finish(view, budget.cls === 'failed_command' ? 'tail' : 'head_tail', {
-    omittedChars: headTailOmitted(output.length, charBudget, headRatio),
+    omittedChars: headTailOmitted(output.length, kept, headRatio),
   });
 }
 

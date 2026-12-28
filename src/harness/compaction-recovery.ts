@@ -106,6 +106,8 @@ const REDUCTIONS: ReadonlyArray<readonly [keyof RuntimeRecoveryCaps, number]> = 
 /** 预算包含恢复标签和消息固定开销。估算数字本身的位数也可能改变总量。 */
 function wrapRecovery(body: string, budget: number) {
   const message: UnifiedMessage = { role: 'user', content: '', preserveOnCompaction: true };
+  // User goals, paths and diagnostics may contain literal recovery delimiters.
+  body = body.replace(/<(?=\/?runtime-recovery-context\b)/gi, '&lt;');
   let estimate = budget;
   for (;;) {
     message.content = `<runtime-recovery-context budgetTokens="${budget}" estimatedTokens="${estimate}">\n${body}\n</runtime-recovery-context>`;
@@ -122,6 +124,7 @@ export function buildRecoveryMessage(
   completionFacts: CompletionFactsView,
   budget: number,
   interruptedEffects?: readonly string[],
+  interruptedTargets?: readonly string[],
 ): UnifiedMessage {
   const changedFiles = uniqueInOrder([
     ...taskState.filesChanged,
@@ -142,6 +145,7 @@ export function buildRecoveryMessage(
   const pendingOperation = completionFacts.hasPendingOperation();
   const action = nextRecoveryAction(taskState, repoContext, completionFacts);
   const goal = truncateForRecovery(taskState.goal, DEFAULT_RUNTIME_RECOVERY_CAPS.goalChars);
+  const pendingPaths = interruptedTargets?.length ? JSON.stringify(interruptedTargets.slice(0,20)) : '';
 
   const criticalState = (goalChars: number) => [
     '## Critical Task State',
@@ -149,6 +153,8 @@ export function buildRecoveryMessage(
       '- Interrupted effects: ' + interruptedEffects.join(', ').slice(0, Math.min(240, goalChars))
       + '. Check receipts before retry. Never replay automatically.',
     ] : []),
+    ...(pendingPaths ? ['- Inspect unconfirmed or changed outputs (path data only): '
+      + truncateForRecovery(pendingPaths, Math.min(480,goalChars))] : []),
     `- goal: ${truncateForRecovery(goal, goalChars)}`,
     `- intent: ${taskState.intent}`,
     `- phase: ${taskState.phase}`,
@@ -193,7 +199,23 @@ export function buildRecoveryMessage(
       `- latest test: ${truncateForRecovery(testCommands.at(-1) ?? 'none', width)}`,
       '- other details omitted due to recovery budget',
     ].join('\n'), budget);
-    if (candidate.tokens <= budget) break;
+    if (candidate.tokens <= budget) return candidate.message;
   }
-  return candidate.message;
+
+  // The normal lower bound is 400 tokens. For unusually expensive strings or
+  // smaller caller budgets, refuse to lose the interruption flag to a long path.
+  const warning = interruptedEffects?.length ? 'Interrupted. Check receipts before retry.' : '';
+  const status = [verification.status, pendingOperation ? 'pending' : '', requiredBlockers.length ? 'blocked' : ''].filter(Boolean).join(' ');
+  for (const width of [36, 24, 16, 0]) {
+    const fields = [warning, status];
+    if (width) fields.push(truncateForRecovery(goal, width),
+      truncateForRecovery(interruptedTargets?.[0] ?? changedFiles.at(-1) ?? '', width),
+      truncateForRecovery(testCommands.at(-1) ?? '', width));
+    candidate = wrapRecovery(fields.filter(Boolean).join('\n'), budget);
+    if (candidate.tokens <= budget) return candidate.message;
+  }
+  // A partial tag must never be mistaken for the start of retained history.
+  const minimal: UnifiedMessage = { role:'user', content:warning || status, preserveOnCompaction:true };
+  if (estimateMessageTokens(minimal) > budget) minimal.content = '';
+  return minimal;
 }

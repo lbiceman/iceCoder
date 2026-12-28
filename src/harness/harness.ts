@@ -610,6 +610,7 @@ export class Harness {
     if(spawner){
       const board=spawner.teamFor(workspaceRoot);
       board.begin(projectCheckpoint?.extensions.teamBoard, resumePersistedTask);
+      phases.noTools.team = board;
       if(this.checkpointManager)this.checkpointManager.team=board;
     }
     const persistedGoalForAnchor = resumePersistedTask && projectCheckpoint
@@ -678,7 +679,7 @@ export class Harness {
       contextEmergencyCompactCount: 0,
     };
 
-    if (shouldDeferMcp(tools)) {
+    if (shouldDeferMcp(tools, this.config.loop.maxContextTokens)) {
       phases.tools.toolExecutor = new McpDiscoveryExecutor(phases.tools.toolExecutor, tools, next => {
         state.tools = next;
       }, this.config.loop.maxContextTokens);
@@ -747,6 +748,7 @@ export class Harness {
       const continuity = await inspectContinuity(projectCheckpoint, messages);
       recoveryNote = continuity.note;
       state.interruptedEffects = continuity.interrupted;
+      state.interruptedTargets = continuity.unchecked;
       if (continuity.invalidate) {
         state.verificationState = createVerificationRuntimeState();
         syncVerificationWorkspaceMutation(state.verificationState, state.taskState);

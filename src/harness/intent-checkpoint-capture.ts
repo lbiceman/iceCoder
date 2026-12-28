@@ -3,6 +3,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeSessionFileAtomic } from '../runtime/data-write.js';
 import path from 'node:path';
 
 import type { UnifiedMessage } from '../llm/types.js';
@@ -147,12 +148,9 @@ export async function writeUiSessionMessages(
   sessionId: string,
   messages: UiChatMessage[],
 ): Promise<void> {
-  const { randomUUID } = await import('node:crypto');
   const file = path.join(sessionDir, `${sessionId}.json`);
   await fs.mkdir(sessionDir, { recursive: true });
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(messages), 'utf-8');
-  await fs.rename(tmp, file);
+  await writeSessionFileAtomic(file, JSON.stringify(messages));
 }
 
 export async function writeSessionNotesContent(
@@ -170,10 +168,7 @@ export async function writeSessionNotesContent(
     return;
   }
   await fs.mkdir(sessionDir, { recursive: true });
-  const { randomUUID } = await import('node:crypto');
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, content, 'utf-8');
-  await fs.rename(tmp, file);
+  await writeSessionFileAtomic(file, content);
 }
 
 export async function writeToolTraceDiffsRaw(
@@ -191,10 +186,7 @@ export async function writeToolTraceDiffsRaw(
     return;
   }
   await fs.mkdir(sessionDir, { recursive: true });
-  const { randomUUID } = await import('node:crypto');
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, raw, 'utf-8');
-  await fs.rename(tmp, file);
+  await writeSessionFileAtomic(file, raw);
 }
 
 export async function loadWorkspaceForCapture(

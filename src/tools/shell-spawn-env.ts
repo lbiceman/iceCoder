@@ -109,6 +109,30 @@ export function resolveWindowsShellExecutable(): string {
   return 'cmd.exe';
 }
 
+let cachedGit: { searchPath: string; executable: string } | undefined;
+
+/**
+ * 解析 git 可执行文件。
+ * Windows 上优先 git.exe。execFile 不能启动 git.cmd，否则会退回 shell。
+ */
+export function resolveGitExecutable(): string {
+  const override = process.env.ICE_GIT_EXECUTABLE?.trim();
+  if (override) return override;
+  if (process.platform !== 'win32') return 'git';
+
+  const searchPath = process.env.PATH ?? '';
+  if (cachedGit?.searchPath === searchPath && isExecutableFile(cachedGit.executable)) return cachedGit.executable;
+  for (const dir of augmentPathForShellSpawn(searchPath).split(';')) {
+    const location = dir.trim().replace(/^"(.*)"$/, '$1');
+    if (!path.isAbsolute(location)) continue;
+    const candidate = path.join(location, 'git.exe');
+    if (!isExecutableFile(candidate)) continue;
+    cachedGit = { searchPath, executable: candidate };
+    return candidate;
+  }
+  return 'git';
+}
+
 /** 跨平台解析默认 shell 可执行文件路径。 */
 export function resolveShellExecutable(): string {
   if (process.platform === 'win32') {
@@ -176,4 +200,33 @@ export function applyWindowsPathDefaults(): void {
   if (augmented !== process.env.PATH) {
     process.env.PATH = augmented;
   }
+}
+
+/** Git review and the terminal use the same git.exe, including ICE_GIT_EXECUTABLE. */
+export function bashCandidates(git: string, searchPath: string, windows: boolean): string[] {
+  const paths = windows ? path.win32 : path.posix;
+  const candidates = new Set<string>();
+  if (windows && paths.isAbsolute(git)) {
+    const bin = paths.dirname(git);
+    const parent = paths.dirname(bin);
+    // Git for Windows exposes cmd/git.exe, bin/git.exe or mingw64/bin/git.exe.
+    const root = /^(?:mingw32|mingw64|usr)$/i.test(paths.basename(parent)) ? paths.dirname(parent) : parent;
+    if (/^(?:bin|cmd)$/i.test(paths.basename(bin))) {
+      candidates.add(paths.join(root, 'bin', 'bash.exe'));
+      candidates.add(paths.join(root, 'usr', 'bin', 'bash.exe'));
+    }
+    candidates.add(paths.join(bin, 'bash.exe'));
+  }
+  for (const part of searchPath.split(paths.delimiter)) {
+    const dir = part.trim().replace(/^"(.*)"$/, '$1');
+    if (!paths.isAbsolute(dir)) continue;
+    // WSL shims can start the wrong distribution or exit instead of presenting a local prompt.
+    if (windows && /[\\/](?:system32|sysnative|syswow64|windowsapps)[\\/]*$/i.test(dir)) continue;
+    candidates.add(paths.join(dir, windows ? 'bash.exe' : 'bash'));
+  }
+  if (!windows) {
+    candidates.add('/bin/bash');
+    candidates.add('/usr/bin/bash');
+  }
+  return [...candidates];
 }

@@ -1,6 +1,7 @@
 // @ts-nocheck
+import { createStreamView } from './views/chat-stream.ts';
 import { t } from './i18n.ts';
-import { matchCheckpoint, messageAliases } from './models/checkpoint-match.ts';
+import { createMessageActions } from './views/message-actions.ts';
 import { createTokenUsageBar, mountTokenUsageBar } from './views/token-usage.ts';
 /**
  * 聊天 UI 渲染模块
@@ -23,11 +24,6 @@ export const ChatUI = (() => {
   let lastStripStatusTagFn = function (t) { return t; };
   let elInput = null;
   let elSendBtn = null;
-
-  let streamReplyBuffer = '';
-  let streamReasoningBuffer = '';
-  let streamReplyRenderRaf = 0;
-  let streamReplyRenderStrip = null;
 
   /**
    * 展开思考块时最多渲染的字数。模型长时间思考时思维链可达数万字，
@@ -2185,387 +2181,21 @@ export const ChatUI = (() => {
     return null;
   }
 
-  const restoreUiState = { canRestore: true, checkpointIds: {}, cursorMessageId: '', cursorRestored: false };
-  const messageActionHandlers = { onDelete: null, onRestore: null, onReuse: null };
-
-  function rebindExistingMessageActionButtons() {
-    if (!elMessages) return;
-    const deleteBtns = elMessages.querySelectorAll('.msg-delete-btn');
-    for (let i = 0; i < deleteBtns.length; i++) {
-      const del = deleteBtns[i];
-      if (!del._actionBound) bindMessageActionButton(del, 'delete', del.dataset.messageId || '');
-    }
-    const restoreBtns = elMessages.querySelectorAll('.msg-restore-btn');
-    for (let j = 0; j < restoreBtns.length; j++) {
-      const res = restoreBtns[j];
-      if (!res._actionBound) bindMessageActionButton(res, 'restore', res.dataset.messageId || '');
-    }
-    const reuseBtns = elMessages.querySelectorAll('.msg-reuse-btn');
-    for (let k = 0; k < reuseBtns.length; k++) {
-      const reuse = reuseBtns[k];
-      if (!reuse._actionBound) bindMessageActionButton(reuse, 'reuse', reuse.dataset.messageId || '');
-    }
-  }
-
-  function setMessageActionHandlers(handlers) {
-    handlers = handlers || {};
-    messageActionHandlers.onDelete = typeof handlers.onDelete === 'function' ? handlers.onDelete : null;
-    messageActionHandlers.onRestore = typeof handlers.onRestore === 'function' ? handlers.onRestore : null;
-    messageActionHandlers.onReuse = typeof handlers.onReuse === 'function' ? handlers.onReuse : null;
-    rebindExistingMessageActionButtons();
-  }
-
-  function bindMessageActionButton(btn, type, messageId) {
-    if (!btn || btn._actionBound) return;
-    btn._actionBound = true;
-    let lastInvokeAt = 0;
-    let touchMoved = false;
-
-    function invoke(e) {
-      if (e) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-      const now = Date.now();
-      if (now - lastInvokeAt < 350) return;
-      lastInvokeAt = now;
-      const fn = type === 'delete'
-        ? messageActionHandlers.onDelete
-        : (type === 'reuse' ? messageActionHandlers.onReuse : messageActionHandlers.onRestore);
-      if (typeof fn === 'function') fn(messageId, btn);
-    }
-
-    btn.addEventListener('click', invoke);
-    btn.addEventListener('touchstart', () => {
-      touchMoved = false;
-    }, { passive: true });
-    btn.addEventListener('touchmove', () => {
-      touchMoved = true;
-    }, { passive: true });
-    btn.addEventListener('touchend', (e) => {
-      if (touchMoved) return;
-      invoke(e);
-    });
-  }
-
-  function restoreButtonIconSvg() {
-    return window.AppIcon ? window.AppIcon.html('restore', { width: 12, className: 'msg-restore-icon' }) : '';
-  }
-
-  function deleteButtonIconSvg() {
-    return window.AppIcon ? window.AppIcon.html('trash', { width: 12, className: 'msg-delete-icon' }) : '';
-  }
-
-  function reuseButtonIconSvg() {
-    return window.AppIcon ? window.AppIcon.html('reinput', { width: 12, className: 'msg-reuse-icon' }) : '';
-  }
-
-  function createRestoreButton(messageId, sentAt) {
-    const restoreBtn = document.createElement('button');
-    restoreBtn.type = 'button';
-    restoreBtn.className = 'msg-restore-btn';
-    restoreBtn.innerHTML = restoreButtonIconSvg();
-    if (window.AppIcon) window.AppIcon.hydrate(restoreBtn);
-    restoreBtn.dataset.messageId = messageId;
-    if (sentAt) restoreBtn.dataset.sentAt = String(sentAt);
-    restoreBtn.setAttribute('aria-label', t('chat.rollback'));
-    bindMessageActionButton(restoreBtn, 'restore', messageId);
-    applyRestoreButtonState(restoreBtn);
-    return restoreBtn;
-  }
-
-  function createReuseButton(messageId, sentAt) {
-    const reuseBtn = document.createElement('button');
-    reuseBtn.type = 'button';
-    reuseBtn.className = 'msg-reuse-btn';
-    reuseBtn.innerHTML = reuseButtonIconSvg();
-    if (window.AppIcon) window.AppIcon.hydrate(reuseBtn);
-    reuseBtn.dataset.messageId = messageId;
-    if (sentAt) reuseBtn.dataset.sentAt = String(sentAt);
-    reuseBtn.setAttribute('aria-label', t('chat.reuse'));
-    reuseBtn.title = t('chat.reuseTip');
-    bindMessageActionButton(reuseBtn, 'reuse', messageId);
-    return reuseBtn;
-  }
-
-  function createDeleteButton(messageId, sentAt) {
-    const deleteBtn = document.createElement('button');
-    deleteBtn.type = 'button';
-    deleteBtn.className = 'msg-delete-btn';
-    deleteBtn.innerHTML = deleteButtonIconSvg();
-    if (window.AppIcon) window.AppIcon.hydrate(deleteBtn);
-    deleteBtn.dataset.messageId = messageId;
-    if (sentAt) deleteBtn.dataset.sentAt = String(sentAt);
-    deleteBtn.setAttribute('aria-label', t('chat.deleteMessage'));
-    deleteBtn.title = t('chat.deleteMessage');
-    bindMessageActionButton(deleteBtn, 'delete', messageId);
-    return deleteBtn;
-  }
-
-  function createUserMessageActions(messageId, sentAt) {
-    const actions = document.createElement('div');
-    actions.className = 'msg-label-actions';
-    actions.appendChild(createReuseButton(messageId, sentAt));
-    actions.appendChild(createDeleteButton(messageId, sentAt));
-    actions.appendChild(createRestoreButton(messageId, sentAt));
-    return actions;
-  }
-
-  function ensureUserMessageActionButtons() {
-    if (!elMessages) return;
-    const userEls = elMessages.querySelectorAll('.message.user[data-message-id]');
-    for (let i = 0; i < userEls.length; i++) {
-      const el = userEls[i];
-      const mid = el.getAttribute('data-message-id');
-      if (!mid) continue;
-      const row = el.querySelector('.msg-label-row');
-      if (!row) continue;
-      const existingActions = row.querySelector('.msg-label-actions');
-      if (existingActions) {
-        if (!existingActions.querySelector('.msg-reuse-btn')) {
-          const timeEl = row.querySelector('.msg-time');
-          const sentAt = timeEl && timeEl.dateTime ? Date.parse(timeEl.dateTime) : null;
-          existingActions.insertBefore(createReuseButton(mid, sentAt), existingActions.firstChild);
-        }
-        continue;
-      }
-      const looseDelete = row.querySelector('.msg-delete-btn');
-      const looseRestore = row.querySelector('.msg-restore-btn');
-      if (looseDelete) looseDelete.remove();
-      if (looseRestore) looseRestore.remove();
-      const sentAt = el.querySelector('.msg-time') && el.querySelector('.msg-time').dateTime
-        ? Date.parse(el.querySelector('.msg-time').dateTime)
-        : null;
-      row.appendChild(createUserMessageActions(mid, sentAt));
-    }
-  }
-
-  function ensureRestoreButtonsOnUserMessages() {
-    ensureUserMessageActionButtons();
-  }
-
-  function refreshRestoreButtonsAfterVirtual() {
-    ensureRestoreButtonsOnUserMessages();
-    refreshRestoreButtonsVisibility();
-    // 虚拟历史 refresh 是 rAF 异步重绘；不要为了改按钮态去拆 DOM。
-    // 若别处触发了重绘，下一帧再刷一次，避免 --ready 被冲掉。
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
-        ensureRestoreButtonsOnUserMessages();
-        refreshRestoreButtonsVisibility();
-      });
-    }
-  }
-
-  function setCheckpointMessageIds(ids) {
-    const map = {};
-    if (Array.isArray(ids)) {
-      for (let i = 0; i < ids.length; i++) {
-        if (ids[i]) map[ids[i]] = true;
-      }
-    }
-    restoreUiState.checkpointIds = map;
-    refreshRestoreButtonsAfterVirtual();
-  }
-
-  function setCursorMessageId(messageId, restored) {
-    const next = messageId ? String(messageId) : '';
-    const nextRestored = !!next && !!restored;
-    if (restoreUiState.cursorMessageId === next && restoreUiState.cursorRestored === nextRestored) {
-      refreshRestoreButtonsVisibility();
-      return;
-    }
-    restoreUiState.cursorMessageId = next;
-    restoreUiState.cursorRestored = nextRestored;
-    refreshRestoreButtonsAfterVirtual();
-  }
-
-  function getCursorMessageId() {
-    if (restoreUiState.cursorMessageId) return restoreUiState.cursorMessageId;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.getSnapshotCursorMessageId === 'function') {
-        return window.ChatExecutionPlan.getSnapshotCursorMessageId() || '';
-      }
-    } catch (_e) { /* ignore */ }
-    return '';
-  }
-
-  function isCursorRestored() {
-    if (restoreUiState.cursorRestored) return true;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.isSnapshotCursorRestored === 'function') {
-        return !!window.ChatExecutionPlan.isSnapshotCursorRestored();
-      }
-    } catch (_e) { /* ignore */ }
-    return false;
-  }
-
-  function isCurrentRestoreCursor(messageId, sentAt) {
-    const cursor = getCursorMessageId();
-    if (!cursor || !messageId) return false;
-    const aliases = collectMessageIdAliases(messageId);
-    if (aliases.includes(cursor)) return true;
-    const cursorAliases = collectMessageIdAliases(cursor);
-    for (let i = 0; i < aliases.length; i++) {
-      if (cursorAliases.includes(aliases[i])) return true;
-    }
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.isSnapshotCursorMessage === 'function'
-        && window.ChatExecutionPlan.isSnapshotCursorMessage(messageId)) {
-        return true;
-      }
-    } catch (_e) { /* ignore */ }
-    const resolved = resolveCheckpointMessageId(messageId, sentAt);
-    return !!(resolved && (resolved === cursor || cursorAliases.includes(resolved)));
-  }
-
-  /** 已回滚到该节点才隐藏回滚；仅「当前位置」仍展示。 */
-  function shouldHideRestoreAtCursor(messageId, sentAt) {
-    if (!isCursorRestored()) return false;
-    if (isCurrentRestoreCursor(messageId, sentAt)) return true;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.isSnapshotRestoreHidden === 'function') {
-        return !!window.ChatExecutionPlan.isSnapshotRestoreHidden(messageId);
-      }
-    } catch (_e) { /* ignore */ }
-    return false;
-  }
-
-  /** 把时间轴等权威来源的 id 并入，不覆盖已有集合。 */
-  function mergeCheckpointMessageIds(ids) {
-    if (!Array.isArray(ids) || !ids.length) {
-      refreshRestoreButtonsVisibility();
-      return;
-    }
-    let changed = false;
-    for (let i = 0; i < ids.length; i++) {
-      if (!ids[i] || restoreUiState.checkpointIds[ids[i]]) continue;
-      restoreUiState.checkpointIds[ids[i]] = true;
-      changed = true;
-    }
-    if (!changed) {
-      refreshRestoreButtonsVisibility();
-      return;
-    }
-    refreshRestoreButtonsAfterVirtual();
-  }
-
-  function collectUserMessages() {
-    try {
-      if (!window.ChatSession || typeof window.ChatSession.getMessages !== 'function') return [];
-      const msgs = window.ChatSession.getMessages() || [];
-      const users = [];
-      for (let i = 0; i < msgs.length; i++) {
-        if (msgs[i] && msgs[i].role === 'user') users.push(msgs[i]);
-      }
-      return users;
-    } catch (_e) {
-      return [];
-    }
-  }
-
-  function collectMessageIdAliases(messageId) {
-    return messageAliases(messageId, collectUserMessages());
-  }
-
-  function getSnapshotCheckpointEntriesSafe() {
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.getSnapshotCheckpointEntries === 'function') {
-        const entries = window.ChatExecutionPlan.getSnapshotCheckpointEntries();
-        return Array.isArray(entries) ? entries : [];
-      }
-    } catch (_e) { /* ignore */ }
-    return [];
-  }
-
-  function idHasKnownCheckpoint(id) {
-    if (!id) return false;
-    if (restoreUiState.checkpointIds[id]) return true;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.hasSnapshotCheckpoint === 'function') {
-        return !!window.ChatExecutionPlan.hasSnapshotCheckpoint(id);
-      }
-    } catch (_e) { /* ignore */ }
-    return false;
-  }
-
-  function findCheckpointId(messageId, sentAt) {
-    const users = collectUserMessages();
-    const aliases = messageAliases(messageId, users);
-    const known = aliases.find(idHasKnownCheckpoint);
-    if (known) return known;
-    return matchCheckpoint(messageId, sentAt, users, getSnapshotCheckpointEntriesSafe(), aliases)?.messageId;
-  }
-
-  function hasCheckpointForMessage(messageId, sentAt) {
-    return !!findCheckpointId(messageId, sentAt);
-  }
-
-  function resolveCheckpointMessageId(messageId, sentAt) {
-    return findCheckpointId(messageId, sentAt) || messageId;
-  }
-
-  /** 与状态快照同一套门闩：WS.canRestoreRuntime = harnessCanRestore && !processing。 */
-  function isChatRestoreAllowed() {
-    try {
-      if (window.ChatWebSocket && typeof window.ChatWebSocket.canRestoreRuntime === 'function') {
-        return !!window.ChatWebSocket.canRestoreRuntime();
-      }
-    } catch (_e) { /* ignore */ }
-    return !!restoreUiState.canRestore;
-  }
-
-  function applyRestoreButtonState(btn) {
-    if (!btn) return;
-    const mid = btn.dataset.messageId || btn.getAttribute('data-message-id') || '';
-    const sentAtRaw = btn.dataset.sentAt || btn.getAttribute('data-sent-at') || '';
-    const sentAt = sentAtRaw ? Number(sentAtRaw) : NaN;
-    const atCursor = shouldHideRestoreAtCursor(mid, isFinite(sentAt) ? sentAt : undefined);
-    btn.hidden = atCursor;
-    if (atCursor) {
-      btn.disabled = true;
-      btn.classList.remove('msg-restore-btn--ready');
-      btn.title = t('chat.alreadyThereLabel');
-      btn.setAttribute('aria-label', t('chat.alreadyThereLabel'));
-      return;
-    }
-    const visible = hasCheckpointForMessage(mid, isFinite(sentAt) ? sentAt : undefined);
-    const can = isChatRestoreAllowed();
-    btn.classList.toggle('msg-restore-btn--ready', visible);
-    btn.disabled = !visible || !can;
-    btn.title = !visible
-      ? t('etl.noCheckpointShort')
-      : (can ? t('chat.rollback') : t('etl.waitRollbackShort'));
-    btn.setAttribute('aria-label', btn.title);
-  }
-
-  function refreshRestoreButtonsVisibility() {
-    if (!elMessages) return;
-    const restoreButtons = elMessages.querySelectorAll('.msg-restore-btn');
-    for (let i = 0; i < restoreButtons.length; i++) {
-      applyRestoreButtonState(restoreButtons[i]);
-    }
-    const can = isChatRestoreAllowed();
-    const deleteButtons = elMessages.querySelectorAll('.msg-delete-btn');
-    for (let j = 0; j < deleteButtons.length; j++) {
-      const delBtn = deleteButtons[j];
-      delBtn.disabled = !can;
-      delBtn.title = can
-        ? t('chat.deleteAndReply')
-        : t('chat.waitDeleteBare');
-    }
-  }
-
-  function setRestoreAvailability(canRestore) {
-    restoreUiState.canRestore = !!canRestore;
-    refreshRestoreButtonsVisibility();
-  }
+  const {
+    setRestoreAvailability,
+    setCheckpointMessageIds,
+    mergeCheckpointMessageIds,
+    setCursorMessageId,
+    isCurrentRestoreCursor,
+    shouldHideRestoreAtCursor,
+    isCursorRestored,
+    hasCheckpointForMessage,
+    resolveCheckpointMessageId,
+    isChatRestoreAllowed,
+    refreshRestoreButtonsVisibility,
+    setMessageActionHandlers,
+    createUserMessageActions,
+  } = createMessageActions(() => elMessages);
 
   function createMsgLabelRow(role, timestamp, restoreOpts) {
     const row = document.createElement('div');
@@ -2812,6 +2442,8 @@ export const ChatUI = (() => {
         const img = document.createElement('img');
         img.src = displayMsg.images[j];
         img.className = 'msg-image-thumb';
+        img.tabIndex = 0;
+        img.setAttribute('role', 'button');
         img.alt = t('chat.imageN', { n: j + 1 });
         img.title = t('chat.viewLarge');
         imgRow.appendChild(img);
@@ -3201,6 +2833,8 @@ export const ChatUI = (() => {
       const img = document.createElement('img');
       img.src = persistable[j];
       img.className = 'msg-image-thumb';
+      img.tabIndex = 0;
+      img.setAttribute('role', 'button');
       img.alt = t('chat.imageN', { n: j + 1 });
       img.title = t('chat.viewLarge');
       imgRow.appendChild(img);
@@ -3223,254 +2857,19 @@ export const ChatUI = (() => {
     renderMessagesOnly(messages, toolTraces, stripStatusTagFn, shouldScroll, displayMap);
   }
 
-  // ---- 流式输出 ----
-
-  function clearReasoningStream() {
-    streamReasoningBuffer = '';
-    const el = document.getElementById('streaming-reasoning-msg');
-    if (!el) return;
-    if (el._previewResizeObs) el._previewResizeObs.disconnect();
-    el.remove();
-  }
-
-  function discardIncompleteStream(messages) {
-    clearReasoningStream();
-    cancelStreamReplyRender();
-    streamReplyBuffer = '';
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl) streamEl.remove();
-    if (Array.isArray(messages)) {
-      const last = messages[messages.length - 1];
-      if (last && last.role === 'agent' && last._streaming) {
-        messages.pop();
-      }
-    }
-  }
-
-  /** 将误落入 Assistant 正文的规划/推理气泡转为 Thinking 样式（并合并进思考流缓冲）。 */
-  function promoteAssistantBubbleToThinking(stripStatusTagFn) {
-    const stripFn = stripStatusTagFn || lastStripStatusTagFn;
-    let el = document.getElementById('streaming-msg');
-    if (!el && elTailRoot) {
-      const nodes = elTailRoot.querySelectorAll('.message.assistant:not(.message-thinking), .message.agent:not(.message-thinking)');
-      if (nodes.length) el = nodes[nodes.length - 1];
-    }
-    if (!el || el.classList.contains('message-thinking')) return;
-
-    const bodyText = stripFn(getStreamingBubbleBodyText(el));
-    if (!bodyText) return;
-
-    const wasStreaming = el.id === 'streaming-msg';
-    if (el.parentNode) el.parentNode.removeChild(el);
-    if (wasStreaming) streamReplyBuffer = '';
-
-    if (streamReasoningBuffer && bodyText.length <= streamReasoningBuffer.length
-        && streamReasoningBuffer.includes(bodyText)) {
-      return;
-    }
-    appendReasoningStreamChunk(bodyText);
-  }
-
-  /** 非流式 / 流式回退时，由 harness thinking step 补齐思考块 */
-  function appendReasoningStreamIfAbsent(text) {
-    if (!text) return;
-    if (streamReasoningBuffer && streamReasoningBuffer.includes(text)) return;
-    appendReasoningStreamChunk(text);
-  }
-
-  function appendReasoningStreamChunk(text) {
-    ensureChatLayout();
-    if (!text) return;
-    streamReasoningBuffer += text;
-    let el = document.getElementById('streaming-reasoning-msg');
-    if (!el) {
-      el = document.createElement('div');
-      el.className = 'message assistant message-thinking';
-      el.setAttribute('id', 'streaming-reasoning-msg');
-      el.appendChild(createThinkingToggleButton(false));
-      const body = document.createElement('div');
-      body.className = 'msg-thinking-body';
-      el.appendChild(body);
-      el.appendChild(createThinkingToggleButton(true));
-      el._streamContentEl = body;
-      insertTailBefore(el);
-      bindThinkingPreviewResize(el);
-    }
-    el._fullThinkingText = streamReasoningBuffer;
-    renderThinkingBody(el._streamContentEl, streamReasoningBuffer);
-    notifyTailLayoutChange();
-  }
-
-  function paintStreamReply(stripStatusTagFn) {
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl && streamEl._streamContentEl) {
-      setReplyContent(streamEl._streamContentEl, stripStatusTagFn(streamReplyBuffer));
-    } else if (streamEl) {
-      const contentEl = streamEl.lastChild;
-      if (contentEl) {
-        setReplyContent(contentEl, stripStatusTagFn(streamReplyBuffer));
-        streamEl._streamContentEl = contentEl;
-      }
-    }
-    if (autoScrollEnabled) scheduleScrollIfSticky();
-  }
-
-  function cancelStreamReplyRender() {
-    if (streamReplyRenderRaf && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(streamReplyRenderRaf);
-    }
-    streamReplyRenderRaf = 0;
-    streamReplyRenderStrip = null;
-  }
-
-  function flushStreamReplyRender() {
-    const strip = streamReplyRenderStrip || lastStripStatusTagFn;
-    cancelStreamReplyRender();
-    paintStreamReply(strip);
-  }
-
-  function scheduleStreamReplyRender(stripStatusTagFn) {
-    streamReplyRenderStrip = stripStatusTagFn;
-    if (streamReplyRenderRaf) return;
-    if (typeof requestAnimationFrame !== 'function') {
-      paintStreamReply(stripStatusTagFn);
-      return;
-    }
-    streamReplyRenderRaf = requestAnimationFrame(() => {
-      streamReplyRenderRaf = 0;
-      const strip = streamReplyRenderStrip || stripStatusTagFn;
-      streamReplyRenderStrip = null;
-      paintStreamReply(strip);
-    });
-  }
-
-  function appendStreamChunk(text, messages, stripStatusTagFn) {
-    ensureChatLayout();
-    const lastMsg = messages[messages.length - 1];
-    if (lastMsg && lastMsg.role === 'agent' && lastMsg._streaming) {
-      streamReplyBuffer += text;
-      lastMsg.content = streamReplyBuffer;
-    } else {
-      repairOrphanStreamingIfAny(messages, stripStatusTagFn);
-      streamReplyBuffer += text;
-      messages.push({ role: 'agent', content: streamReplyBuffer, _streaming: true });
-
-      const el = document.createElement('div');
-      el.className = 'message assistant';
-      el.setAttribute('id', 'streaming-msg');
-
-      el.appendChild(createMsgLabelRow('agent', null));
-
-      const contentDiv = document.createElement('div');
-      contentDiv.className = 'msg-content';
-      setReplyContent(contentDiv, stripStatusTagFn(streamReplyBuffer));
-      el.appendChild(contentDiv);
-      el._streamContentEl = contentDiv;
-
-      insertTailBefore(el);
-      if (autoScrollEnabled) scheduleScrollIfSticky();
-      return;
-    }
-
-    const streamEl = document.getElementById('streaming-msg');
-    if (!streamEl) {
-      const wrap = document.createElement('div');
-      wrap.className = 'message assistant';
-      wrap.setAttribute('id', 'streaming-msg');
-      wrap.appendChild(createMsgLabelRow('agent', null));
-      const contentDiv = document.createElement('div');
-      contentDiv.className = 'msg-content';
-      setReplyContent(contentDiv, stripStatusTagFn(streamReplyBuffer));
-      wrap.appendChild(contentDiv);
-      wrap._streamContentEl = contentDiv;
-      insertTailBefore(wrap);
-      if (autoScrollEnabled) scheduleScrollIfSticky();
-      return;
-    }
-    scheduleStreamReplyRender(stripStatusTagFn);
-  }
-
-  function finalizeStreamResponse(messages, stripStatusTagFn) {
-    const lastMsg = messages[messages.length - 1];
-    const wasStreaming = !!(lastMsg && lastMsg._streaming);
-    if (lastMsg && lastMsg._streaming) {
-      delete lastMsg._streaming;
-      lastMsg.content = stripStatusTagFn(lastMsg.content);
-    }
-    if (lastMsg && lastMsg.role === 'agent' && lastMsg.completedAt == null) {
-      lastMsg.completedAt = Date.now();
-    }
-    if (streamReplyRenderRaf) flushStreamReplyRender();
-    streamReplyBuffer = '';
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl) {
-      if (streamEl._streamContentEl) {
-        const raw = typeof streamEl._streamContentEl._rawMarkdown === 'string'
-          ? streamEl._streamContentEl._rawMarkdown
-          : (streamEl._streamContentEl.textContent || '');
-        setReplyContent(streamEl._streamContentEl, stripStatusTagFn(raw));
-      }
-      if (lastMsg && lastMsg.completedAt != null) {
-        updateMsgLabelTime(streamEl, lastMsg.completedAt);
-      }
-      streamEl.removeAttribute('id');
-      delete streamEl._streamContentEl;
-    } else if (wasStreaming && lastMsg && lastMsg.role === 'agent' && (lastMsg.content || '').length > 0) {
-      appendMessageEl(lastMsg, stripStatusTagFn);
-    }
-    if (lastMsg && lastMsg.role === 'agent' && (lastMsg.turnTokenUsage || lastMsg.usedModel)) {
-      updateMessageTokenUsage(lastMsg);
-    }
-    if (autoScrollEnabled) scheduleScrollIfSticky();
-  }
-
-  function getStreamingBubbleBodyText(streamEl) {
-    if (!streamEl) return '';
-    if (streamEl._streamContentEl) {
-      if (typeof streamEl._streamContentEl._rawMarkdown === 'string') {
-        return streamEl._streamContentEl._rawMarkdown;
-      }
-      return streamEl._streamContentEl.textContent || '';
-    }
-    const label = streamEl.querySelector('.msg-label');
-    let n = label ? label.nextElementSibling : null;
-    while (n && n.classList && n.classList.contains('msg-images')) {
-      n = n.nextElementSibling;
-    }
-    if (!n) return '';
-    if (typeof n._rawMarkdown === 'string') return n._rawMarkdown;
-    return n.textContent || '';
-  }
-
-  function repairOrphanStreamingIfAny(messages, stripStatusTagFn) {
-    if (!elMessages) return;
-    const streamEl = document.getElementById('streaming-msg');
-    if (!streamEl) return;
-
-    const bodyText = getStreamingBubbleBodyText(streamEl);
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'agent' && messages[i]._streaming) {
-        messages[i].content = stripStatusTagFn(bodyText);
-        delete messages[i]._streaming;
-        break;
-      }
-    }
-
-    streamEl.removeAttribute('id');
-    delete streamEl._streamContentEl;
-    cancelStreamReplyRender();
-    streamReplyBuffer = '';
-  }
-
-  function finalizeBeforeUserMessage(messages, stripStatusTagFn) {
-    clearReasoningStream();
-    const last = messages[messages.length - 1];
-    if (last && last.role === 'agent' && last._streaming) {
-      finalizeStreamResponse(messages, stripStatusTagFn);
-    } else {
-      repairOrphanStreamingIfAny(messages, stripStatusTagFn);
-    }
-  }
+  const {
+    appendStreamChunk, appendReasoningStreamChunk, appendReasoningStreamIfAbsent,
+    clearReasoningStream, discardIncompleteStream, promoteAssistantBubbleToThinking,
+    finalizeStreamResponse, finalizeBeforeUserMessage, repairOrphanStreamingIfAny,
+  } = createStreamView({
+    ensureChatLayout, createThinkingToggleButton, insertTailBefore, bindThinkingPreviewResize,
+    renderThinkingBody, notifyTailLayoutChange, setReplyContent, createMsgLabelRow,
+    updateMsgLabelTime, appendMessageEl, updateMessageTokenUsage,
+    follow: () => { if (autoScrollEnabled) scheduleScrollIfSticky(); },
+    get mounted() { return !!elMessages; },
+    get tail() { return elTailRoot; },
+    get strip() { return lastStripStatusTagFn; },
+  });
 
   // ---- 发送/停止按钮 ----
 

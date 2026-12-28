@@ -36,6 +36,28 @@ describe('process restart continuity', () => {
     return prompt;
   }
 
+  it('preserves the answer but cannot signal success when the final checkpoint fails', async () => {
+    const harness = new Harness({
+      context:{systemPrompt:'test',tools:[]},loop:{maxRounds:2},
+      memoryDisabled:true,skipCompletionGate:true,sessionId:'restart',sessionDir:dir,workspaceRoot:root,
+      workspaceLock:{lockedRoot:root,referenceReads:[]},
+    },new ToolExecutor(new ToolRegistry()));
+    const save = TaskCheckpointManager.prototype.save;
+    const spy = vi.spyOn(TaskCheckpointManager.prototype,'save').mockImplementation(async function(this: TaskCheckpointManager, update, decorate) {
+      if (update.status === 'completed') throw Error('disk full');
+      return save.call(this, update, decorate);
+    });
+    try {
+      const result = await harness.run('回答问题', async () => ({
+        content:'保留回答',finishReason:'stop',usage:{inputTokens:8,outputTokens:4,totalTokens:12,provider:'local'},
+      }));
+      expect(result.completionStatus).toBe('paused');
+      expect(result.content).toContain('保留回答');
+      expect(result.content).toContain('检查点未保存');
+      expect(result.messages.filter(m=>m.role==='assistant')).toHaveLength(1);
+    } finally { spy.mockRestore(); }
+  });
+
   it.each(['before', 'after'])('pauses without replay on checkpoint I/O failure (%s)', async phase => {
     const registry = new ToolRegistry();
     const file = path.join(root,'result.txt');
@@ -106,6 +128,8 @@ describe('process restart continuity', () => {
     if (phase === 'before' || phase === 'after') {
       expect(prompt).toContain('Effects unknown');
       expect(prompt).toContain('write_file');
+      expect(prompt).toContain(phase === 'before' ? 'Missing at resume' : 'Inspect these workspace paths');
+      expect(saved.extensions.continuity).toMatchObject({targets:['result.txt']});
       expect(saved.conversation.messages.some(m => m.toolCalls?.length)).toBe(false);
     } else {
       expect(prompt).toContain('unique-receipt-751');

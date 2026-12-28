@@ -244,3 +244,16 @@ describe('clampCommandYieldMs', () => {
     expect(clampCommandYieldMs(10 * 60 * 1000)).toBe(MAX_COMMAND_YIELD_MS);
   });
 });
+
+describe('compound foreground commands', () => {
+  it.each(['cd "packages/a" && npm test', 'git status; npm run build', 'pwd\nnode check.js', 'echo ready | npm test'])(
+    'does not apply the short timeout of the first command to %s', command => {
+      const kind = classifyShellCommand(command);
+      expect(kind).toBe('auto');
+      expect(pickForegroundTimeout(kind,120000)).toBe(120000);
+    });
+  it('keeps quoted delimiters and short chains fast', () => {
+    expect(classifyShellCommand('echo "test && npm test"')).toBe('short');
+    expect(classifyShellCommand('cd "a & b" && git status')).toBe('short');
+  });
+});

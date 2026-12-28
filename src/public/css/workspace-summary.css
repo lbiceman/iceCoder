@@ -4,6 +4,7 @@ body > :is(.etl-panel, .etl-msheet) > :is(.etl-main-scroll, .etl-shell-dock-host
 body:has(.chat-main > .workspace-switch) > .etl-mbar { display: none; }
 body > .etl-panel { box-shadow: none; }
 .workspace-summary {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -27,6 +28,30 @@ body > .etl-panel { box-shadow: none; }
   background: var(--surface-page);
 }
 .summary-header strong { font-size: 14px; font-weight: 600; }
+.summary-shortcuts { display: flex; margin-left: auto; }
+.summary-shortcuts button {
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  cursor: pointer;
+  padding: 0;
+}
+.summary-shortcuts button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.summary-shortcuts svg {
+  width: 16px;
+  height: 16px;
+  stroke: currentColor;
+  fill: none;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+@container (max-width: 282px) {
+  .summary-shortcuts { display: none; }
+}
+@container (max-width: 328px) {
+  .summary-header:lang(en) .summary-shortcuts { display: none; }
+}
 .summary-body {
   flex: 1;
   min-height: 0;

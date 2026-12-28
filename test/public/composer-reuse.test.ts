@@ -83,7 +83,7 @@ describe('放回输入框', () => {
 
   it('按钮、图标和发送时的文件记录都接上了', () => {
     const root = path.join(__dirname, '../../src/public');
-    const ui = readFileSync(path.join(root, 'js/chat-ui.ts'), 'utf-8');
+    const ui = readFileSync(path.join(root, 'js/views/message-actions.ts'), 'utf-8');
     const page = readFileSync(path.join(root, 'js/chat-page.ts'), 'utf-8');
     const main = readFileSync(path.join(root, 'js/main.ts'), 'utf-8');
     const svg = readFileSync(path.join(root, 'icons/reinput.svg'), 'utf-8');

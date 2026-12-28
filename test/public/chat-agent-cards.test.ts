@@ -560,7 +560,7 @@ describe('子 Agent 前端接线', () => {
     expect(stream).toContain('if (step.agentId)');
     expect(stream).toContain('onAgentStep(step)');
     expect(stream).toContain('if (data.agentId) return');
-    const plan = read('chat-execution-plan.ts');
+    const plan = read('models/round-status.ts');
     expect(plan).toContain("t('etl.delegateAgents'");
   });
 });

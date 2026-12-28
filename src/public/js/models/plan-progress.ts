@@ -1,11 +1,21 @@
 interface PlanStep {
   id?: string;
   status?: string;
+  title?: string;
+  evidence?: string;
+  phase?: string;
+  isVerification?: boolean;
+  requiresTool?: boolean;
   startedAt?: number;
   endedAt?: number;
 }
 
-interface ExecutionPlan {
+export interface ExecutionPlan {
+  goal?: string;
+  createdAt?: number;
+  updatedAt?: number;
+  intent?: string;
+  planId?: string;
   activeStepId?: string;
   progress?: number;
   steps: readonly PlanStep[];

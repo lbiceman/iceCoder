@@ -153,3 +153,19 @@ it('keeps bilingual and paraphrased targets discoverable as similar tools are ad
     }
   }
 });
+
+it('defers tools on small windows and skips impossible schemas without hiding usable matches', async () => {
+  const giant = tool('mcp_books_oversized', '中'.repeat(9000));
+  const small = tool('mcp_books_read');
+  expect(shouldDeferMcp([tool('mcp_books_info','字'.repeat(1400))], 4096)).toBe(true);
+  const { search, execute, executor } = setup([giant,small], 4096);
+  const page = await search({server:'books'});
+  expect(page.offered).toEqual([MCP_SEARCH_NAME,small.name]);
+  expect(page.tooLarge[0].name).toBe(giant.name);
+  expect(page.nextOffset).toBeNull();
+  const exact = await search({query:giant.name});
+  expect(exact.names).toEqual([]);
+  expect(exact.budgetHint).toContain('larger context');
+  expect((await executor.executeTool({id:'call',name:giant.name,arguments:{}})).success).toBe(false);
+  expect(execute).not.toHaveBeenCalled();
+});

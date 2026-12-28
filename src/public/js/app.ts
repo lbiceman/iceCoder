@@ -62,6 +62,7 @@ import { t } from './i18n.ts';
     function setOpen(open) {
       toggle.setAttribute('aria-expanded',String(open));
       sidebar.classList.toggle('is-narrow-open',open);
+      window.dispatchEvent(new Event('ice:sidebar-state'));
     }
     setOpen(false);
     toggle.onclick = () => setOpen(!sidebar.classList.contains('is-narrow-open'));
@@ -77,7 +78,7 @@ import { t } from './i18n.ts';
       if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing &&
         sidebar.classList.contains('is-narrow-open') && !sidebar.classList.contains('is-selecting')) {
         setOpen(false);
-        toggle.focus();
+        (document.querySelector<HTMLButtonElement>('.caption-sidebar') || toggle).focus();
       }
     });
     window.matchMedia('(max-width: 768px)').addEventListener('change',() => setOpen(false));

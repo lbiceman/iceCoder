@@ -3,7 +3,7 @@
  */
 import { clipboard, contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
 import { IPC } from './constants';
-import { windowChromeKind, windowUsesCustomControls } from './window-chrome';
+import { type EditCommand, windowChromeKind, windowUsesCustomControls } from './window-chrome';
 
 const api = {
   /** 屏幕问号轮盘。supported 为 false 时设置页只展示、不能开。 */
@@ -19,7 +19,7 @@ const api = {
   },
 
   /** 工作区。 */
-  pickProjectDirectory: (): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_PICK, 'session'),
+  pickProjectDirectory: (locale?: string): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_PICK, 'session', locale),
   pickWorkspace: (): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_PICK),
   getWorkspace: (): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_GET),
   onWorkspaceChanged: (cb: (ws: string | null) => void) => {
@@ -49,8 +49,9 @@ const api = {
   windowMinimize: () => ipcRenderer.send(IPC.WINDOW_MINIMIZE),
   windowToggleMaximize: () => ipcRenderer.send(IPC.WINDOW_TOGGLE_MAXIMIZE),
   windowClose: () => ipcRenderer.send(IPC.WINDOW_CLOSE),
-  windowGetChromeState: (): Promise<{ maximized: boolean; focused: boolean }> =>
-    ipcRenderer.invoke(IPC.WINDOW_CHROME_STATE),
+  windowEdit: (command: EditCommand) => ipcRenderer.send(IPC.WINDOW_EDIT, command),
+  windowGetChromeState: (locale?: string): Promise<{ maximized: boolean; focused: boolean; version?: string; electron?: string; chrome?: string }> =>
+    ipcRenderer.invoke(IPC.WINDOW_CHROME_STATE, locale),
   onWindowMaximized: (cb: (maximized: boolean) => void) => {
     const listener = (_e: IpcRendererEvent, maximized: boolean) => cb(!!maximized);
     ipcRenderer.on(IPC.WINDOW_MAXIMIZED_CHANGED, listener);

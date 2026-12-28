@@ -20,12 +20,38 @@ export function receiptOf(project: ProjectCheckpointV3): string | undefined {
 
 // Keep content digests only. Re-enumerate names on every scan so added, deleted
 // and ignored local inputs remain visible. Cache identity includes ctime as well as mtime.
-const memo = new Map<string, { identity: string; hash: string }>();
+const memo = new Map<string, { identity: string; hash: string; entries?: string[] }>();
+function remember(file: string, identity: string, hash: string, entries?: string[]) {
+  if (memo.size >= 65536) memo.delete(memo.keys().next().value!);
+  memo.set(file, { identity, hash, entries });
+}
+
+export interface ScanMetrics {
+  elapsedMs: number;
+  enumerationMs: number;
+  files: number;
+  metadataOnly: number;
+  cacheHits: number;
+  bytesRead: number;
+  reason?: string;
+  directories: Record<string, { bytesRead: number; files: number; readMs: number }>;
+}
+
+function packagedOutput(key: string) {
+  return /(^|\/)(?:server-bundle|releases?\/(?:[^/]+\/)*?(?:win(?:-\w+)?-unpacked|linux(?:-\w+)?-unpacked))\//i.test(key);
+}
+
+function isGenerated(key: string, visible?: Set<string>) {
+  if (!visible || visible.has(key)) return false;
+  if (packagedOutput(key)) return true;
+  if (/(^|\/)node_modules\//.test(key)) return false;
+  return /(^|\/)(dist|coverage|\.next)\//.test(key) ||
+    /(^|\/)(releases?|\.cache)\/.*\.(exe|dll|dmg|zip|msi|asar|pak|deb|rpm|AppImage|tgz|7z)$/i.test(key);
+}
 function budget(key: string, fallback: number, ceiling: number) {
   const value = Number(process.env[key]);
   return Number.isSafeInteger(value) && value > 0 ? Math.min(value, ceiling) : fallback;
 }
-const git = promisify(execFile);
 const signature = (s: BigIntStats) => [s.dev,s.ino,s.mode,s.size,s.mtimeNs,s.ctimeNs].join(':');
 function fingerprint(bytes: Uint8Array) {
   return createHash('sha256').update(bytes).digest('hex');
@@ -58,8 +84,7 @@ async function fileRow(root: string, name: string, stat: BigIntStats, generated:
       throw Error('input changed during scan');
     }
     const hash = digest.digest('hex');
-    if (memo.size >= 65536) memo.delete(memo.keys().next().value!);
-    memo.set(absolute,{identity,hash});
+    remember(absolute, identity, hash);
     return [name, String(stat.mode), hash];
   } finally { await handle.close(); }
 }
@@ -72,7 +97,7 @@ export function createFileDigester(root: string) {
   return async (file: string): Promise<string> => {
     const target = path.resolve(root, file);
     const rel = path.relative(root, target);
-    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || performance.now() > deadline) return '?';
+    if (!rel || rel === '..' || rel.startsWith('..'+path.sep) || path.isAbsolute(rel) || performance.now() > deadline) return '?';
     try {
       if (path.relative(target, await fs.realpath(target))) return '?';
       const stat = await fs.lstat(target, { bigint: true });
@@ -86,9 +111,7 @@ export function createFileDigester(root: string) {
 }
 
 // Track ordinary entry points in addition to lockfiles. Never execute a package to resolve it.
-async function dependencyEntries(base: string, pkg: string, manifest: string, size: number) {
-  if (size > 256 * 1024) throw Error('dependency manifest too large');
-  const raw = await fs.readFile(path.join(base, manifest), 'utf8');
+function entryCandidates(base: string, pkg: string, raw: string): string[] {
   const entries = new Set(['index.js', 'index.cjs', 'index.mjs']);
   let meta;
   try { meta = JSON.parse(raw); } catch { return []; } // still hash the manifest itself
@@ -101,6 +124,24 @@ async function dependencyEntries(base: string, pkg: string, manifest: string, si
     entries.add(relative);
     if (!path.extname(relative)) entries.add(relative + '.js');
   }
+  return [...entries];
+}
+
+async function dependencyEntries(base: string, pkg: string, manifest: string, reserve: (name: string, size: number) => void) {
+  const file = path.join(base, manifest);
+  const stat = await fs.lstat(file, {bigint:true});
+  if (!stat.isFile() || stat.size > 256 * 1024) throw Error('unsafe dependency metadata');
+  const identity = signature(stat);
+  const saved = memo.get(file);
+  let entries = saved?.identity === identity ? saved.entries : undefined;
+  if (!entries) {
+    reserve(manifest, Number(stat.size));
+    const raw = await fs.readFile(file);
+    if (identity !== signature(await fs.lstat(file, {bigint:true}))) throw Error('unstable manifest');
+    entries = entryCandidates(base, pkg, raw.toString('utf8'));
+    remember(file, identity, fingerprint(raw), entries);
+  }
+  // Cache candidates, not their existence. New implicit entry points must invalidate old receipts.
   const found = [];
   for (const entry of entries) {
     const name = path.join(pkg, entry);
@@ -120,7 +161,7 @@ async function dependencyEntries(base: string, pkg: string, manifest: string, si
 async function gitIdentity(root:string, deadline:number) {
   const env = {...process.env, GIT_TERMINAL_PROMPT:'0', GIT_OPTIONAL_LOCKS:'0'};
   for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR']) delete (env as NodeJS.ProcessEnv)[key];
-  const read = async (args:string[]) => (await git(resolveGitExecutable(), args, {
+  const read = async (args:string[]) => (await promisify(execFile)(resolveGitExecutable(), args, {
     cwd:root, env, timeout:Math.max(1,Math.floor(deadline-performance.now())),
     windowsHide:true, encoding:'buffer', maxBuffer:8*1024*1024,
   })).stdout;
@@ -135,9 +176,22 @@ async function gitIdentity(root:string, deadline:number) {
     visible: new Set(visible.toString('utf8').split('\0')) };
 }
 
-export async function scanInputs(root: string, checkpoint?:string): Promise<{digest:string|null;reason?:string}> {
-  const fail = (reason:string) => ({digest:null,reason});
-  const hash = createHash('sha256').update('workspace-inputs-v5');
+export async function scanInputs(root: string, checkpoint?:string, report?: (metrics: ScanMetrics) => void): Promise<{digest:string|null;reason?:string}> {
+  const start = performance.now();
+  const metrics: ScanMetrics = { elapsedMs:0, enumerationMs:0, files:0, metadataOnly:0,
+    cacheHits:0, bytesRead:0, directories:Object.create(null) };
+  const limit = budget('ICE_VERIFICATION_MAX_MIB', 256, 4096) * 1024 * 1024;
+  const fail = (reason:string) => { metrics.reason = reason; return {digest:null,reason}; };
+  const directory = (file:string) => {
+    const key = file.split(path.sep, 2)[0];
+    return metrics.directories[key] ??= { bytesRead:0, files:0, readMs:0 };
+  };
+  const reserve = (file:string, bytes:number) => {
+    if (bytes + metrics.bytesRead > limit) throw Error('byte limit');
+    metrics.bytesRead += bytes;
+    if (report) directory(file).bytesRead += bytes;
+  };
+  const hash = createHash('sha256').update('workspace-inputs-v6');
   const chunk = budget('ICE_VERIFICATION_CHUNK_KIB', 128, 1024) * 1024;
   const maxDependencies = budget('ICE_VERIFICATION_MAX_DEPENDENCIES', 8192, 65536);
   let dependencies = 0;
@@ -153,106 +207,120 @@ export async function scanInputs(root: string, checkpoint?:string): Promise<{dig
   }
   try {
     const base = await fs.realpath(root);
-    let gitRoot = false;
-    for (const dir of dirs) {
-      if (performance.now() > deadline) return fail('time limit');
-      const absolute = path.join(base,dir);
-      if (path.relative(absolute,await fs.realpath(absolute))) return fail('linked directory');
-      for (const item of await fs.readdir(absolute,{withFileTypes:true})) {
-        if (item.name === '.git') {
-          if (!dir) gitRoot = true;
-          continue;
-        }
-        const file = path.join(dir,item.name);
-        if (stateFiles.has(file)) continue;
-        if (item.isDirectory() && item.name === 'node_modules') {
-          files.push(file);
-          // A package can be replaced in-place without touching the root lockfile.
-          // Include installed manifests, including scoped and nested dependencies.
-          const packageDirs = [file];
-          for (const folder of packageDirs) {
-            if (performance.now() > deadline) return fail('time limit');
-            const children = await fs.readdir(path.join(base,folder),{withFileTypes:true});
-            const packages: string[] = [];
-            for (const child of children) {
-              if (child.name.startsWith('.')) continue;
-              const packagePath = path.join(folder,child.name);
-              if (child.isSymbolicLink()) return fail('linked dependency');
-              if (!child.isDirectory()) continue;
-              if (++dependencies > maxDependencies) return fail('dependency limit');
-              if (child.name.startsWith('@')) packageDirs.push(packagePath);
-              else packages.push(packagePath);
-            }
-            for (let i=0; i<packages.length; i+=32) {
-              if (performance.now() > deadline) return fail('time limit');
-              await Promise.all(packages.slice(i,i+32).map(async pkg => {
-                for (const leaf of ['package.json','node_modules']) {
-                  const relative = path.join(pkg,leaf);
-                  try {
-                    const stat = await fs.lstat(path.join(base,relative));
-                    if (leaf === 'package.json' && stat.isFile()) {
-                      files.push(relative, ...await dependencyEntries(base, pkg, relative, stat.size));
-                    }
-                    else if (leaf === 'node_modules' && stat.isDirectory()) packageDirs.push(relative);
-                    else throw Error('unsafe dependency metadata');
-                  } catch (err) {
-                    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-                  }
-                }
-              }));
-              if (dirs.length + files.length > maxEntries) return fail('entry limit');
-            }
-          }
-          // Detect in-place package manager changes without walking every dependency.
-          for (const manifest of ['.package-lock.json','.modules.yaml','.yarn-integrity']) {
-            const relative = path.join(file,manifest);
-            try {
-              if (!(await fs.lstat(path.join(base,relative))).isFile()) return fail('linked dependency metadata');
-              files.push(relative);
-            } catch (err) {
-              if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-            }
-          }
-        }
-        else if (item.isDirectory()) dirs.push(file);
-        else if (item.isFile()) files.push(file);
-        else return fail('link or special file');
-        if (dirs.length + files.length > maxEntries) return fail('entry limit');
-      }
-    }
+    const atRoot = await fs.readdir(base, {withFileTypes:true});
     let visible: Set<string> | undefined;
-    if (gitRoot) {
+    if (atRoot.some(item => item.name === '.git')) {
       try {
-        const gitState = await gitIdentity(base,deadline);
-        hash.update(gitState.revision);
-        visible = gitState.visible;
-      }
-      catch { return fail('Git revision or index unavailable'); }
+        const state = await gitIdentity(base, deadline);
+        hash.update(state.revision);
+        visible = state.visible;
+      } catch { return fail(performance.now() >= deadline ? 'time limit' : 'Git revision or index unavailable'); }
     }
-    files.sort();
-    let remaining = budget('ICE_VERIFICATION_MAX_MIB', 256, 4096) * 1024 * 1024;
-    for (let i = 0; i < files.length; i += 32) {
+    // Bound directory concurrency separately from package and file IO.
+    for (let offset = 0; offset < dirs.length;) {
       if (performance.now() > deadline) return fail('time limit');
-      const names = files.slice(i,i+32);
+      const batch = dirs.slice(offset, offset + 32);
+      offset += batch.length;
+      const pages = await Promise.all(batch.map(async dir => {
+        const absolute = path.join(base, dir);
+        if (!dir) return atRoot;
+        if (path.relative(absolute, await fs.realpath(absolute))) throw Error('linked directory');
+        return fs.readdir(absolute, {withFileTypes:true});
+      }));
+      for (const [index, dir] of batch.entries()) {
+        for (const item of pages[index]) {
+          if (item.name === '.git') continue;
+          const file = path.join(dir,item.name);
+          if (stateFiles.has(file)) continue;
+          if (item.isDirectory() && item.name === 'node_modules'
+              && !(visible && packagedOutput(file.split(path.sep).join('/')))) {
+            files.push(file);
+            // A package can be replaced in-place without touching the root lockfile.
+            // Include installed manifests, including scoped and nested dependencies.
+            const packageDirs = [file];
+            for (const folder of packageDirs) {
+              if (performance.now() > deadline) return fail('time limit');
+              const children = await fs.readdir(path.join(base,folder),{withFileTypes:true});
+              const packages: string[] = [];
+              for (const child of children) {
+                if (child.name.startsWith('.')) continue;
+                const packagePath = path.join(folder,child.name);
+                if (child.isSymbolicLink()) return fail('linked dependency');
+                if (!child.isDirectory()) continue;
+                if (++dependencies > maxDependencies) return fail('dependency limit');
+                if (child.name.startsWith('@')) packageDirs.push(packagePath);
+                else packages.push(packagePath);
+              }
+              for (let i=0; i<packages.length; i+=32) {
+                if (performance.now() > deadline) return fail('time limit');
+                await Promise.all(packages.slice(i,i+32).map(async pkg => {
+                  for (const leaf of ['package.json','node_modules']) {
+                    const relative = path.join(pkg,leaf);
+                    try {
+                      if (leaf === 'package.json') {
+                        files.push(relative, ...await dependencyEntries(base, pkg, relative, reserve));
+                      }
+                      else if ((await fs.lstat(path.join(base,relative))).isDirectory()) packageDirs.push(relative);
+                      else throw Error('unsafe dependency metadata');
+                    } catch (err) {
+                      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+                    }
+                  }
+                }));
+                if (dirs.length + files.length > maxEntries) return fail('entry limit');
+              }
+            }
+            // Detect in-place package manager changes without walking every dependency.
+            for (const manifest of ['.package-lock.json','.modules.yaml','.yarn-integrity']) {
+              const relative = path.join(file,manifest);
+              try {
+                if (!(await fs.lstat(path.join(base,relative))).isFile()) return fail('linked dependency metadata');
+                files.push(relative);
+              } catch (err) {
+                if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+              }
+            }
+          }
+          else if (item.isDirectory()) dirs.push(file);
+          else if (item.isFile()) files.push(file);
+          else return fail('link or special file');
+          if (dirs.length + files.length > maxEntries) return fail('entry limit');
+        }
+      }
+    }
+    metrics.enumerationMs = Math.round(performance.now() - start);
+    files.sort();
+    metrics.files = files.length;
+    for (let i = 0; i < files.length; i += 64) {
+      if (performance.now() > deadline) return fail('time limit');
+      const names = files.slice(i,i+64);
       const stats = await Promise.all(names.map(n => fs.lstat(path.join(base,n),{bigint:true})));
       // Only known, Git-ignored build outputs use full stat identity instead
       // of reading bytes. Local configuration and other ignored inputs are hashed.
-      const generated = names.map(n => {
-        const key = n.split(path.sep).join('/');
-        return !!visible && !visible.has(key) && !/(^|\/)node_modules\//.test(key) && (
-          /(^|\/)(dist|server-bundle|coverage|\.next)\//.test(key) ||
-          /(^|\/)(releases?|\.cache)\/.*\.(exe|dll|dmg|zip|msi|asar|pak|deb|rpm|AppImage)$/i.test(key));
+      const generated = names.map(name => isGenerated(name.split(path.sep).join('/'), visible));
+      stats.forEach((stat,j) => {
+        if (report) directory(names[j]).files++;
+        if (generated[j] || !stat.isFile()) metrics.metadataOnly++;
+        else if (memo.get(path.join(base,names[j]))?.identity === signature(stat)) metrics.cacheHits++;
+        else reserve(names[j], Number(stat.size));
       });
-      stats.forEach((s,j) => {
-        if (!generated[j] && s.isFile()) remaining -= Number(s.size);
-      });
-      if (remaining < 0) return fail('byte limit');
-      const rows = await Promise.all(names.map((name,j) => fileRow(base,name,stats[j],generated[j],deadline,chunk)));
+      const rows = await Promise.all(names.map(async (name,j) => {
+        const at = report ? performance.now() : 0;
+        const row = await fileRow(base,name,stats[j],generated[j],deadline,chunk);
+        if (report) directory(name).readMs += Math.round(performance.now() - at);
+        return row;
+      }));
       hash.update(JSON.stringify(rows));
     }
     if (performance.now() > deadline) return fail('time limit');
     return {digest:hash.digest('hex')};
-  } catch { return fail(performance.now() > deadline ? 'time limit' : 'unreadable or unstable input'); }
+  } catch (error) {
+    if (error instanceof Error && ['byte limit','linked directory','linked dependency entry','unsafe dependency metadata'].includes(error.message)) return fail(error.message);
+    return fail(performance.now() > deadline ? 'time limit' : 'unreadable or unstable input');
+  } finally {
+    metrics.elapsedMs = Math.round(performance.now() - start);
+    report?.(metrics);
+  }
 }
 
 export async function inputDigest(root:string, checkpoint?:string) {

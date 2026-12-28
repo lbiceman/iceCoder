@@ -13,6 +13,7 @@
     "dist:mac": "npm run icons:generate && npm run build && electron-builder --mac dmg",
     "dist:linux": "npm run icons:generate && npm run build && electron-builder --linux AppImage deb",
     "smoke:server-bundle": "node scripts/smoke-server-bundle.mjs",
+    "smoke:window-chrome": "electron scripts/smoke-window-chrome.cjs --disable-gpu --in-process-gpu",
     "rebuild:server-native": "node scripts/rebuild-server-native.cjs"
   },
   "devDependencies": {
@@ -69,6 +70,9 @@
     },
     "nsis": {
       "oneClick": false,
+      "perMachine": false,
+      "selectPerMachineByDefault": false,
+      "allowElevation": false,
       "allowToChangeInstallationDirectory": true,
       "shortcutName": "iceCoder",
       "installerIcon": "assets/icon.ico",
