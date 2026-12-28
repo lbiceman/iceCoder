@@ -24,6 +24,14 @@ function feed(events: Array<{ event: string; data: unknown }>) {
 }
 
 describe('parseSseBlock', () => {
+  it('does not hand an interrupted or malformed tool block to the executor', () => {
+    const start = {event:'content_block_start',data:{index:1,content_block:{type:'tool_use',id:'a',name:'grep',input:{}}}};
+    const stop = {event:'message_delta',data:{delta:{stop_reason:'tool_use'}}};
+    const part = {event:'content_block_delta',data:{index:1,delta:{type:'input_json_delta',partial_json:'{"path":'}}};
+    expect(() => feed([start])).toThrow(/Incomplete/);
+    expect(() => feed([start, part, stop])).toThrow(/Incomplete/);
+    expect(() => feed([start, start, stop])).toThrow(/Incomplete/);
+  });
   it('joins multi-line data and ignores comments', () => {
     const frame = parseSseBlock('event: ping\n: keep-alive\ndata: {"ok":\ndata: true}\n');
     expect(frame).toEqual({ event: 'ping', data: '{"ok":\ntrue}' });

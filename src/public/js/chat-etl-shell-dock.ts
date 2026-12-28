@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 执行透明层（ETL）底部 — 当前会话运行中的后台 shell 任务。

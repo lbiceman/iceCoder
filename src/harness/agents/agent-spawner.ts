@@ -168,6 +168,7 @@ const FORWARDED_EVENT_TYPES = new Set<HarnessStepEvent['type']>([
 
 interface AgentRun extends TrackedAgent {
   board: TeamBoard;
+  exploration?: { key: string; executor: ToolExecutor; signal?: AbortSignal; result?: Promise<ToolResult> };
   resumedFrom?: string;
   handoff?: string;
   undelivered?: TeamNote[];
@@ -232,6 +233,7 @@ export class AgentSpawner {
   private readonly backgroundHub: AgentBackgroundHub;
   private readonly parentAbort = new AbortController();
   private spawnedThisRun = 0;
+  private parentTurn = 0;
   private readonly tracking: AgentToolTracking;
 
   private readonly reports: AgentReports;
@@ -285,6 +287,7 @@ export class AgentSpawner {
   /** 每次主 Harness run 开始时调用：重置本轮派发计数。 */
   beginParentRun(): void {
     this.spawnedThisRun = 0;
+    this.parentTurn++;
   }
 
   rebind(options: AgentSpawnerOptions): void {
@@ -500,6 +503,24 @@ export class AgentSpawner {
         report:prior.report?.slice(-2400),files:prior.filesChanged?.slice(0,24),retainedWorktree:prior.worktreeRoot,
         unread:prior.undelivered?.slice(0,4)}).slice(0,10000);
     }
+    // Share only concurrent, identical exploration in the same parent turn.
+    // Reviews may intentionally seek independent opinions. Never cache a completed report.
+    const exploration: AgentRun['exploration'] = type.name === 'explore' && !resumedFrom ? {
+      key: JSON.stringify([this.parentTurn, this.tracking.revision, parent.workspaceRoot, parent.lockedWorkspaceRoot,
+        parent.referenceReads, parsed.input.runInBackground, parsed.input.prompt]),
+      executor: parent.toolExecutor, signal: parent.signal,
+    } : undefined;
+    if (exploration) {
+      const active = [...this.runs.values()].find(run => run.exploration?.key === exploration.key
+        && run.options === this.options && run.exploration.executor === exploration.executor
+        && run.exploration.signal === exploration.signal && !run.controller.signal.aborted);
+      if (active) {
+        const shared = await active.exploration?.result;
+        if (shared && !shared.success) return shared;
+        return { success: true, output: '[Agent ' + active.agentId + '] Identical exploration shared. '
+          + (active.background ? 'Use check_agent for its report.' : 'See the report for task ' + active.parentToolCallId + '.') };
+      }
+    }
     if (this.spawnedThisRun >= this.maxPerRun) {
       return {
         success: false,
@@ -513,7 +534,7 @@ export class AgentSpawner {
     const now = this.now();
     const agentId = createAgentId();
     const run: AgentRun = {
-      board: this.teamFor(parent.workspaceRoot), resumedFrom, handoff,
+      board: this.teamFor(parent.workspaceRoot), resumedFrom, handoff, exploration,
       options: this.options,
       agentId,
       type,
@@ -638,7 +659,11 @@ export class AgentSpawner {
       }
     };
 
-    if (!run.background) return settle();
+    if (!run.background) {
+      const result = settle();
+      if (exploration) exploration.result = result;
+      return result;
+    }
 
     // 后台：立即返回，允许主 Agent 继续；结果稍后进注册表。
     await initialSave;

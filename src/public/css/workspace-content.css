@@ -129,5 +129,5 @@
   .workspace-bar { flex-wrap: wrap; }
 }
 @media (pointer: coarse) {
-  .workspace-quick input, .workspace-search { font-size: 16px; }
+  .workspace-quick input, .workspace-search, .workspace-link-filter { font-size: 16px; }
 }

@@ -216,6 +216,8 @@ export class ConsolidationLock {
  */
 /** onLoopEnd 入队时冻结的提取上下文（避免下一 Turn 覆盖 trigger / 游标） */
 export interface ExtractionQueueContext {
+  revisionTargets?: import('./types.js').MemoryHeader[];
+  repeatedStatement?: boolean;
   epoch?: number;
   workspaceRoot?: string;
   messages: any[];

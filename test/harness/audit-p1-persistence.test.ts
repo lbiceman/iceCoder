@@ -332,7 +332,7 @@ describe('#28 lastCompletedStep / nextSuggestedStep 持久化往返', () => {
 
 describe('#29 checkpoint 文件锁：PID 存活检测与心跳', () => {
   it('持有进程已退出的锁立即回收，不必等 30s 过期', async () => {
-    const child = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore' });
+    const child = spawnSync(process.execPath, ['-e', ''], { stdio: 'ignore', windowsHide: true });
     expect(child.pid).toBeGreaterThan(0);
     const store = new ProjectCheckpointStore({ sessionDir: tmp, sessionId: 's-dead-lock' });
     await fs.writeFile(store.lockPath, JSON.stringify({ pid: child.pid, acquiredAt: Date.now() }), 'utf-8');

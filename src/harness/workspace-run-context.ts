@@ -58,8 +58,8 @@ export async function resolveWorkspaceToolContext(
     toolSystem.registry.register(createRememberProjectTool(effectiveWorkspaceRoot, params.sessionId));
   }
   const catalog = await discoverSkills(effectiveWorkspaceRoot);
-  for (const tool of catalog.tools(params.userMessage)) toolSystem.registry.register(tool);
   const skillContext = await catalog.explicitContext(params.userMessage);
+  for (const tool of catalog.tools(params.userMessage)) toolSystem.registry.register(tool);
 
   for (const tool of await collectSessionProvidedTools({ sessionId: params.sessionId })) {
     toolSystem.registry.register(tool);

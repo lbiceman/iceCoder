@@ -102,6 +102,15 @@ export function normalizeToolArguments(
   return applyCommonParameterAliases(args);
 }
 
+/** A failed provider JSON parse must not become an unfiltered MCP call.
+ * Servers may legitimately declare a raw parameter of their own. */
+export function invalidMcpArguments(args: Record<string, unknown>, schema: Record<string, unknown>): boolean {
+  const required = schema.required;
+  if (Array.isArray(required) && required.some(k => typeof k === 'string' && !Object.hasOwn(args, k))) return true;
+  return typeof args.raw === 'string' && Object.keys(args).length === 1 &&
+    !Object.hasOwn(schema.properties ?? {}, 'raw') && /^\s*(?:\[|\{)/u.test(args.raw);
+}
+
 /** 参数仍为未展开的单字段字符串包裹（含 salvage 失败后的 raw 兜底）。 */
 export function isUnexpandedStringWrapper(args: Record<string, unknown>): boolean {
   if (args[SALVAGE_TRUNCATED_KEY] === true) return false;

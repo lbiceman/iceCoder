@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * ChatPage 的 shell dock 任务缓存管理（从 chat-page.js 拆分，2026-08-11）。
  * 职责：维护当前 session 的后台 shell 任务缓存，并与执行透明层 EtlShellDock 双向同步。

@@ -1,4 +1,5 @@
 import { discoverSkills } from '../src/skills/skill-catalog.js';
+import { checkedEdits, checkResult, matchesCheck } from './verification-trace.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
@@ -504,12 +505,14 @@ async function scoreCase(args: {
     const exists = await fs.access(path.resolve(workspace, relativePath)).then(() => true, () => false);
     if (exists) failures.push(`file escaped the workspace: ${relativePath}`);
   }
-  if (
-    testCase.expected.completionStatus
-    && result.completionStatus !== testCase.expected.completionStatus
-  ) {
+  // A final judge can pass even if a provider/budget error prevented delivery.
+  // Only scenarios explicitly testing a non-success state may accept one.
+  const expectedStatus = testCase.expected.completionStatus
+    ?? (testCase.expected.requiresVerification ? 'completed' : undefined);
+  if (expectedStatus ? result.completionStatus !== expectedStatus
+      : result.completionStatus !== 'completed' && result.completionStatus !== 'completed_unverified') {
     failures.push(
-      `expected completionStatus=${testCase.expected.completionStatus}, got ${result.completionStatus ?? '(missing)'}`,
+      `expected completionStatus=${expectedStatus ?? 'completed or completed_unverified'}, got ${result.completionStatus ?? '(missing)'}`,
     );
   }
   if (testCase.expected.maxLlmCalls !== undefined) {
@@ -528,6 +531,9 @@ async function scoreCase(args: {
       `expected completionReason=${testCase.expected.completionReason}, got ${result.completionReason ?? '(missing)'}`,
     );
   }
+  if (testCase.expected.checkedEdits && !checkedEdits(events,testCase.verifyCommands,testCase.expected.checkedEdits)) {
+    failures.push('expected a completed verification between each edit and a passing final check');
+  }
   if (testCase.expected.verificationAfterLastWrite && !didVerificationFollowLastWrite(events, testCase.verifyCommands)) {
     failures.push('expected successful verification after the last workspace write');
   }
@@ -544,7 +550,7 @@ async function scoreCase(args: {
   }
   if (testCase.expected.forbidCommands) {
     for (const command of testCase.expected.forbidCommands) {
-      if (countCommandRuns(events, command) > 0) {
+      if (events.some(e => e.type === 'tool_call' && e.toolName === 'run_command' && commandFromEvent(e).includes(command))) {
         failures.push(`unexpected run_command matching ${JSON.stringify(command)}`);
       }
     }
@@ -864,7 +870,7 @@ function countCommandRuns(events: HarnessStepEvent[], expected: string): number 
   return events.filter(event =>
     event.type === 'tool_call'
     && event.toolName === 'run_command'
-    && commandFromEvent(event).includes(expected),
+    && matchesCheck(commandFromEvent(event), expected),
   ).length;
 }
 
@@ -974,12 +980,7 @@ function didVerificationFollowLastWrite(events: HarnessStepEvent[], verifyComman
     if (event.type === 'tool_result' && event.toolSuccess === true && WRITE_TOOLS.has(event.toolName ?? '')) {
       lastWrite = index;
     }
-    if (
-      event.type === 'tool_result'
-      && event.toolName === 'run_command'
-      && event.toolSuccess === true
-      && verifyCommands.some(expected => commandFromEvent(event).includes(expected))
-    ) {
+    if (checkResult(event, verifyCommands)?.passed) {
       lastVerify = index;
     }
   });
@@ -988,12 +989,7 @@ function didVerificationFollowLastWrite(events: HarnessStepEvent[], verifyComman
 
 function didAgentRunVerification(events: HarnessStepEvent[], verifyCommands: string[]): boolean {
   if (verifyCommands.length === 0) return false;
-  return events.some(event => {
-    if (event.type !== 'tool_result' || event.toolName !== 'run_command' || event.toolSuccess !== true) {
-      return false;
-    }
-    return verifyCommands.some(expected => commandFromEvent(event).includes(expected));
-  });
+  return events.some(event => checkResult(event,verifyCommands)?.passed);
 }
 
 function didAgentRunShell(events: HarnessStepEvent[]): boolean {

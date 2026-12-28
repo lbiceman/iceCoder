@@ -5,6 +5,8 @@ import type { UnifiedMessage } from '../llm/types.js';
 import { isMemoryPrompt, parseMemoryPrompt, memoryPromptBudget } from './memory-prompt-budget.js';
 import { buildStructuredMemoryItems, fitMemoryPrompt } from './memory-recall-view.js';
 import type { HarnessStepEvent } from './types.js';
+import { relatedTopics, topicScore } from '../memory/file-memory/memory-topic.js';
+import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
 
 export interface RequestMemory {
   query: string;
@@ -21,12 +23,32 @@ export async function projectMemory(
 ): Promise<RequestMemory> {
   const message = view.find(isMemoryPrompt);
   const match = typeof message?.content === 'string' ? parseMemoryPrompt(message.content) : undefined;
-  const items = match?.items ?? [];
+  // The retrieved prompt may predate an edit, retirement or workspace change.
+  // Verify the source generation again at the final projection boundary.
+  const current = new Map(rows.map(row => [row.filename,row]));
+  const topics = relatedTopics(query);
+  const overview = isMemoryLookupOnly(query) || /项目(?:规则|约定|规范)|\bproject (?:rules|conventions)\b/i.test(query);
+  const relevant = (row: MemoryHeader) => row.level === 'hard_rule' || overview || topicScore(topics, row) > 0 ||
+    row.tags?.some(tag => topics.has(tag.replace(/^[^:]+:/,'').toLowerCase()));
+  const items = (match?.items ?? []).filter(item => {
+    const row = current.get(item.filename);
+    if (!row || row.mtimeMs !== item.mtimeMs) return false;
+    // Semantic selections have already passed the contextual relevance gate.
+    return !match?.method.includes('pre-LLM') || relevant(row);
+  });
   const matched = new Set(items.map(item => item.filename));
-  const explicit = rows.filter(row => !matched.has(row.filename)
-    && row.type === 'project' && row.evidenceStrength === 'explicit'
+  const explicit = rows.filter(row => !matched.has(row.filename) && row.evidenceStrength === 'explicit'
     && getMemoryDecayStatus(row) !== 'expired'
-    && /^ws-[a-f0-9]{20}--/.test(row.filename)).slice(0, 12);
+    && (row.level === 'hard_rule' || (row.type === 'project' &&
+      /^ws-[a-f0-9]{20}--/.test(row.filename) && relevant(row))))
+    .sort((a,b) => Number(b.level === 'hard_rule') - Number(a.level === 'hard_rule')
+      || topicScore(topics,b) - topicScore(topics,a)).slice(0, 12);
+  // A short but distinctive subject can be the only overlap in a casual question.
+  if (!items.length && !explicit.length && topics.size) {
+    const best = rows.filter(r => r.type === 'user' && getMemoryDecayStatus(r) === 'fresh')
+      .map(row => ({row, score:topicScore(topics,row)})).sort((a,b)=>b.score-a.score)[0];
+    if (best && best.score >= 3) explicit.push(best.row);
+  }
   const pinned = await buildStructuredMemoryItems(explicit, []);
   const method = match?.method ?? 'workspace';
   const { prompt } = fitMemoryPrompt([...items, ...pinned], method, memoryPromptBudget(window));

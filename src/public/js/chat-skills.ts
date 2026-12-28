@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 技能选择（# 触发）：选中技能显示在输入框上方 chip 栏，下方 textarea 仅输入提示词。
@@ -304,7 +303,7 @@ export const ChatSkills = (() => {
     clearInput(inputEl);
   }
 
-  function applySelection(index, inputEl) {
+  function applySelection(index, inputEl = null) {
     if (index < 0 || index >= skillFiltered.length) return null;
     const item = skillFiltered[index];
     const skill = allSkills.find((s) =>  s.filename === item.key);
@@ -430,7 +429,7 @@ export const ChatSkills = (() => {
     }
   }
 
-  function fetchSkills(cb) {
+  function fetchSkills(cb = null) {
     const session = activeSession();
     const version = ++fetchVersion;
     fetch('/api/skills?sessionId=' + encodeURIComponent(session))
@@ -451,7 +450,7 @@ export const ChatSkills = (() => {
       .catch(() => { if (typeof cb === 'function') cb([]); });
   }
 
-  function refreshSkills(cb) {
+  function refreshSkills(cb = null) {
     skillsLoaded = false;
     fetchSkills(cb);
   }

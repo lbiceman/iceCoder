@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 统一下拉浮层。
@@ -76,7 +75,7 @@ export const ChatDropdown = (() => {
     c.addEventListener('mousemove', (e) => {
       if (acceptPointerHover) return;
       setKeyboardNav(false);
-      const item = e.target && e.target.closest ? e.target.closest('.cmd-item') : null;
+      const item = e.target instanceof Element ? e.target.closest('.cmd-item') : null;
       if (!item || !c.contains(item) || item.classList.contains('is-separator')) return;
       const idx = parseInt(item.getAttribute('data-index'), 10);
       if (isNaN(idx)) return;
@@ -86,7 +85,7 @@ export const ChatDropdown = (() => {
       }
     });
     c.addEventListener('click', (e) => {
-      const item = e.target.closest('.cmd-item');
+      const item = e.target instanceof Element ? e.target.closest('.cmd-item') : null;
       if (!item || item.classList.contains('is-separator')) return;
       e.preventDefault();
       e.stopPropagation();
@@ -162,9 +161,9 @@ export const ChatDropdown = (() => {
     if (!elContainer) return;
     const items = elContainer.querySelectorAll('.cmd-item:not(.is-separator)');
     for (let i = 0; i < items.length; i++) {
-      items[i].addEventListener('mouseenter', function () {
+      items[i].addEventListener('mouseenter', () => {
         if (!acceptPointerHover) return;
-        const idx = parseInt(this.getAttribute('data-index'), 10);
+        const idx = parseInt(items[i].getAttribute('data-index'), 10);
         if (isNaN(idx)) return;
         setHighlightedIndex(idx);
         if (typeof current.onHighlight === 'function') {

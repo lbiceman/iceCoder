@@ -51,7 +51,7 @@ import { RuntimeTelemetry, SUB_AGENT_TELEMETRY_LIMITS } from './runtime-telemetr
 import { CheckpointEngine } from './checkpoint-engine.js';
 import { emitLightweightSnapshotBoundary } from './checkpoint-snapshot.js';
 import { ensureTaskTool, stripTaskTool } from './agents/task-tool.js';
-import { shouldDeferMcp, McpDiscoveryExecutor } from '../mcp/tool-discovery.js';
+import { shouldDeferMcp, McpDiscoveryExecutor, scopeMcpCatalog } from '../mcp/tool-discovery.js';
 import { AgentAwareToolExecutor } from './agents/agent-tool-executors.js';
 import { WriteLeaseRegistry } from '../core/workspace-coordinator.js';
 import { runWithParentLeases, withParentTurnLeases } from './agents/parent-write.js';
@@ -361,20 +361,18 @@ export class Harness {
           onStep?.({
             type: 'context_usage',
             iteration: prep.round,
-            totalTokenUsage: buildTotalTokenUsageWithContext(prep.normalizedMsgs, state.tools, {
+            totalTokenUsage: buildTotalTokenUsageWithContext(prep.normalizedMsgs, prep.requestTools, {
               lastInputTokens: phases.llm.loopController.getLiveApiPromptTokens(),
               lastOutputTokens: phases.llm.loopController.getState().lastOutputTokens,
             }),
           });
         }, prep.round);
 
-        const toolsForLlm = state.tools;
-
         const llm = await callHarnessLlm(phases.llm, {
           state,
           normalizedMsgs: prep.normalizedMsgs,
           maxTokens: prep.maxTokens,
-          currentTools: toolsForLlm,
+          currentTools: prep.requestTools,
           round: prep.round,
           chatFn,
           streamFn,
@@ -407,7 +405,7 @@ export class Harness {
         const { response: rawResponse, llmRoundLog, tokenUsage } = llm;
         const response = timeSync(
           'post_salvage',
-          () => resolveSalvagedLlmResponse(rawResponse, new Set(toolsForLlm.map(t => t.name))),
+          () => resolveSalvagedLlmResponse(rawResponse, new Set(prep.requestTools.map(t => t.name))),
           prep.round,
         );
         if (response.toolCalls?.length && !rawResponse.toolCalls?.length) {
@@ -604,6 +602,12 @@ export class Harness {
 
     const resumePersistedTask = projectCheckpoint != null
       && !isFreshQueryMessage(userMessage, projectCheckpoint.execution.taskState.goal);
+    // A resume note describes one snapshot. Do not carry its old obligations
+    // into another task, workspace or a later turn after completion.
+    if (loadedCheckpoint && (!resumePersistedTask || !activeCheckpoint) && existingMessages?.length) {
+      const history = stripResumeCheckpointMessages(messages.slice(0,-1));
+      messages.splice(0, messages.length - 1, ...history);
+    }
     if (currentRequest?.role === 'user' && (rootChanged || (projectCheckpoint && !resumePersistedTask))) {
       currentRequest.taskBoundary = true;
     }
@@ -679,12 +683,6 @@ export class Harness {
       contextEmergencyCompactCount: 0,
     };
 
-    if (shouldDeferMcp(tools, this.config.loop.maxContextTokens)) {
-      phases.tools.toolExecutor = new McpDiscoveryExecutor(phases.tools.toolExecutor, tools, next => {
-        state.tools = next;
-      }, this.config.loop.maxContextTokens);
-    }
-
     if (this.checkpointEngine) {
       try {
         await this.checkpointEngine.loadV2();
@@ -748,8 +746,12 @@ export class Harness {
       const continuity = await inspectContinuity(projectCheckpoint, messages);
       recoveryNote = continuity.note;
       state.interruptedEffects = continuity.interrupted;
-      state.interruptedTargets = continuity.unchecked;
+      // Absence at restore is evidence about the failed write, not proof of delivery.
+      // A later repair must be checked on the actual target, even after compaction.
+      state.interruptedTargets = [...continuity.unchecked, ...continuity.missing];
+      state.taskState.noteVerificationPaths(state.interruptedTargets);
       if (continuity.invalidate) {
+        phases.noTools.team?.requireReview();
         state.verificationState = createVerificationRuntimeState();
         syncVerificationWorkspaceMutation(state.verificationState, state.taskState);
         state.restoredCompletionConditions = [];
@@ -777,6 +779,14 @@ export class Harness {
       });
     }
 
+    if (!activeCheckpoint && recoveryNote) {
+      // A completed checkpoint can lose verification freshness between turns.
+      // Surface the new evidence without restoring an obsolete task summary.
+      state.activeCheckpointResumeSummary = {
+        role:'user', content:'<resume-checkpoint>\n' + recoveryNote + '\n</resume-checkpoint>', preserveOnCompaction:true,
+      };
+      messages.push(state.activeCheckpointResumeSummary);
+    }
     if (activeCheckpoint && resumePersistedTask) {
       const resumeSummary = this.checkpointManager!.buildResumeMessage(activeCheckpoint);
       if (recoveryNote && typeof resumeSummary.content === 'string') {
@@ -824,9 +834,16 @@ export class Harness {
     }
 
     // Resolve after notes and both checkpoint formats have finalized the active goal.
+    state.tools = scopeMcpCatalog(tools, userMessage, state.sessionGoalAnchor);
+    if (shouldDeferMcp(tools, this.config.loop.maxContextTokens) && state.tools.some(t => t.name.startsWith('mcp_'))) {
+      phases.tools.toolExecutor = new McpDiscoveryExecutor(phases.tools.toolExecutor, state.tools, next => {
+        state.tools = next;
+      }, this.config.loop.maxContextTokens);
+    }
     state.verificationPlanResolution = await resolveVerificationPlan({
       goal: state.sessionGoalAnchor || sessionGoalAnchor,
       workspaceRoot,
+      changedFiles: state.taskState.verificationTargets(),
       onWarning: warning => console.debug(
         `[harness] verification plan ${warning.kind} (${warning.source}):`, warning.message,
       ),

@@ -147,6 +147,7 @@ describe('workspace browse API', () => {
     vi.resetModules();
     const { createWorkspaceBrowseRouter } = await import('../../src/web/routes/workspace-browse.js');
     const app = express();
+    app.use(express.json());
     app.use('/api/workspace', createWorkspaceBrowseRouter());
     server = createServer(app);
     await new Promise<void>((resolve) => server.listen(0, resolve));
@@ -162,6 +163,24 @@ describe('workspace browse API', () => {
     if (prevDefaultWorkDir === undefined) delete process.env.ICE_DEFAULT_WORK_DIR;
     else process.env.ICE_DEFAULT_WORK_DIR = prevDefaultWorkDir;
   });
+
+  it('limits symbol navigation to local clients and returns clickable project locations', async () => {
+    await fs.writeFile(path.join(tempDir, 'math.ts'), 'export function sum() { return 2; }');
+    await fs.writeFile(path.join(tempDir, 'bill.ts'), "import {sum} from './math';\nexport function invoice(){ return sum(); }");
+    const query = (action: string, origin = new URL(baseUrl).origin) => fetch(new URL('relations', baseUrl), {
+      method: 'POST', headers: { origin, 'Content-Type': 'application/json', 'X-Ice-Workspace': '1' },
+      body: JSON.stringify({sessionId:'default', path:'math.ts', line:1, column:17, action}),
+    });
+    try {
+      expect((await query('references', 'https://example.com')).status).toBe(403);
+      expect((await query('diagnostics')).status).toBe(400);
+      expect(await (await query('callers')).json()).toMatchObject({
+        locations: [{path:'bill.ts', line:2, column:17, label:'invoice'}], total:1,
+      });
+    } finally {
+      (await import('../../src/tools/builtin/code-intelligence.js')).closeLanguageServices();
+    }
+  }, 30000);
 
   it('GET /browse lists cwd when no dir param', async () => {
     const res = await fetch(`${baseUrl}?sessionId=default`);

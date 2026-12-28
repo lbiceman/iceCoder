@@ -27,7 +27,7 @@ export function shouldDeferMcp(tools: readonly (string | ToolDefinition)[], cont
 
 const searchTool: ToolDefinition = {
   name: MCP_SEARCH_NAME,
-  description: 'Find MCP tools by purpose or exact name. Optionally restrict to one server or browse it without a query. Only availableNextRound entries are newly activated. Repeat the same search with nextOffset for more.',
+  description: 'Find MCP tools by purpose or exact name. Use one search per intent, with alternatives for synonyms. Only availableNextRound entries are newly activated, best match first. Try the best suitable tool once. If its result answers the request, respond directly. Refine only for missing evidence. Use nextOffset for more or browse a server without a query.',
   parameters: {
     type: 'object', properties: {
       query: { type: 'string', description: 'Purpose, keywords or exact tool name. Include the action and object.' },
@@ -40,6 +40,18 @@ const searchTool: ToolDefinition = {
 };
 
 const failure = (error: string): ToolResult => ({success: false, output: '', error});
+
+/** Narrow the run's catalog before exact-name lookup, server browsing or
+ * model-generated synonyms. An inferred question alone is not a global ban. */
+export function scopeMcpCatalog(tools: ToolDefinition[], request: string, goal?: string) {
+  const catalog = tools.filter(t => t.name.startsWith('mcp_'));
+  if (!catalog.length) return tools;
+  const intent = [request, ...(goal && goal !== request ? [goal] : [])]
+    .map(text => parseQuery(text.slice(0, 4096))).find(query => query.readOnly);
+  if (!intent) return tools;
+  const keep = createCapabilityIndex(catalog, catalogFields).retentionFilter(intent);
+  return tools.filter(t => !t.name.startsWith('mcp_') || keep(t));
+}
 
 /** A read-only lookup, shared by the settings preview and the run-local executor. */
 export function createMcpSearch(catalog: ToolDefinition[]) {

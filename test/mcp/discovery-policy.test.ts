@@ -84,6 +84,21 @@ it('indexes schemas only when a purpose is searched and reuses the same snapshot
   expect(fields).toHaveBeenCalledTimes(1);
 });
 
+it('finds unfamiliar operations through local schema variants without indexing unused definitions', () => {
+  const item = tool('mcp_local_q1','Find records');
+  Object.assign(item.parameters, {
+    properties:{ filters:{ items:{ anyOf:[{type:'null'},{$ref:'#/$defs/part~1id'}] } } },
+    $defs:{
+      'part/id': { allOf:[{ properties:{ detector:{description:'光谱校准系数',default:'privatefield'} } },
+        {$ref:'#/$defs/part~1id'}] },
+      unused: {description:'unrelatedfield'},
+    },
+  });
+  const search = createMcpSearch([tool('mcp_local_q0','Find records'),item]);
+  expect(search('光谱校准系数','').ranked[0]).toBe(item);
+  for (const term of ['privatefield','unrelatedfield']) expect(search(term,'').ranked).toEqual([]);
+});
+
 it('uses schema hints without indexing arbitrary examples and defaults', async () => {
   const {search} = setup([
     tool('mcp_acme_q1','Find records', {range: {properties:{warehouseZone: {description:'装卸区域'}}}}),

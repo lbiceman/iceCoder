@@ -1,7 +1,6 @@
-// @ts-nocheck
 /**
  * 方案 B — 从 structured messages 构建工具 diff 展示索引，供历史重绘使用。
- * diff 提取语义与 src/web/tool-display-extract.ts 一致（经 DiffViewer.extractUnifiedDiff）。
+ * diff 提取语义与 src/web/tool-display-extract.ts 一致（经 window.DiffViewer.extractUnifiedDiff）。
  */
 
 /* exported ToolDisplayHistory */
@@ -31,8 +30,8 @@ export const ToolDisplayHistory = (() => {
   }
 
   function extractUnifiedDiffFromOutput(text) {
-    if (window.DiffViewer && typeof DiffViewer.extractUnifiedDiff === 'function') {
-      return DiffViewer.extractUnifiedDiff(text);
+    if (window.DiffViewer && typeof window.DiffViewer.extractUnifiedDiff === 'function') {
+      return window.DiffViewer.extractUnifiedDiff(text);
     }
     return null;
   }
@@ -387,8 +386,8 @@ export const ToolDisplayHistory = (() => {
   }
 
   function renderDiffElement(diffSource) {
-    if (!diffSource || !window.DiffViewer || typeof DiffViewer.renderFromText !== 'function') return null;
-    return DiffViewer.renderFromText(diffSource, { compact: true });
+    if (!diffSource || !window.DiffViewer || typeof window.DiffViewer.renderFromText !== 'function') return null;
+    return window.DiffViewer.renderFromText(diffSource, { compact: true });
   }
 
   return {

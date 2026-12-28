@@ -169,6 +169,14 @@ describe('buildIndex — 过滤和分割', () => {
     expect(facts.length).toBeGreaterThan(1);
   });
 
+  it.each([200,201,350])('preserves technical identifiers in a %i character paragraph', async length => {
+    const tokens = ['.nova','app.toml','v1.3.9','docs.example.org','lib/convert.rs','`echo a; echo b`'];
+    const text = ('优先使用 ' + tokens.join('，') + '。相关文档说明。').padEnd(length, '测');
+    const header = makeHeader({filePath:'/mem/paths.md'});
+    const facts = await index.buildIndex([header], new Map([[header.filePath,text]]));
+    for (const token of tokens) expect(facts.some(f => f.factText.includes(token))).toBe(true);
+  });
+
   it('分割后仍然过滤短片段', async () => {
     // 句号分割后 "好。" 只有 2 字符，应被过滤
     const longLine = 'A'.repeat(150) + '。好。' + 'B'.repeat(50) + '这是一段有意义的内容。';

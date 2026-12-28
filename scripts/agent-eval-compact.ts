@@ -28,13 +28,19 @@ if (!args.includes('--live') || !provider || !model || !cases.length || (ids && 
 function compactCommands(messages: UnifiedMessage[]) {
   const commands = new Set(messages.flatMap(m => m.toolCalls ?? [])
     .filter(call => call.name === 'run_command').map(call => call.id));
-  return messages.map(message => {
-    if (message.role !== 'tool' || !(message.toolResultMeta?.toolName === 'run_command'
-        || commands.has(message.toolCallId ?? ''))) return message;
+  const isCommand = (message: UnifiedMessage) => message.role === 'tool' &&
+    (message.toolResultMeta?.toolName === 'run_command' || commands.has(message.toolCallId ?? ''));
+  let last = messages.length - 1;
+  while (last >= 0 && !isCommand(messages[last])) last--;
+  return messages.map((message, index) => {
+    if (!isCommand(message)) return message;
     const output = message.apiSealedContent ?? message.content;
-    if (typeof output !== 'string' || output.length < 900) return message;
+    // Preserve the newest diagnostic. Repeated old logs quickly dominate
+    // the input cost on long runs, even when the model has finished editing.
+    const capChars = index === last ? 800 : 320;
+    if (typeof output !== 'string' || output.length <= capChars) return message;
     const { view } = shapeToolResult({
-      output, toolName: 'run_command', budget: { cls: 'command', capChars: 800, source: 'chars' },
+      output, toolName: 'run_command', budget: { cls: 'command', capChars, source: 'chars' },
     });
     return { ...message, content:view, apiSealedContent:view };
   });
@@ -127,10 +133,13 @@ try {
     const result = await runAgentEvalCase(fixture, {chatFn});
     const snapshot = createHash('sha256').update(JSON.stringify(fixture)).digest('hex').slice(0,16);
     attempted++;
-    if (result.passed) passed++;
-    if (!result.passed && result.stats?.completionStatus === 'completed') completedWithFailures++;
-    console.log('[case]', JSON.stringify({ model, id:fixture.id, snapshot, passed:result.passed,
-      failures:result.failures, stats:result.stats, tokens:tokens-before, caseBudgetHit }));
+    const accepted = result.passed && !caseBudgetHit && !stop;
+    if (accepted) passed++;
+    if (!accepted && result.stats?.completionStatus === 'completed') completedWithFailures++;
+    const failures = [...result.failures];
+    if (caseBudgetHit || stop) failures.push(stop || 'case token threshold');
+    console.log('[case]', JSON.stringify({ model, id:fixture.id, snapshot, passed:accepted,
+      failures, stats:result.stats, tokens:tokens-before, caseBudgetHit }));
   }
   console.log('[summary]', JSON.stringify({model, selected:cases.length, attempted, passed, completedWithFailures,
     calls, tokens, cached, stop:stop || (attempted < cases.length ? 'token threshold' : '')}));

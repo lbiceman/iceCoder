@@ -19,6 +19,7 @@ describe('桌面 server-bundle smoke（构建产物存在时）', () => {
       let details = '';
       const exitCode = await new Promise<number>((resolve, reject) => {
         const child = spawn(process.execPath, [SCRIPT, `--port=${port}`], {
+          windowsHide: true,
           stdio: ['ignore', 'pipe', 'pipe'],
         });
         child.on('error', reject);

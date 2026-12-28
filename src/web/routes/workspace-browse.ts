@@ -23,7 +23,7 @@ function getSessionsDir(): string {
 export function createWorkspaceBrowseRouter(): Router {
   const router = Router();
 
-  router.post(['/text', '/definition', '/image'], async (req, res) => {
+  router.post(['/text', '/definition', '/relations', '/image'], async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     if (!isLocalWorkbenchRequest(req) || !req.is('application/json') || req.get('X-Ice-Workspace') !== '1') {
       res.status(403).json({ error: '请在本机窗口查看文件。' });
@@ -39,16 +39,21 @@ export function createWorkspaceBrowseRouter(): Router {
         res.type(mime).send(buffer);
         return;
       }
-      if (req.path === '/definition') {
+      if (req.path === '/definition' || req.path === '/relations') {
         const { line, column, path: file } = req.body;
+        const definition = req.path === '/definition';
+        const action = definition ? 'definition' : req.body.action;
+        if (!definition && !['references', 'callers', 'callees'].includes(action)) throw Error('无效的代码查询。');
         assertWorkspacePath(file);
         if (![line,column].every(n => Number.isSafeInteger(n) && n >= 1 && n <= 524288)) throw Error('无效的代码位置。');
         const controller = new AbortController();
         res.once('close', () => controller.abort());
-        const result = await inspectCode(workspaceRoot, { action:'definition', path:file, line, column, limit:1 }, controller.signal);
-        const location = result.rows[0]?.match(/^(.+?):(\d+):(\d+)(?:\s|$)/);
-        if (location) assertWorkspacePath(location[1]);
-        res.json({ definition: location ? { path:location[1], line:Number(location[2]), column:Number(location[3]) } : null });
+        const result = await inspectCode(workspaceRoot, { action, path:file, line, column, limit:definition ? 1 : 50 }, controller.signal);
+        for (const item of result.locations) assertWorkspacePath(item.path);
+        const first = result.locations[0];
+        res.json(definition
+          ? { definition: first ? { path:first.path, line:first.line, column:first.column } : null }
+          : { locations: result.locations, total: result.total });
         return;
       }
       res.json(await readWorkspaceText(workspaceRoot, req.body.path));

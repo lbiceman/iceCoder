@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 全局 Toast 通知组件
  *
@@ -57,7 +56,7 @@ export const Notification = (() => {
    * @param {{ duration?: number }} [opts]
    * @returns {HTMLElement}
    */
-  function show(message, type = 'info', opts = {}) {
+  function show(message, type = 'info', opts = { duration: DEFAULT_DURATION }) {
     const duration = typeof opts.duration === 'number' ? opts.duration : DEFAULT_DURATION;
 
     const kind = ICONS[type] ? type : 'info';

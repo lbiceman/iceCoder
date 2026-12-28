@@ -67,9 +67,26 @@ export function isEngineeringDeliverablePath(path: string): boolean {
   return ext.length > 0 && ENGINEERING_EXTENSIONS.has(ext);
 }
 
-/** Gate 单测提示目标：工程源码，不含纯样式扩展名 */
+// Keep ordinary JSON/YAML deliverable rules. Build inputs also need the
+// corresponding package's tests, even if no source file was edited.
+const testInputs: Record<string, string> = {
+  'package.json':'js', 'package-lock.json':'js', 'pnpm-lock.yaml':'js', 'pnpm-workspace.yaml':'js',
+  'yarn.lock':'js', 'bun.lock':'js', 'bun.lockb':'js', 'tsconfig.json':'ts', 'jsconfig.json':'js',
+  'pyproject.toml':'py', 'pytest.ini':'py', 'requirements.txt':'py', 'poetry.lock':'py', 'uv.lock':'py',
+  'go.mod':'go', 'go.sum':'go', 'cargo.toml':'rs', 'cargo.lock':'rs', 'pom.xml':'java',
+  'build.gradle':'java', 'settings.gradle':'java', 'package.swift':'swift',
+  'composer.json':'php', 'composer.lock':'php', gemfile:'rb', 'gemfile.lock':'rb',
+};
+
+export function verificationExtension(file: string): string | undefined {
+  if (isEngineeringDeliverablePath(file)) return fileExtension(file);
+  const base = normalizeDeliverablePath(file).split('/').pop()!;
+  if (Object.hasOwn(testInputs, base)) return testInputs[base];
+  if (/\.(?:slnx?|[cf]sproj)$/.test(base)) return 'cs';
+}
+
 export function isEngineeringUnitTestTargetPath(path: string): boolean {
-  return isEngineeringDeliverablePath(path);
+  return !!verificationExtension(path);
 }
 
 /**

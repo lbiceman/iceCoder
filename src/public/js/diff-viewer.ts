@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * Diff Viewer — Git 风格：左侧文档行号 + 红删 / 绿增逐行展示

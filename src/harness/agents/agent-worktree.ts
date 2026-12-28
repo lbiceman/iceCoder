@@ -13,9 +13,10 @@ export interface AgentWorktree {
   context?: { paths:string[]; patch:Buffer; baseline:string };
 }
 
-function git(cwd: string, args: string[], stdin?: Buffer): Promise<Buffer> {
+function git(cwd: string, args: string[], stdin?: Buffer, index?: string): Promise<Buffer> {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
   for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[key];
+  if (index) env.GIT_INDEX_FILE = index;
   return new Promise((resolve, reject) => {
     const child = execFile(resolveGitExecutable(), ['--literal-pathspecs', ...args], {
       cwd, env, encoding: 'buffer', windowsHide: true, timeout: 60_000, maxBuffer: 16 * 1024 * 1024,
@@ -88,6 +89,30 @@ function splitZero(bytes: Buffer): string[] {
   return bytes.toString('utf8').split('\0').filter(Boolean);
 }
 
+const patchOptions = ['--no-ext-diff','--no-textconv','--no-renames','--binary','--full-index','--src-prefix=a/','--dst-prefix=b/'];
+
+// Merge only ordinary text edits. Both worktrees and the real staging area remain
+// untouched until we have a clean patch against the current parent's content.
+async function mergeTextEdits(parent:string, base:string, names:string[], local:Buffer, incoming:Buffer) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ice-merge-'));
+  const index = path.join(dir, 'index');
+  const run = (args:string[], input?:Buffer) => git(parent, args, input, index);
+  try {
+    await run(['read-tree', base]);
+    await run(['apply','--cached','--whitespace=nowarn','-'], local);
+    const snapshot = (await run(['write-tree'])).toString().trim();
+    await run(['apply','--cached','--3way','--whitespace=nowarn','-'], incoming);
+    const diff = ['diff','--cached', ...patchOptions, snapshot, '--', ...names];
+    const patch = await run(diff);
+    const stats = splitZero(await run(['diff','--cached','--no-renames','--no-textconv','--numstat','-z',snapshot,'--',...names]));
+    return {patch,stats};
+  } finally {
+    await fs.rm(index, {force:true});
+    await fs.rm(index+'.lock', {force:true});
+    await fs.rmdir(dir);
+  }
+}
+
 export async function mergeAgentWorktree(
   tree: AgentWorktree,
   beforeApply: (files: AgentFileChange[]) => Promise<void>,
@@ -121,20 +146,42 @@ export async function mergeAgentWorktree(
       created: status === 'A', deleted: status === 'D' };
   });
   const patch = await git(root, [...diff, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/']);
-  await serializeMerge(parent, async () => {
+  return serializeMerge(parent, async () => {
     signal?.throwIfAborted();
     await beforeApply(changes);
-    if ((await git(parent, ['rev-parse', 'HEAD'])).toString().trim() !== base) throw new Error('Parent HEAD changed');
-    for (const cached of [true, false]) {
-      const changed = await git(parent, ['diff', ...(cached ? ['--cached'] : []), '--name-only', '-z', base, '--', ...names]);
-      if (changed.length) throw new Error('Concurrent parent edits. Resolve changes manually');
+    async function checkParent() {
+      if ((await git(parent, ['rev-parse', 'HEAD'])).toString().trim() !== base) throw new Error('Parent HEAD changed');
+      const staged = splitZero(await git(parent, ['diff','--cached','--no-renames','--name-only','-z',base,'--',...names]));
+      if (staged.length) throw new Error('Concurrent staged changes: ' + staged.join(', '));
     }
+    await checkParent();
+    const parentDiff = () => git(parent, ['diff',...patchOptions,base,'--',...names]);
+    const local = await parentDiff();
+    let finalPatch = patch;
+    let applied = changes;
+    if (local.length) {
+      const concurrent = splitZero(await git(parent, ['diff','--no-renames','--name-only','-z',base,'--',...names]));
+      const conflict = 'Concurrent parent edits: ' + concurrent.join(', ') + '. Review the retained worktree.';
+      const unsafe = /^(?:deleted file mode|new file mode|old mode|new mode|GIT binary patch|Binary files )/m;
+      if (unsafe.test(local.toString()) || unsafe.test(patch.toString())) throw new Error(conflict);
+      const attrs = splitZero(await git(parent, ['check-attr','-z','merge','--',...names]));
+      if (attrs.some((v,i) => i % 3 === 2 && !['unspecified','set','text'].includes(v))) throw new Error(conflict);
+      const merged = await mergeTextEdits(parent,base,names,local,patch).catch(() => { throw new Error(conflict); });
+      finalPatch = merged.patch;
+      applied = merged.stats.map(line => {
+        const [added,removed,file] = line.split('\t');
+        if (!names.includes(file) || added === '-') throw new Error(conflict);
+        return { path:file, additions:Number(added), deletions:Number(removed), created:false, deleted:false };
+      });
+      await checkParent();
+      if (!(await parentDiff()).equals(local)) throw new Error(conflict);
+    }
+    if (finalPatch.length) await git(parent, ['apply', '--check', '--whitespace=nowarn', '-'], finalPatch);
     await recheckContext();
-    await git(parent, ['apply', '--check', '--whitespace=nowarn', '-'], patch);
     signal?.throwIfAborted();
-    await git(parent, ['apply', '--whitespace=nowarn', '-'], patch);
+    if (finalPatch.length) await git(parent, ['apply', '--whitespace=nowarn', '-'], finalPatch);
+    return applied;
   });
-  return changes;
 }
 
 export async function removeAgentWorktree(tree: AgentWorktree): Promise<void> {

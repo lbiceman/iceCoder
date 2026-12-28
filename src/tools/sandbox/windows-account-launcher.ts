@@ -15,7 +15,8 @@ export const WINDOWS_ACCOUNT_LAUNCHER = String.raw`
         IntPtr delete,uint restrictCount,SidAttr[] restrict,out IntPtr restricted);
 
     static Startup StandardHandles(bool inherit) {
-        var s = new Startup { size=Marshal.SizeOf(typeof(Startup))-IntPtr.Size, flags=0x100,
+        var s = new Startup { size=Marshal.SizeOf(typeof(Startup))-IntPtr.Size,
+            flags=STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW, show=SW_HIDE,
             stdin=GetStdHandle(-10), stdout=GetStdHandle(-11), stderr=GetStdHandle(-12) };
         if (inherit) foreach (var h in new [] {s.stdin,s.stdout,s.stderr})
             Check(SetHandleInformation(h,1,1),"inherit stdio");
@@ -115,7 +116,7 @@ export const WINDOWS_ACCOUNT_LAUNCHER = String.raw`
                 var start=StandardHandles(true);
                 ProcessInfo proc;
                 Check(CreateProcessAsUserW(token,exe,new StringBuilder(line),IntPtr.Zero,IntPtr.Zero,
-                    true,4,IntPtr.Zero,cwd,ref start,out proc),"start restricted shell");
+                    true,CREATE_SUSPENDED | CREATE_NO_WINDOW,IntPtr.Zero,cwd,ref start,out proc),"start restricted shell");
                 return Supervise(proc,null);
             } finally { CloseHandle(token); }
         }
@@ -236,7 +237,8 @@ export const WINDOWS_ACCOUNT_LAUNCHER = String.raw`
                 var start=StandardHandles(false);
                 try {
                     Check(CreateProcessWithLogonW(record[0],".",Encoding.Unicode.GetString(secret),0,
-                        helper,command,0x404,env,folder,ref start,out proc),"open offline worker");
+                        helper,command,CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                        env,folder,ref start,out proc),"open offline worker");
                 } finally { Array.Clear(secret,0,secret.Length); }
                 return Supervise(proc,delegate(IntPtr handle) {
                     File.WriteAllText(lease,"active");

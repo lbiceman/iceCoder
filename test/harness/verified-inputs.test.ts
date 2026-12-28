@@ -1,13 +1,26 @@
-import { mkdtemp, mkdir, writeFile, rm, rename } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, rename, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { scanInputs, type ScanMetrics } from '../../src/harness/verified-inputs.js';
+import { scanInputs, scanTimeoutMs, type ScanMetrics } from '../../src/harness/verified-inputs.js';
 import os from 'node:os';
 import { beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { bindContinuity, inspectContinuity } from '../../src/harness/checkpoint-continuity.js';
+import { TaskState } from '../../src/harness/task-state.js';
 import type { ProjectCheckpointV3 } from '../../src/types/runtime-checkpoint.js';
 
 let root: string;
+it('bounds the automatic scan budget and honors smaller explicit deadlines on large trees', () => {
+  try {
+    vi.stubEnv('ICE_VERIFICATION_TIMEOUT_MS', undefined);
+    expect(scanTimeoutMs(500)).toBe(6000);
+    expect(scanTimeoutMs(60000)).toBeGreaterThan(6000);
+    expect(scanTimeoutMs(200000)).toBe(12000);
+    vi.stubEnv('ICE_VERIFICATION_TIMEOUT_MS', '750');
+    expect(scanTimeoutMs(200000)).toBe(750);
+    vi.stubEnv('ICE_VERIFICATION_TIMEOUT_MS', '60000');
+    expect(scanTimeoutMs(200000)).toBe(30000);
+  } finally { vi.unstubAllEnvs(); }
+});
 it('never reuses a partial fingerprint after reaching a configured budget', async () => {
   await writeFile(path.join(root,'large.ts'),Buffer.alloc(1024 * 1024 + 1));
   try {
@@ -89,6 +102,27 @@ const checkpoint = () => ({
   completion: {verificationState: {lastResult: {status:'passed', evidenceRef:'cmd1'}}},
   snapshotMeta: {captureReason:'paused'}, conversation: {messages: []}
 }) as unknown as ProjectCheckpointV3;
+it('tracks executable shims only when the target is covered by the same scan',async({skip})=>{
+  const bin = path.join(root,'node_modules/.bin');
+  const pkg = path.join(root,'node_modules/tool');
+  await mkdir(bin,{recursive:true});
+  await mkdir(pkg);
+  const shim = path.join(bin,'compile');
+  const script = path.join(pkg,'cli.js');
+  await writeFile(script,'ok');
+  try { await symlink('../tool/cli.js',shim,'file'); }
+  catch (e) {
+    if (process.platform === 'win32' && (e as NodeJS.ErrnoException).code === 'EPERM') return skip('File symlinks require Windows Developer Mode');
+    throw e;
+  }
+  const old = await scanInputs(root);
+  expect(old.digest).toBeTruthy();
+  await writeFile(script,'changed');
+  expect((await scanInputs(root)).digest).not.toEqual(old.digest);
+  await rm(shim);
+  await symlink('../../src/main.js',shim,'file');
+  expect((await scanInputs(root)).digest).toBeNull();
+});
 beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'ice-verified-inputs-'));
   await mkdir(path.join(root, 'src'));
@@ -96,6 +130,51 @@ beforeEach(async () => {
   await writeFile(path.join(root, 'src/env.json'), '{"value":1}');
 });
 afterEach(() => rm(root, {recursive:true,force:true}));
+
+it('keeps every pending target across pages and reloads without expanding the model prompt',async()=>{
+  const pending = Array.from({length:75},(_,i) => 'part-' + i + '.txt');
+  const first = checkpoint();
+  await bindContinuity(first,root,['write_file'],null,undefined,pending);
+  const {missing,note} = await inspectContinuity(first,[]);
+  expect(missing).toEqual(pending);
+  expect(note).toContain('(+55)');
+  expect(note).not.toContain('part-74.txt');
+  const next = checkpoint();
+  await bindContinuity(next,root,['write_file'],first,undefined,missing.slice(20));
+  const restored = await inspectContinuity(next,[]);
+  expect(restored.missing).toEqual(pending.slice(20));
+  expect(restored.note).toContain('part-20.txt');
+  expect(restored.note).not.toContain('part-0.txt');
+});
+
+it('retains a recently edited file even if it was first visited before hundreds of other paths',async()=>{
+  const task = new TaskState('edit');
+  const files = ['src/main.js', ...Array.from({length:300},(_,i)=>'part-'+i+'.js'), 'src/main.js'];
+  for (const [i,file] of files.entries()) {
+    task.recordToolResult({id:String(i),name:'write_file',arguments:{path:file}},{success:true,output:'ok'});
+  }
+  const saved = checkpoint();
+  saved.execution.taskState = task.snapshot();
+  await bindContinuity(saved,root,[]);
+  await writeFile(path.join(root,'src/main.js'),'external change');
+  expect((await inspectContinuity(saved,[])).unchecked).toContain('src/main.js');
+});
+
+it('keeps recent outputs and pending writes when a long task exceeds the snapshot budget', async () => {
+  const saved = checkpoint();
+  const task = saved.execution.taskState;
+  task.filesRead = Array.from({length: 300}, (_, i) => 'read-' + i);
+  task.filesChanged = [...Array.from({length: 100}, (_, i) => 'out-' + i), 'src/main.js'];
+  task.verificationPaths = ['src/env.json'];
+  await bindContinuity(saved,root,[],null,undefined,['unfinished.txt']);
+  await writeFile(path.join(root,'src/main.js'), 'require("./alt.json")');
+  await writeFile(path.join(root,'src/env.json'), '{"value":2}');
+  const state = await inspectContinuity(saved,[]);
+  expect(state.note).toContain('partial');
+  expect(state.unchecked.sort()).toEqual(['src/env.json','src/main.js']);
+  expect(state.missing).toEqual(['unfinished.txt']);
+  expect(task.filesChanged.at(-1)).toBe('src/main.js');
+});
 
 it('requires fresh reads of modified outputs across autosaves, not unrelated inputs', async () => {
   const saved = checkpoint();
@@ -136,6 +215,24 @@ it('does not re-certify a changed dependency on another save of the same receipt
 });
 it('invalidates old verification without a coverage record',async()=>{
   expect((await inspectContinuity(checkpoint(),[])).invalidate).toBe(true);
+});
+
+it.each(['patch', 'add', 'delete', 'rename'])('detects a deep dependency %s without lock or entry changes',async change=>{
+  const pkg = path.join(root,'node_modules/@scope/app/node_modules/plugin');
+  const lib = path.join(pkg,'assets/i18n');
+  await mkdir(lib,{recursive:true});
+  await writeFile(path.join(pkg,'package.json'),'{"main":"main.cjs"}');
+  await writeFile(path.join(pkg,'main.cjs'),"module.exports = require('./assets/i18n/' + process.env.LOCALE)");
+  const target = path.join(lib,'labels.json');
+  await writeFile(target,'{"mode":1}');
+  const saved = checkpoint();
+  await bindContinuity(saved,root,[]);
+  expect((await inspectContinuity(saved,[])).invalidate).toBe(false);
+  if (change === 'patch') await writeFile(target,'{"mode":2}');
+  if (change === 'add') await writeFile(target+'.extra','test');
+  if (change === 'delete') await rm(target);
+  if (change === 'rename') await rename(target,target+'.moved');
+  expect((await inspectContinuity(saved,[])).invalidate).toBe(true);
 });
 
 it('budgets actual reads and detects changes inside ignored packaged output, including bundled dependencies', async () => {

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 通用 Modal 组件
@@ -106,6 +105,7 @@ export const Modal = (() => {
       function close(result) {
         if (settled) return;
         settled = true;
+        document.removeEventListener('keydown', onKeydown);
         if (activeDismiss === dismissRef) activeDismiss = null;
         overlay.classList.remove('visible');
         setTimeout(() => {
@@ -127,12 +127,6 @@ export const Modal = (() => {
       }
       document.addEventListener('keydown', onKeydown);
 
-      // 清理 keydown 监听
-      const origClose = close;
-      close = function (result) {
-        document.removeEventListener('keydown', onKeydown);
-        origClose(result);
-      };
       dismissRef = close;
       activeDismiss = close;
 
@@ -259,7 +253,7 @@ export const Modal = (() => {
     let closed = false;
     let closeTimer = null;
 
-    function close(immediate) {
+    function close(immediate = false) {
       if (closed && !immediate) return;
       document.removeEventListener('keydown', onKeydown);
       if (closeTimer) {

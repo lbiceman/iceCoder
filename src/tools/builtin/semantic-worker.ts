@@ -4,9 +4,10 @@
  */
 import ts from 'typescript';
 import path from 'node:path';
-import { statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { realpathSync, statSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
-import type { CodeQuery } from './code-intelligence.js';
+import type { CodeQuery, CodeLocation } from './code-intelligence.js';
 
 const root: string = workerData.root;
 const host = ts.sys;
@@ -23,7 +24,7 @@ function version(file: string): string {
 }
 
 function configFor(file: string) {
-  for (let dir = path.dirname(file); inside(dir); dir = path.dirname(dir)) {
+  for (let dir = file ? path.dirname(file) : root; inside(dir); dir = path.dirname(dir)) {
     for (const name of ['tsconfig.json', 'jsconfig.json']) {
       const config = path.join(dir, name);
       if (host.fileExists(config)) return config;
@@ -46,6 +47,9 @@ function languageService(file: string) {
     Object.assign(options, parsed.options);
     for (const name of parsed.fileNames) if (projectFile(name)) roots.add(name);
   } else {
+    if (!path.relative(homedir(), root) || root === path.parse(root).root) {
+      throw new Error('Open a project directory or use grep instead of scanning the whole home directory or drive.');
+    }
     Object.assign(options, { target: ts.ScriptTarget.ESNext, module: ts.ModuleKind.ESNext,
       moduleResolution: ts.ModuleResolutionKind.Bundler, jsx: ts.JsxEmit.ReactJSX, checkJs: true });
     for (const name of host.readDirectory(root, ['.ts','.tsx','.mts','.cts','.js','.jsx','.mjs','.cjs'],
@@ -53,7 +57,7 @@ function languageService(file: string) {
       if (projectFile(name)) roots.add(name);
     }
   }
-  roots.add(file);
+  if (file) roots.add(file);
   if (roots.size > 8000) throw new Error('More than 8000 project files. Use a narrower tsconfig.json or grep.');
   const key = revision + JSON.stringify(options);
   if (cached?.key === key && cached.roots.size === roots.size && [...roots].every(f => cached!.roots.has(f))) {
@@ -64,7 +68,10 @@ function languageService(file: string) {
   cached = undefined;
 
   const versions = new Map<string, string>();
+  let revisionNumber = 0;
   const serviceHost: ts.LanguageServiceHost = {
+    // A query can call several compiler APIs. Recheck files only between requests.
+    getProjectVersion: () => String(revisionNumber),
     getCompilationSettings: () => options,
     getScriptFileNames: () => [...roots],
     getScriptVersion: f => {
@@ -83,24 +90,65 @@ function languageService(file: string) {
     realpath: host.realpath, readDirectory: host.readDirectory, getDirectories: host.getDirectories,
   };
   const service = ts.createLanguageService(serviceHost);
-  cached = { key, roots, service, refresh: () => versions.clear() };
+  cached = { key, roots, service, refresh: () => { versions.clear(); revisionNumber++; } };
   return service;
 }
 
+// NavigateTo spans cover whole declarations (including decorators and "export").
+// Resolve the actual name so every returned coordinate can be queried directly.
+function symbolStart(source: ts.SourceFile, hit: ts.NavigateToItem) {
+  const { start, length } = hit.textSpan;
+  function visit(node: ts.Node): number | undefined {
+    if (node.pos > start || node.end < start + length) return;
+    if (node.end === start + length && node.getStart(source) === start) {
+      const name = ts.getNameOfDeclaration(node as ts.Declaration);
+      if (name) return name.getStart(source);
+    }
+    return ts.forEachChild(node, visit);
+  }
+  return visit(source) ?? start;
+}
+
 function query(request: CodeQuery) {
-  const file = path.resolve(root, request.path);
+  let file = request.path ? path.resolve(root, request.path) : '';
   const service = languageService(file);
   const program = service.getProgram();
-  const source = program?.getSourceFile(file);
-  if (!program || !source) throw new Error('No source file in language service. Check project configuration.');
+  if (!program || (file && !program.getSourceFile(file))) throw new Error('No source file in language service. Check project configuration.');
+  const allowed = new Map<string, boolean>();
+  const visible = (name: string) => {
+    if (!allowed.has(name)) {
+      try { allowed.set(name, projectFile(name) && projectFile(realpathSync.native(name))); }
+      catch { allowed.set(name, false); }
+    }
+    return allowed.get(name);
+  };
   const rows: string[] = [];
-  const location = (name: string, start: number) => {
+  const locations: CodeLocation[] = [];
+  const term = request.query?.trim();
+  const limit = Math.min(100, Math.max(1, Number(request.limit) || 40));
+  function findSymbols(name: string, exact: boolean) {
+    // TypeScript's fuzzy matcher may discard qualified names even when the
+    // returned item has the exact container. Match that field ourselves.
+    const dot = name.lastIndexOf('.');
+    const container = name.slice(0, dot);
+    const member = name.slice(dot + 1);
+    return service.getNavigateToItems(member, undefined, exact && file ? file : undefined, true, true)
+      .filter(hit => (dot < 0 || hit.containerName === container) && (!exact || hit.name === member));
+  }
+  const location = (name: string, start: number, label?: string, primary = true) => {
     const src = program.getSourceFile(name);
     if (!src) return relative(name);
     const pos = src.getLineAndCharacterOfPosition(start);
+    if (primary && rows.length < limit) {
+      locations.push({ path: relative(name), line: pos.line + 1, column: pos.character + 1, label: label?.slice(0, 140) });
+    }
     return relative(name) + ':' + (pos.line + 1) + ':' + (pos.character + 1);
   };
-  const limit = Math.min(100, Math.max(1, Number(request.limit) || 40));
+  const describe = (hit: ts.NavigateToItem) => {
+    const pos = symbolStart(program.getSourceFile(hit.fileName)!, hit);
+    const name = hit.containerName ? hit.containerName + '.' + hit.name : hit.name;
+    return location(hit.fileName, pos) + ' ' + hit.kind + ' ' + name;
+  };
   let total = 0;
   const add = (s: string) => { if (++total <= limit) rows.push(s.slice(0, 480)); };
   if (request.action === 'diagnostics') {
@@ -108,39 +156,55 @@ function query(request: CodeQuery) {
       add(location(file, d.start || 0) + ' TS' + d.code + ' ' + flatten(d));
     }
   } else if (request.action === 'symbols') {
-    if (request.query?.trim()) {
-      for (const hit of service.getNavigateToItems(request.query, limit + 1, undefined, true, true)) {
-        if (projectFile(hit.fileName)) add(location(hit.fileName, hit.textSpan.start) + ' ' + hit.kind + ' ' + hit.name);
+    if (term) {
+      for (const hit of findSymbols(term, false)) {
+        if (!visible(hit.fileName)) continue;
+        add(describe(hit));
+        if (total > limit) break;
       }
     } else {
       const visit = (item: ts.NavigationTree) => {
-        if (item.spans[0]) add(location(file, item.spans[0].start) + ' ' + item.kind + ' ' + item.text);
+        if (item.spans[0]) add(location(file, item.nameSpan?.start ?? item.spans[0].start) + ' ' + item.kind + ' ' + item.text);
         item.childItems?.forEach(visit);
       };
       service.getNavigationTree(file).childItems?.forEach(visit);
     }
   } else {
-    const line = Number(request.line) - 1, column = Number(request.column) - 1;
-    const lineStarts = source.getLineStarts();
-    if (!Number.isInteger(line) || !Number.isInteger(column) || line < 0 || line >= lineStarts.length
-      || column < 0 || lineStarts[line] + column >= (lineStarts[line + 1] ?? source.text.length)) {
-      throw new Error('Use a valid 1-based line and column on the target identifier.');
+    let pos: number;
+    if (term && request.line == null && request.column == null) {
+      const matches = findSymbols(term, true).filter(hit => visible(hit.fileName));
+      if (!matches.length) throw new Error('No exact declaration here. Try symbols with query, or grep and use path + line/column.');
+      if (matches.length > 1) {
+        throw new Error('Ambiguous symbol. Specify a declaration path or line/column:\n' + matches.slice(0, 6).map(describe).join('\n'));
+      }
+      file = matches[0].fileName;
+      pos = symbolStart(program.getSourceFile(file)!, matches[0]);
+    } else {
+      const source = program.getSourceFile(file)!;
+      const line = Number(request.line) - 1, column = Number(request.column) - 1;
+      const lineStarts = source.getLineStarts();
+      if (!Number.isInteger(line) || !Number.isInteger(column) || line < 0 || line >= lineStarts.length
+        || column < 0 || lineStarts[line] + column >= (lineStarts[line + 1] ?? source.text.length)) {
+        throw new Error('Use a valid 1-based line and column on the target identifier.');
+      }
+      pos = lineStarts[line] + column;
     }
-    const pos = lineStarts[line] + column;
     if (request.action === 'callers' || request.action === 'callees') {
-      const target = service.getDefinitionAtPosition(file,pos)?.find(d=>projectFile(d.fileName));
+      const target = service.getDefinitionAtPosition(file,pos)?.find(d=>visible(d.fileName));
       const at = target?.fileName ?? file;
       const offset = target?.textSpan.start ?? pos;
       const calls = request.action === 'callers'
-        ? service.provideCallHierarchyIncomingCalls(at,offset).map(c=>({node:c.from,count:c.fromSpans.length}))
-        : service.provideCallHierarchyOutgoingCalls(at,offset).map(c=>({node:c.to,count:c.fromSpans.length}));
-      for (const {node,count} of calls) {
-        if (projectFile(node.file)) add(location(node.file,node.selectionSpan.start)+' '+node.name+' ×'+count);
+        ? service.provideCallHierarchyIncomingCalls(at,offset).map(c=>({node:c.from,site:c.from.file,spans:c.fromSpans}))
+        : service.provideCallHierarchyOutgoingCalls(at,offset).map(c=>({node:c.to,site:at,spans:c.fromSpans}));
+      for (const {node,site,spans} of calls) {
+        if (!visible(node.file)) continue;
+        const where = spans.length ? ' @ ' + location(site, spans[0].start, undefined, false) : '';
+        add(location(node.file,node.selectionSpan.start,node.name)+' '+node.name+' ×'+spans.length+where);
       }
     } else if (request.action === 'impact') {
       const groups = new Map<string,{first:number;count:number;writes:number}>();
       for (const r of service.getReferencesAtPosition(file,pos) ?? []) {
-        if (!projectFile(r.fileName)) continue;
+        if (!visible(r.fileName)) continue;
         const entry = groups.get(r.fileName) ?? {first:r.textSpan.start,count:0,writes:0};
         entry.count++;
         if (r.isWriteAccess) entry.writes++;
@@ -158,15 +222,15 @@ function query(request: CodeQuery) {
         : request.action === 'implementations' ? service.getImplementationAtPosition(file, pos)
         : service.getDefinitionAtPosition(file, pos);
       for (const hit of hits ?? []) {
-        if (!projectFile(hit.fileName)) continue;
+        if (!visible(hit.fileName)) continue;
         const src = program.getSourceFile(hit.fileName);
         const start = hit.textSpan.start;
         const snippet = src ? src.text.slice(Math.max(src.text.lastIndexOf('\n', start - 1) + 1, start - 90), start + 175).split('\n')[0].trim() : '';
-        add(location(hit.fileName, start) + ' ' + snippet);
+        add(location(hit.fileName, start, snippet) + ' ' + snippet);
       }
     }
   }
-  return { rows, total, truncated: total > rows.length, project: configFor(file) ? relative(configFor(file)) : 'inferred' };
+  return { rows, locations, total, truncated: total > rows.length, project: configFor(file) ? relative(configFor(file)) : 'inferred' };
 }
 
 parentPort!.on('message', ({ id, request }) => {

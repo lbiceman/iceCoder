@@ -48,6 +48,26 @@ describe('code_intelligence on a real TypeScript project', () => {
     await writeFile(path.join(root, target.path), source.replace('string', 'number'));
     expect((await inspectCode(root, { ...target, action: 'diagnostics' })).rows).toEqual([]);
   }, 30000);
+  it('uses declaration names directly and returns reusable locations, even after new files appear', async () => {
+    const lookup = { action: 'callers', query: 'calculate' } as const;
+    await writeFile(path.join(root, 'math.ts'), 'export function calculate(){ return 1; }');
+    await writeFile(path.join(root, 'invoice.ts'), "import {calculate as cost} from './math';\nexport function invoice(){\n  return cost();\n}");
+    const tool = createCodeIntelligenceTool(root);
+    const result = await tool.handler(lookup);
+    expect(result.success).toBe(true);
+    expect(result.output).toContain('invoice.ts:2:17 invoice ×1 @ invoice.ts:3:10');
+    expect((await inspectCode(root, {action:'symbols', query:'calculate'})).rows[0]).toContain('math.ts:1:17');
+    expect((await inspectCode(root, {action:'symbols', path:'math.ts'})).rows[0]).toContain('math.ts:1:17');
+    await writeFile(path.join(root, 'other.ts'), 'export class Other { calculate() {} }');
+    await expect(inspectCode(root, lookup)).rejects.toThrow(/Ambiguous[\s\S]*other.ts:1:22/);
+    for (const action of ['symbols', 'definition'] as const) {
+      expect((await inspectCode(root, {action, query:'Other.calculate'})).rows[0]).toContain('other.ts:1:22');
+    }
+    expect((await inspectCode(root, {...lookup, path:'math.ts'})).rows.join()).toContain('invoice');
+    expect((await inspectCode(root, {...lookup, path:'other.ts'})).total).toBe(0);
+    await expect(inspectCode(root, {...lookup, query:'calcu'})).rejects.toThrow(/exact/);
+    await expect(inspectCode(root, {action:'diagnostics'})).rejects.toThrow(/path/);
+  }, 30000);
   it('supports configured stdio servers and limits output to the active project', async () => {
     const config = process.env.ICE_LSP_SERVERS;
     const rpc = createRequire(import.meta.url).resolve('vscode-jsonrpc/node.js');

@@ -35,7 +35,7 @@ describe('BackgroundTaskManager.adopt() — unit', () => {
   it('adopts a running child and returns taskId', async () => {
     const shell = isWindows ? 'cmd.exe' : '/bin/sh';
     const args = isWindows ? ['/c', sleepCmd(2)] : ['-c', sleepCmd(2)];
-    const child = spawn(shell, args, { cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(shell, args, { cwd: workDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 
     const result = mgr.adopt(child, {
       command: 'sleep 2',
@@ -68,7 +68,7 @@ describe('BackgroundTaskManager.adopt() — unit', () => {
     for (let i = 0; i < 8; i++) {
       const shell = isWindows ? 'cmd.exe' : '/bin/sh';
       const args = isWindows ? ['/c', sleepCmd(30)] : ['-c', sleepCmd(30)];
-      const c = spawn(shell, args, { cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
+      const c = spawn(shell, args, { cwd: workDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
       const r = mgr.adopt(c, { command: 'sleep 30', hardTimeoutMs: 60_000 });
       expect(r.error).toBeUndefined();
     }
@@ -76,7 +76,7 @@ describe('BackgroundTaskManager.adopt() — unit', () => {
     // 9th must fail
     const shell = isWindows ? 'cmd.exe' : '/bin/sh';
     const args = isWindows ? ['/c', sleepCmd(30)] : ['-c', sleepCmd(30)];
-    const extra = spawn(shell, args, { cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
+    const extra = spawn(shell, args, { cwd: workDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const r = mgr.adopt(extra, { command: 'sleep 30', hardTimeoutMs: 60_000 });
     expect(r.taskId).toBe('');
     expect(r.error).toMatch(/上限/);
@@ -94,7 +94,7 @@ describe('BackgroundTaskManager.adopt() — unit', () => {
   it('hard timeout in adopt kills the child eventually', async () => {
     const shell = isWindows ? 'cmd.exe' : '/bin/sh';
     const args = isWindows ? ['/c', sleepCmd(10)] : ['-c', sleepCmd(10)];
-    const child = spawn(shell, args, { cwd: workDir, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(shell, args, { cwd: workDir, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
 
     const result = mgr.adopt(child, {
       command: 'sleep 10',

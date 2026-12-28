@@ -74,7 +74,7 @@ export function createTaskToolDefinition(
         },
         isolation: {
           type: 'string', enum: ['shared', 'worktree'],
-          description: 'Use worktree for parallel general agents in a Git repository. Starts from HEAD without local edits. On success merges only unchanged targets. Conflicts remain in a separate worktree for review.',
+          description: 'Use worktree for parallel general agents in Git. Starts from HEAD plus optional context_paths. Clean text edits can merge with unstaged changes. Review conflicts and staged targets in the retained worktree.',
         },
         context_paths: {
           type:'array', items:{type:'string'}, maxItems:64,

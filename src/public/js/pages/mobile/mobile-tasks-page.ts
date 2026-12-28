@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from '../../i18n.ts';
 /**
  * 移动端定时任务页：wrapper 复用 TasksPage render。顶栏页签切到待办。

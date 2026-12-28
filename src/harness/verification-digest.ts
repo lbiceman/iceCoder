@@ -13,8 +13,39 @@ export function takeCommandOutputTail(output: string, maxChars = OUTPUT_TAIL_CHA
   return body.length <= maxChars ? body : body.slice(-maxChars);
 }
 
+/** Preserve actionable diagnostics when progress or coverage pushes them out of the tail. */
+export function verificationEvidence(output: string, limit = OUTPUT_TAIL_CHARS): string {
+  const body = plainOutput(output);
+  if (body.length <= limit) return body;
+  const tail = body.slice(-limit);
+  if (limit < 128) return tail;
+  const diagnostics = new Set<string>();
+  const diagnostic = /^(?:FAIL(?:ED)?\b|--- FAIL:|Traceback \(|panic:|(?:[\w.]*Error|error(?:\[[\w]+\])?):|E\s{2,}\S|Expected:|Received:|错误[:：])|(?:\(\d+,\d+\)|:\d+(?::\d+)?)\s*:\s*(?:error\b|\S)|\berror TS\d+:/i;
+  const prefix = body.slice(0, Math.min(body.length - limit, 128_000));
+  for (const raw of prefix.split('\n')) {
+    const line = raw.trim().slice(0,240);
+    if (diagnostic.test(line) && !tail.includes(line)) diagnostics.add(line);
+    if (diagnostics.size === 4) break;
+  }
+  if (!diagnostics.size) return tail;
+  const head = [...diagnostics].join('\n').slice(0, Math.floor(limit / 2)) + '\n…\n';
+  return head + body.slice(head.length - limit);
+}
+
+/** Compare failures without runner timing noise. Leave assertion values,
+ * source locations and timeout messages intact, including their numbers. */
+export function stableFailureOutput(output: string): string {
+  return plainOutput(output).split(/\r?\n/).map(line => {
+    const text = line.trim();
+    if (/^(?:#\s+duration_ms|duration_ms:)\s+\d+(?:\.\d+)?$/.test(text)) return '';
+    if (/^Start at\s+\d\d:\d\d:\d\d$/.test(text)) return '';
+    if (/^Duration\s+\d+(?:\.\d+)?m?s(?:\s+\(.*\))?$/.test(text)) return '';
+    return line.replace(/(\b(?:failed|passed|skipped|errors?|\d+ tests?) in )\d+(?:\.\d+)?s(?=\s*(?:=+)?$)/i, '$1<time>');
+  }).join('\n').trim();
+}
+
 export function buildVerificationDigest(command: string, output: string): string | null {
-  const tail = takeCommandOutputTail(output);
+  const tail = verificationEvidence(output);
   if (!tail) return null;
   const shortCmd = command.length > 160 ? `${command.slice(0, 157)}...` : command;
   return [

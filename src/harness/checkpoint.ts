@@ -392,7 +392,7 @@ function inferNextSuggestedStep(
   completionFacts: CompletionFactsView,
 ): string | undefined {
   if (status === 'completed') return 'Task completed; no resume action required.';
-  const testTargets = engineeringTestTargetPaths(taskState.filesChanged);
+  const testTargets = engineeringTestTargetPaths([...taskState.filesChanged, ...(taskState.verificationPaths ?? [])]);
   if (
     testTargets.length > 0
     && completionFacts.verificationSignal().status !== 'passed'

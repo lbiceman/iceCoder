@@ -14,6 +14,13 @@ using System.Runtime.InteropServices;
 
 static class Sandbox {
     const string Kernel = "kernel32.dll";
+    const uint CREATE_NO_WINDOW = 0x08000000;
+    const uint CREATE_SUSPENDED = 0x4;
+    const uint EXTENDED_STARTUPINFO_PRESENT = 0x80000;
+    const uint CREATE_UNICODE_ENVIRONMENT = 0x400;
+    const int STARTF_USESHOWWINDOW = 0x1;
+    const int STARTF_USESTDHANDLES = 0x100;
+    const short SW_HIDE = 0;
     [StructLayout(LayoutKind.Sequential)] struct Capabilities {
         public IntPtr sid, capabilities;
         public uint count, reserved;
@@ -72,7 +79,11 @@ static class Sandbox {
         Marshal.StructureToPtr(caps,cap,false);
         var start = new Startup();
         start.size = Marshal.SizeOf(start);
-        start.flags = 0x100;
+        // windowsHide on the Node launcher does not control native grandchildren.
+        // Leave the interactive shell attached to its existing terminal.
+        bool interactive = line == null && !probe;
+        start.flags = STARTF_USESTDHANDLES | (interactive ? 0 : STARTF_USESHOWWINDOW);
+        start.show = SW_HIDE;
         start.stdin = GetStdHandle(-10); start.stdout = GetStdHandle(-11); start.stderr = GetStdHandle(-12);
         IntPtr size = zero;
         InitializeProcThreadAttributeList(zero,2,0,ref size);
@@ -100,13 +111,15 @@ static class Sandbox {
             : " --noprofile --norc " + (probe ? "-c \"echo ICE_BASH_$BASH_VERSION\"" : "-i");
         var cmd = new StringBuilder("\""+shell+"\""+options);
         ProcessInfo proc;
-        Check(CreateProcess(shell,cmd,zero,zero,true,0x80004,zero,cwd,ref start,out proc),"launch isolated shell");
+        uint creation = EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED;
+        if (!interactive) creation |= CREATE_NO_WINDOW;
+        Check(CreateProcess(shell,cmd,zero,zero,true,creation,zero,cwd,ref start,out proc),"launch isolated shell");
         try {
             Check(AssignProcessToJobObject(job,proc.process),"attach job");
             // Ctrl+C is broadcast to the entire ConPTY console. The interactive
             // shell handles it; exiting the supervisor would close the Job and
             // kill the shell as well. Register after spawning the child.
-            if (line == null && !probe) Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) {
+            if (interactive) Console.CancelKeyPress += delegate(object sender, ConsoleCancelEventArgs e) {
                 if (e.SpecialKey == ConsoleSpecialKey.ControlC) e.Cancel = true;
             };
             Check(ResumeThread(proc.thread)!=uint.MaxValue,"start shell");

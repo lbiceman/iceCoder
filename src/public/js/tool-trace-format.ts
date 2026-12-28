@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 工具条 detail / status 格式化（run_command 后台、check 等）。
  * 与 src/web/tool-trace-format.ts 保持语义一致。
@@ -121,7 +120,7 @@ function parseCheckTaskResult(toolOutput) {
     if (typeof parsed.taskId !== 'string' || !parsed.taskId) return null;
     if (typeof parsed.status !== 'string') return null;
     const info = { taskId: parsed.taskId, status: parsed.status };
-    if (typeof parsed.exitCode === 'number') info.exitCode = parsed.exitCode;
+    if (typeof parsed.exitCode === 'number') return { ...info, exitCode: parsed.exitCode };
     return info;
   } catch (_e) {
     return null;

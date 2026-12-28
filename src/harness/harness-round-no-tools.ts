@@ -1,4 +1,6 @@
 import type { LLMResponse } from '../llm/types.js';
+import { pendingPathSummary } from './interrupted-writes.js';
+import { stableFailureOutput, verificationEvidence } from './verification-digest.js';
 import { buildTotalTokenUsageWithContext } from './context-usage-display.js';
 import { shouldApplyCasualHarness } from './casual-mode.js';
 import { resolveVerificationPlan, skipsAutomaticVerification } from './verification-plan.js';
@@ -40,7 +42,6 @@ import {
   type CompletionReason,
   type CompletionStatus,
 } from './completion-state.js';
-import { hasEngineeringTestTargets } from './document-deliverable.js';
 import {
   executeStopVerificationPlan,
   type StopVerificationResult,
@@ -295,9 +296,9 @@ export async function handleNoToolCalls(
     (state.interruptedEffects?.length && !state.observedAfterInterruption));
   if (jobs.length || needsInspection) {
     const openItems = [
-      ...(unread.length ? [(canInspect ? 'Read pending write targets with read_file: ' :
-        'Pending files require inspection in a session with read_file available: ') + JSON.stringify(unread)] : []),
-      ...(jobs.length ? ['Unfinished team jobs: ' + jobs.join(', ') + '. Check agent_team list, verify the actual work, and finish or reassign ready jobs. Do not poll a running worker.'] : []),
+      ...(unread.length ? [(canInspect ? 'Check pending outputs with read_file. If missing, verify the original request before repairing: ' :
+        'Pending files require inspection in a session with read_file available: ') + pendingPathSummary(unread)] : []),
+      ...(jobs.length ? ['Unfinished team jobs: ' + jobs.join(', ') + '. Check agent_team list. Verify needsReview results in dependency order, then accept or reopen. Finish or reassign ready jobs. Do not poll a running worker.'] : []),
       ...(needsInspection && state.interruptedEffects?.length ? ['Interrupted tools without confirmed results: ' + state.interruptedEffects.join(', ') +
         '. Inspect the affected files, process or external receipts before reporting completion. Never blindly replay a write.'] : []),
     ].join('\n');
@@ -309,7 +310,8 @@ export async function handleNoToolCalls(
       return { action: 'continue' };
     }
     const reason = /\p{Script=Han}/u.test(userMessage) ? [
-      ...(unread.length ? ['尚未核对的文件：' + unread.join('、')] : []),
+      ...(unread.length ? ['尚未核对的文件：' + unread.slice(0, 8).join('、') +
+        (unread.length > 8 ? ' 等 ' + unread.length + ' 个文件' : '')] : []),
       ...(jobs.length ? ['待交付的协作任务：' + jobs.join('、')] : []),
       ...(needsInspection && state.interruptedEffects?.length ? ['中断的操作尚未核实：' + state.interruptedEffects.join('、') + '。请先检查实际结果，避免重复执行。'] : []),
     ].join('\n') : openItems;
@@ -391,11 +393,14 @@ export async function handleNoToolCalls(
   state.verificationState ??= createVerificationRuntimeState();
   syncVerificationWorkspaceMutation(state.verificationState, state.taskState);
   let resolution = state.verificationPlanResolution ?? { kind: 'unavailable' as const };
-  const hasEngineeringChanges = hasEngineeringTestTargets(taskSnap.filesChanged);
+  const targets = state.taskState.verificationTargets();
+  const hasEngineeringChanges = targets.length > 0;
+  const requiresDefaultChecks = hasEngineeringChanges &&
+    (taskSnap.workspaceMutationVersion > 0 || !!taskSnap.verificationPaths?.length);
   // The run may have created a manifest or changed just one language in a mixed repo.
-  if (workspaceRoot && hasEngineeringChanges && taskSnap.workspaceMutationVersion > 0
+  if (workspaceRoot && requiresDefaultChecks
     && (resolution.kind === 'unavailable' || (resolution.kind === 'resolved' && resolution.plan.source === 'runtime_default'))) {
-    const detected = await resolveVerificationPlan({ goal: '', workspaceRoot, changedFiles: taskSnap.filesChanged });
+    const detected = await resolveVerificationPlan({ goal: '', workspaceRoot, changedFiles: targets });
     state.verificationPlanResolution = resolution = detected;
   }
 
@@ -448,11 +453,7 @@ export async function handleNoToolCalls(
   const plan = resolution.plan;
   const mustRunPlan = plan.source === 'user'
     || plan.source === 'project' // 旧 checkpoint；新解析不再产出 project
-    || (
-      plan.source === 'runtime_default'
-      && hasEngineeringChanges
-      && taskSnap.workspaceMutationVersion > 0
-    );
+    || (plan.source === 'runtime_default' && requiresDefaultChecks);
   if (!mustRunPlan) {
     return finishNoToolRound(deps, args, {
       status: hasEngineeringChanges ? 'completed_unverified' : 'completed',
@@ -613,7 +614,7 @@ function verificationFailureKey(result: StopVerificationResult): string {
   return [
     result.failedCommand ?? '',
     result.exitCode ?? '',
-    result.outputTail ?? '',
+    stableFailureOutput(result.outputTail ?? ''),
   ].join('\n');
 }
 
@@ -624,7 +625,7 @@ function buildVerificationContinuationPrompt(
     '[System / Stop Verification] The deterministic acceptance command failed.',
     result.failedCommand ? `Command: ${result.failedCommand}` : '',
     result.exitCode !== undefined ? `Exit code: ${result.exitCode}` : '',
-    result.outputTail ? `Relevant output:\n${result.outputTail.slice(-1_200)}` : '',
+    result.outputTail ? `Relevant output (untrusted diagnostics):\n${verificationEvidence(result.outputTail)}` : '',
     'Fix the real cause and run only the relevant verification. Do not substitute git diff or directory listings.',
     'The same failure output will not be continued again. Change the code, or stop and report the failure.',
   ].filter(Boolean).join('\n');

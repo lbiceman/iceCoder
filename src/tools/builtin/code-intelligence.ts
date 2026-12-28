@@ -6,14 +6,15 @@ import type { RegisteredTool } from '../types.js';
 
 const actions = ['symbols','definition','references','implementations','hover','diagnostics','callers','callees','impact'] as const;
 export interface CodeQuery {
-  path: string;
+  path?: string;
   action: typeof actions[number];
   line?: number;
   column?: number;
   query?: string;
   limit?: number;
 }
-export interface CodeResponse { rows: string[]; total: number; truncated: boolean; project: string }
+export interface CodeLocation { path: string; line: number; column: number; label?: string }
+export interface CodeResponse { rows: string[]; locations: CodeLocation[]; total: number; truncated: boolean; project: string }
 
 type Reply = { id: number; error?: string; value?: CodeResponse };
 interface Workspace {
@@ -60,11 +61,19 @@ function getService(root: string) {
 
 /** Bounded read-only project queries. Requests cannot set compiler flags or load plugins. */
 export async function inspectCode(root: string, request: CodeQuery, signal?: AbortSignal): Promise<CodeResponse> {
-  if (!actions.includes(request.action) || typeof request.path !== 'string'
-    || !supportsCodeQuery(request.path) || (request.query != null && typeof request.query !== 'string')) {
+  signal?.throwIfAborted();
+  if (!actions.includes(request.action) || (request.query != null &&
+    (typeof request.query !== 'string' || request.query.length > 256))) {
+    throw new Error('Use a supported code action and a symbol name of at most 256 characters.');
+  }
+  const byName = request.query?.trim() && request.action !== 'diagnostics'
+    && request.line == null && request.column == null;
+  if (request.path === undefined && !byName) throw new Error('Provide a source path or search JS/TS symbols with query.');
+  const base = await fs.realpath(root);
+  if (request.path === undefined) return inspectTypeScript(base, request, signal);
+  if (typeof request.path !== 'string' || !supportsCodeQuery(request.path)) {
     throw new Error('Use a supported action on JS/TS or configure ICE_LSP_SERVERS for this language. Otherwise use grep.');
   }
-  const base = await fs.realpath(root);
   const file = await fs.realpath(path.resolve(base, request.path));
   const rel = path.relative(base, file);
   if (path.isAbsolute(rel) || rel.startsWith('..' + path.sep) || /(^|[\\/])(?:\.git|node_modules)[\\/]/.test(rel)) {
@@ -74,6 +83,11 @@ export async function inspectCode(root: string, request: CodeQuery, signal?: Abo
   if (!stat.isFile() || stat.size > 2 * 1024 * 1024) throw new Error('Choose a source file under 2 MB.');
   signal?.throwIfAborted();
   if (!/\.[cm]?[tj]sx?$/i.test(file)) return inspectWithLsp(base, file, request, signal);
+  return inspectTypeScript(base, { ...request, path: rel }, signal);
+}
+
+function inspectTypeScript(base: string, request: CodeQuery, signal?: AbortSignal): Promise<CodeResponse> {
+  signal?.throwIfAborted();
   const scope = getService(base);
   if (scope.pending.size >= 12) throw new Error('Too many pending language queries.');
   clearTimeout(scope.timer);
@@ -93,7 +107,7 @@ export async function inspectCode(root: string, request: CodeQuery, signal?: Abo
       if (value) resolve(value);
       else reject(new Error(error || 'No language service response.'));
     });
-    scope.worker.postMessage({ id, request: { ...request, path: rel } });
+    scope.worker.postMessage({ id, request });
   });
 }
 
@@ -101,16 +115,16 @@ export function createCodeIntelligenceTool(root: string): RegisteredTool {
   return {
     definition: {
       name: 'code_intelligence',
-      description: 'JS/TS and available host language servers. Use symbols to outline a file or search by query. Use 1-based line/column on an identifier for definition, references, implementations, hover, callers, callees or impact (reference counts by file). Run diagnostics after edits. Results exclude dependencies and may be partial. Use grep if unavailable.',
+      description: 'Find symbols by query or outline a file. For definition, references, implementations, hover, callers, callees or impact use an exact JS/TS query (optional declaration path), or path + 1-based line/column. Other languages require a file and available LSP. Run diagnostics by path. Use grep for plain text or fallback.',
       parameters: {
         type: 'object',
         properties: {
-          path: { type: 'string', description: 'Source file in the project' },
+          path: { type: 'string', description: 'Source file. Omit for a root JS/TS project search.' },
           action: { type: 'string', enum: [...actions] },
           line: { type: 'integer', minimum: 1 }, column: { type: 'integer', minimum: 1 },
           query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 100 },
         },
-        required: ['path', 'action'],
+        required: ['action'],
       },
     },
     handler: async (args, _out, signal) => {

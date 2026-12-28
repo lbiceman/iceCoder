@@ -213,9 +213,9 @@ describe('Harness D-prime stop loop', () => {
     const commands: string[] = [];
     const run = harness(root, executorFor(
       root,
-      () => ({
+      (_command, attempt) => ({
         success: false,
-        output: '',
+        output: 'not ok 1 - counts\n  duration_ms: ' + attempt + '.28\n  actual: 3\n# duration_ms ' + attempt * 15,
         error: 'Command failed (exit code: 2)',
       }),
       commands,
@@ -421,7 +421,7 @@ describe('Harness D-prime stop loop', () => {
       (_command, invocation) => invocation === 1
         ? {
             success: false,
-            output: '',
+            output: 'src/a.ts(1,1): error TS2322: incompatible type\n' + 'progress\n'.repeat(900) + '1 failed',
             error: 'Command failed (exit code: 1)',
           }
         : { success: true, output: 'all green' },
@@ -446,6 +446,10 @@ describe('Harness D-prime stop loop', () => {
 
     expect(commands).toEqual(['npm test', 'npm test']);
     expect(result.completionStatus).toBe('completed');
+    const correction = (llm as ReturnType<typeof vi.fn>).mock.calls[2]?.[0];
+    expect(correction).toEqual(expect.arrayContaining([expect.objectContaining({
+      role: 'user', content: expect.stringMatching(/Stop Verification[\s\S]*src\/a\.ts\(1,1\): error TS2322[\s\S]*1 failed/),
+    })]));
     const saved = JSON.parse(await fs.readFile(
       path.join(sessionDir, 'stop-loop.checkpoint.json'),
       'utf8',
@@ -694,10 +698,10 @@ describe('Harness D-prime stop loop', () => {
 
     await fs.writeFile(path.join(root, 'pnpm-lock.yaml'), '', 'utf8');
     const changedPlan = harness(root, execute, sessionDir);
-    const changedResult = await changedPlan.run(
-      '实现功能。',
-      chat([final('新计划完成')]),
-    );
+    const afterDrift = chat([final('新计划完成')]);
+    const changedResult = await changedPlan.run('实现功能。',afterDrift);
+    expect(JSON.stringify((afterDrift as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]))
+      .toContain('Verification inputs changed');
 
     expect(changedResult.completionStatus).toBe('completed');
     expect(commands).toEqual(['npm test', 'pnpm test']);

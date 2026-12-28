@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 移动端工作 Tab 首页：Dashboard + 底部输入区（复用 ChatPage Composer）。
  * 远程扫码（/m/chat?token=）在同一 Shell 内展示全屏聊天，不进入二级页。

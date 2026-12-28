@@ -1,6 +1,80 @@
 import { expect, it } from 'vitest';
 import { TeamBoard } from '../../../src/harness/agents/team-board.js';
 
+it('persists independent review and hands off only accepted prerequisite results', () => {
+  let board = new TeamBoard(), n = 0;
+  function run(sender:string, action:string, job:string, fields = {}, id = String(++n)) {
+    return board.handle(sender,{id,name:'agent_team',arguments:{action,job,text:'report',...fields}});
+  }
+  run('parent','post','build',{require_review:true});
+  run('parent','post','test',{depends_on:['build']});
+  expect(run('parent','claim','build').success).toBe(false);
+  board.join('a','build');
+  run('a','claim','build');
+  run('a','finish','build',{text:'module.ts '+ 'x'.repeat(750)});
+  board.leave('a',true);
+  const saved = board.snapshot();
+  board = new TeamBoard();
+  board.begin(saved,true);
+  board.join('b','test');
+  expect(board.ready()).toEqual([]);
+  expect(run('b','accept','build').success).toBe(false);
+  expect(run('b','claim','test').success).toBe(false);
+  expect(run('parent','accept','build').success).toBe(true);
+  const result = run('b','claim_next','',{},'claim-id');
+  const {handoff} = JSON.parse(result.output);
+  expect(handoff).toEqual([{job:'build',summary:expect.stringMatching(/^module.ts .*…$/)}]);
+  expect(handoff[0].summary.length).toBe(400);
+  run('b','release','test');
+  expect(run('b','claim','test').success).toBe(true);
+  expect(run('b','claim_next','',{},'claim-id').success).toBe(false);
+  run('b','release','test');
+  run('parent','reopen','build');
+  expect(run('b','claim_next','',{},'claim-id').success).toBe(false);
+  expect(run('parent','claim_next','').success).toBe(false);
+});
+
+it('retains stale reports for review and never releases dependent jobs before their prerequisites',()=>{
+  let board = new TeamBoard(), n = 0;
+  const run = (action:string,job:string,depends_on:string[]=[],sender='parent') =>
+    board.handle(sender,{id:String(++n),name:'agent_team',arguments:{action,job,depends_on,text:'report'}}).success;
+  for (const [job,dep] of [['read',''],['patch','read'],['check','patch']]) {
+    expect(run('post',job,dep?[dep]:[])).toBe(true);
+    if (job === 'check') break;
+    expect(run('claim',job)).toBe(true);
+    expect(run('finish',job)).toBe(true);
+  }
+  board.requireReview();
+  const saved = board.snapshot();
+  board = new TeamBoard();
+  board.begin(saved,true);
+  board.join('helper','verify');
+  expect(board.ready()).toEqual([]);
+  expect(run('claim','check')).toBe(false);
+  expect(run('accept','patch')).toBe(false);
+  expect(run('accept','read',[],'helper')).toBe(false);
+  expect(run('accept','read')).toBe(true);
+  expect(board.unfinished()).toEqual(['patch','check']);
+  expect(run('accept','patch')).toBe(true);
+  expect(board.ready()).toEqual(['check']);
+  board.requireReview();
+  expect(run('reopen','read')).toBe(true);
+  expect(board.ready()).toEqual(['read']);
+});
+
+it('does not replay a prior workers claim after reassignment',()=>{
+  const board = new TeamBoard();
+  const call = (sender:string,action:string) => board.handle(sender,{name:'agent_team',id:action,
+    arguments:{job:'build',action,text:'compile'}}).success;
+  call('parent','post');
+  board.join('child','one');
+  expect(call('child','claim')).toBe(true);
+  board.leave('child');
+  expect(call('parent','claim')).toBe(true);
+  board.join('child','two');
+  expect(call('child','claim')).toBe(false);
+});
+
 it('restores dependency order without dead owners or duplicate acknowledgement',()=>{
   const b=new TeamBoard();
   b.join('worker','review');

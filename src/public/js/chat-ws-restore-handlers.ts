@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * ChatPage 的 WS 恢复/确认事件处理（从 chat-page.js 拆分，2026-08-11）。
@@ -31,8 +30,8 @@ export const ChatWsRestoreHandlers = (() => {
     let activeConfirmResolved = false;
 
     function dismissActiveConfirmModal(approved) {
-      if (window.Modal && typeof Modal.dismissActive === 'function') {
-        Modal.dismissActive(approved);
+      if (window.Modal && typeof window.Modal.dismissActive === 'function') {
+        window.Modal.dismissActive(approved);
       }
     }
 
@@ -135,7 +134,7 @@ export const ChatWsRestoreHandlers = (() => {
       }
 
       const confirmId = activeConfirmId;
-      Modal.confirm(modalOpts).then((ok) => {
+      window.Modal.confirm(modalOpts).then((ok) => {
         if (activeConfirmResolved) {
           activeConfirmId = null;
           activeConfirmResolved = false;

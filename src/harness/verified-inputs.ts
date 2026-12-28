@@ -57,13 +57,15 @@ function fingerprint(bytes: Uint8Array) {
   return createHash('sha256').update(bytes).digest('hex');
 }
 
-async function fileRow(root: string, name: string, stat: BigIntStats, generated: boolean, deadline: number, chunk: number) {
-  const absolute = path.join(root, name);
+// The timeout is always measured from scan start. Allow larger installations
+// more time for their extra stat calls, without extending an explicit limit.
+export function scanTimeoutMs(entries: number) {
+  const automatic = Math.max(6000, Math.min(12000, Math.ceil(entries * 0.15)));
+  return budget('ICE_VERIFICATION_TIMEOUT_MS', automatic, 30000);
+}
+
+async function fileRow(absolute: string, name: string, stat: BigIntStats, deadline: number, chunk: number) {
   const identity = signature(stat);
-  if ((stat.isDirectory() && path.basename(name) === 'node_modules') ||
-      (stat.isFile() && generated)) {
-    return [name, identity];
-  }
   if (!stat.isFile()) throw Error('unsupported file type');
   const saved = memo.get(absolute);
   if (saved?.identity === identity) return [name, String(stat.mode), saved.hash];
@@ -102,7 +104,7 @@ export function createFileDigester(root: string) {
       if (path.relative(target, await fs.realpath(target))) return '?';
       const stat = await fs.lstat(target, { bigint: true });
       if (!stat.isFile() || (remaining -= Number(stat.size)) < 0) return '?';
-      const row = await fileRow(root, rel, stat, false, deadline, chunk);
+      const row = await fileRow(target, rel, stat, deadline, chunk);
       return row[1] + ':' + row[2];
     } catch (error) {
       return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'missing' : '?';
@@ -191,14 +193,21 @@ export async function scanInputs(root: string, checkpoint?:string, report?: (met
     metrics.bytesRead += bytes;
     if (report) directory(file).bytesRead += bytes;
   };
-  const hash = createHash('sha256').update('workspace-inputs-v6');
+  const hash = createHash('sha256').update('workspace-inputs-v7');
   const chunk = budget('ICE_VERIFICATION_CHUNK_KIB', 128, 1024) * 1024;
   const maxDependencies = budget('ICE_VERIFICATION_MAX_DEPENDENCIES', 8192, 65536);
   let dependencies = 0;
-  const maxEntries = budget('ICE_VERIFICATION_MAX_ENTRIES', 65536, 262144);
-  const deadline = performance.now() + budget('ICE_VERIFICATION_TIMEOUT_MS', 6000, 30000);
+  const maxEntries = budget('ICE_VERIFICATION_MAX_ENTRIES', 131072, 262144);
+  let deadline = start + scanTimeoutMs(0);
   const files: string[] = [];
   const dirs = [''];
+  // Hash package manifests and declared entries. Cover the rest of each installed
+  // package by file identity, including dynamic imports and non-code assets.
+  const installed = new Set<string>();
+  const content = new Set<string>();
+  const packageRoots = new Set<string>();
+  const packageLists = new Set<string>();
+  const shims: string[] = [];
   const stateFiles = new Set<string>();
   if (typeof checkpoint === 'string' && checkpoint.endsWith('.checkpoint.json')) {
     const prefix = checkpoint.slice(0,-'.checkpoint.json'.length);
@@ -218,6 +227,7 @@ export async function scanInputs(root: string, checkpoint?:string, report?: (met
     }
     // Bound directory concurrency separately from package and file IO.
     for (let offset = 0; offset < dirs.length;) {
+      deadline = start + scanTimeoutMs(dirs.length + files.length + shims.length);
       if (performance.now() > deadline) return fail('time limit');
       const batch = dirs.slice(offset, offset + 32);
       offset += batch.length;
@@ -225,90 +235,94 @@ export async function scanInputs(root: string, checkpoint?:string, report?: (met
         const absolute = path.join(base, dir);
         if (!dir) return atRoot;
         if (path.relative(absolute, await fs.realpath(absolute))) throw Error('linked directory');
-        return fs.readdir(absolute, {withFileTypes:true});
+        const items = await fs.readdir(absolute, {withFileTypes:true});
+        if (packageRoots.has(dir) && items.some(item => item.name === 'package.json')) {
+          const manifest = path.join(dir,'package.json');
+          for (const entry of await dependencyEntries(base,dir,manifest,reserve)) content.add(entry);
+        }
+        return items;
       }));
       for (const [index, dir] of batch.entries()) {
         for (const item of pages[index]) {
           if (item.name === '.git') continue;
           const file = path.join(dir,item.name);
           if (stateFiles.has(file)) continue;
-          if (item.isDirectory() && item.name === 'node_modules'
-              && !(visible && packagedOutput(file.split(path.sep).join('/')))) {
-            files.push(file);
-            // A package can be replaced in-place without touching the root lockfile.
-            // Include installed manifests, including scoped and nested dependencies.
-            const packageDirs = [file];
-            for (const folder of packageDirs) {
-              if (performance.now() > deadline) return fail('time limit');
-              const children = await fs.readdir(path.join(base,folder),{withFileTypes:true});
-              const packages: string[] = [];
-              for (const child of children) {
-                if (child.name.startsWith('.')) continue;
-                const packagePath = path.join(folder,child.name);
-                if (child.isSymbolicLink()) return fail('linked dependency');
-                if (!child.isDirectory()) continue;
+          const dependency = installed.has(dir);
+          const modules = item.name === 'node_modules' && !packagedOutput(file.split(path.sep).join('/') + '/');
+          if (item.isDirectory()) {
+            // Unlinked package-manager stores and volatile caches are not installed
+            // packages. A link from an installed package always fails closed below.
+            if (packageLists.has(dir) && ['.pnpm','.cache','.vite','.vite-temp'].includes(item.name)) continue;
+            if (modules) {
+              files.push(file);
+              packageLists.add(file);
+            } else if (packageLists.has(dir)) {
+              if (item.name.startsWith('@')) packageLists.add(file);
+              else if (!item.name.startsWith('.')) {
                 if (++dependencies > maxDependencies) return fail('dependency limit');
-                if (child.name.startsWith('@')) packageDirs.push(packagePath);
-                else packages.push(packagePath);
-              }
-              for (let i=0; i<packages.length; i+=32) {
-                if (performance.now() > deadline) return fail('time limit');
-                await Promise.all(packages.slice(i,i+32).map(async pkg => {
-                  for (const leaf of ['package.json','node_modules']) {
-                    const relative = path.join(pkg,leaf);
-                    try {
-                      if (leaf === 'package.json') {
-                        files.push(relative, ...await dependencyEntries(base, pkg, relative, reserve));
-                      }
-                      else if ((await fs.lstat(path.join(base,relative))).isDirectory()) packageDirs.push(relative);
-                      else throw Error('unsafe dependency metadata');
-                    } catch (err) {
-                      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-                    }
-                  }
-                }));
-                if (dirs.length + files.length > maxEntries) return fail('entry limit');
+                packageRoots.add(file);
               }
             }
-            // Detect in-place package manager changes without walking every dependency.
-            for (const manifest of ['.package-lock.json','.modules.yaml','.yarn-integrity']) {
-              const relative = path.join(file,manifest);
-              try {
-                if (!(await fs.lstat(path.join(base,relative))).isFile()) return fail('linked dependency metadata');
-                files.push(relative);
-              } catch (err) {
-                if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-              }
-            }
-          }
-          else if (item.isDirectory()) dirs.push(file);
-          else if (item.isFile()) files.push(file);
-          else return fail('link or special file');
-          if (dirs.length + files.length > maxEntries) return fail('entry limit');
+            if (dependency || modules) installed.add(file);
+            dirs.push(file);
+          } else if (item.isSymbolicLink() && dependency && path.basename(dir) === '.bin'
+              && packageLists.has(path.dirname(dir))) {
+            // POSIX npm shims normally point directly at a script in a sibling package.
+            shims.push(file);
+          } else if (item.isFile()) {
+            if (dependency && (item.name === 'package.json' || packageLists.has(dir))) content.add(file);
+            files.push(file);
+          } else return fail(dependency || modules ? 'linked dependency' : 'link or special file');
+          if (dirs.length + files.length + shims.length > maxEntries) return fail('entry limit');
         }
+      }
+    }
+    deadline = start + scanTimeoutMs(dirs.length + files.length + shims.length);
+    if (shims.length) {
+      const covered = new Set(files);
+      for (const shim of shims.sort()) {
+        if (performance.now() > deadline) return fail('time limit');
+        const absolute = path.join(base,shim);
+        const link = await fs.readlink(absolute);
+        const target = path.relative(base,path.resolve(path.dirname(absolute),link));
+        // No link chains, external paths, unscanned caches or directory aliases.
+        if (!covered.has(target) || !installed.has(path.dirname(target)) ||
+            path.basename(target) === 'node_modules') return fail('linked dependency');
+        content.add(target);
+        hash.update(JSON.stringify([shim,link]));
       }
     }
     metrics.enumerationMs = Math.round(performance.now() - start);
     files.sort();
     metrics.files = files.length;
-    for (let i = 0; i < files.length; i += 64) {
+    for (let i = 0; i < files.length; i += 128) {
       if (performance.now() > deadline) return fail('time limit');
-      const names = files.slice(i,i+64);
-      const stats = await Promise.all(names.map(n => fs.lstat(path.join(base,n),{bigint:true})));
-      // Only known, Git-ignored build outputs use full stat identity instead
-      // of reading bytes. Local configuration and other ignored inputs are hashed.
-      const generated = names.map(name => isGenerated(name.split(path.sep).join('/'), visible));
+      const names = files.slice(i,i+128);
+      const paths = names.map(name => path.join(base, name));
+      const stats = await Promise.all(paths.map(file => fs.lstat(file,{bigint:true})));
+      const metadataOnly = names.map(name => {
+        const key = name.split(path.sep).join('/');
+        return isGenerated(key,visible) || (installed.has(path.dirname(name)) &&
+          !content.has(name) && !visible?.has(key));
+      });
       stats.forEach((stat,j) => {
         if (report) directory(names[j]).files++;
-        if (generated[j] || !stat.isFile()) metrics.metadataOnly++;
-        else if (memo.get(path.join(base,names[j]))?.identity === signature(stat)) metrics.cacheHits++;
+        if (metadataOnly[j] || !stat.isFile()) metrics.metadataOnly++;
+        else if (memo.get(paths[j])?.identity === signature(stat)) metrics.cacheHits++;
         else reserve(names[j], Number(stat.size));
       });
-      const rows = await Promise.all(names.map(async (name,j) => {
+      // Most installed files only need their stat signature. Avoid opening them
+      // or scheduling a second async operation for every metadata record.
+      const rows = await Promise.all(names.map((name,j) => {
+        const stat = stats[j];
+        if ((stat.isDirectory() && path.basename(name) === 'node_modules') ||
+            (stat.isFile() && metadataOnly[j])) return [name, signature(stat)];
         const at = report ? performance.now() : 0;
-        const row = await fileRow(base,name,stats[j],generated[j],deadline,chunk);
-        if (report) directory(name).readMs += Math.round(performance.now() - at);
-        return row;
+        const result = fileRow(paths[j],name,stat,deadline,chunk);
+        return report ? result.then(row => {
+          directory(name).readMs += Math.round(performance.now() - at);
+          return row;
+        }) : result;
       }));
       hash.update(JSON.stringify(rows));
     }

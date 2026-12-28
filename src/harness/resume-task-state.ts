@@ -1,7 +1,6 @@
 import type { UnifiedMessage } from '../llm/types.js';
-import type { RepoContext } from './repo-context.js';
-import type { TaskState } from './task-state.js';
-import { inferIntent } from './task-state.js';
+import { RepoContext } from './repo-context.js';
+import { inferIntent, TaskState } from './task-state.js';
 import { isResumeContinuationMessage } from './resume-goal.js';
 import { isPoisonedGoal, resolveSessionGoalAnchor } from './session-goal-anchor.js';
 import { bigramJaccard } from './harness-message-utils.js';
@@ -71,16 +70,11 @@ export function syncHydratedTaskState(
   if (isFreshQueryMessage(userMessage, snap.goal)) {
     // 新查询：与旧任务隔离，避免 verification gate 误判
     const freshGoal = userMessage.trim();
-    taskState.rebindGoal(freshGoal);
-    taskState.applySnapshot({
-      ...taskState.snapshot(),
-      goal: freshGoal,
-      intent: inferIntent(freshGoal),
-      filesRead: [],
-      filesChanged: [],
-      commandsRun: [],
-    });
-    return isPoisonedGoal(anchor) ? freshGoal : anchor;
+    // A partial reset lets old test inputs and write confirmations leak back
+    // through the repository snapshot on the next "continue".
+    taskState.applySnapshot(new TaskState(freshGoal).snapshot());
+    repoContext.applySnapshot(new RepoContext().snapshot());
+    return freshGoal;
   }
 
   if (isResumeContinuationMessage(userMessage)) {

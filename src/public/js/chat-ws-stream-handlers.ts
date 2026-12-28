@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * ChatPage 的 WS 流式事件处理（从 chat-page.js 拆分，2026-08-11）。
  * 职责：stream / reasoning_stream / stream_end / response / step / status / error / tool_output，
@@ -97,16 +96,15 @@ export const ChatWsStreamHandlers = (() => {
       Session.appendMessage(msg);
       const pending = ctx.getPendingTurnTokenUsage();
       if (pending) {
-        if (pending.messageId && !msg.id) {
-          msg.id = pending.messageId;
+        if (pending.messageId && !('id' in msg && msg.id)) {
+          Object.assign(msg, { id: pending.messageId });
         }
-        msg.turnTokenUsage = pending.usage || pending;
-        if (pending.usedModel) msg.usedModel = pending.usedModel;
+        Object.assign(msg, { turnTokenUsage: pending.usage || pending, ...(pending.usedModel ? { usedModel: pending.usedModel } : {}) });
         ctx.setPendingTurnTokenUsage(null);
       }
       Session.flushToolBatchLocal();
       UI.appendMessageEl(msg, Session.stripStatusTag);
-      if ((msg.turnTokenUsage || msg.usedModel) && UI.updateMessageTokenUsage) {
+      if (pending && UI.updateMessageTokenUsage) {
         UI.updateMessageTokenUsage(msg);
       }
       Session.saveMessages();

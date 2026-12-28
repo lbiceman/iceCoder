@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 import { looksLikeRunnableCommand } from './run-command-result.js';
+import { verificationExtension } from './document-deliverable.js';
 
 /** `project` 仅兼容旧 checkpoint；新解析不会再产出。 */
 export type VerificationPlanSource = 'user' | 'project' | 'runtime_default';
@@ -295,9 +296,10 @@ export async function discoverVerificationCommands(
   const commands = new Set<string>();
   const checked = new Set<string>();
   for (const file of options.changedFiles) {
-    if (!/\.(?:[cm]?[jt]sx?|vue|svelte|pyi?|go|rs|java|kts?|scala|groovy|[cf]s|swift|rb|php|c|cpp|cc|hpp|h|wasm)$/i.test(file)) continue;
+    const extension = verificationExtension(file);
+    if (!extension) continue;
     let dir = path.dirname(path.resolve(root, file));
-    const key = dir + '\0' + path.extname(file).toLowerCase();
+    const key = dir + '\0' + extension;
     if (checked.has(key)) continue;
     checked.add(key);
     let covered = false;
@@ -311,7 +313,7 @@ export async function discoverVerificationCommands(
         if (outside && (path.isAbsolute(outside) || outside === '..' || outside.startsWith('..' + path.sep))) return [];
         byDir.set(dir, actual ? await inspectTestDirectory(dir, options.onWarning) : []);
       }
-      const entry = byDir.get(dir)!.find(e => e.match.test(file));
+      const entry = byDir.get(dir)!.find(e => e.match.test('.' + extension));
       if (entry) {
         // Only interpolate normal folder names, never shell metacharacters or environment expansions.
         if (rel && (!/^[\p{L}\p{N}_.@/ -]+$/u.test(rel) || rel.trim() !== rel)) return [];
@@ -348,7 +350,7 @@ async function inspectTestDirectory(root: string, onWarning?: ResolveVerificatio
   const entries: { match: RegExp; command: string }[] = [];
   const add = (match: RegExp, command: string) => entries.push({ match, command });
   const win = process.platform === 'win32';
-  const js = await resolveNodeTestCommand(root, onWarning);
+  const js = files.has('package.json') ? await resolveNodeTestCommand(root, onWarning) : null;
   if (js) add(/\.(?:[cm]?[jt]sx?|vue|svelte)$/i, js);
   const isPythonTest = (file: string) => /^(?:test_.*|.*_test|tests?)\.py$/.test(file);
   const rootTests = [...files].filter(isPythonTest);
@@ -409,14 +411,19 @@ async function resolveNodeTestCommand(
   }
 
   try {
-    const packageJson = JSON.parse(rawManifest) as { scripts?: { test?: unknown } };
+    const packageJson = JSON.parse(rawManifest) as { scripts?: { test?: unknown }; packageManager?: unknown };
     if (
       !packageJson.scripts
       || typeof packageJson.scripts.test !== 'string'
       || !packageJson.scripts.test.trim()
+      || /^echo\s+["']?Error: no test specified["']?\s*&&\s*exit\s+1\s*$/i.test(packageJson.scripts.test.trim())
     ) {
       return null;
     }
+    // Never interpolate a manifest value into a shell command.
+    const manager = typeof packageJson.packageManager === 'string'
+      ? /^(npm|pnpm|yarn|bun)@\d[0-9a-zA-Z.+-]*$/.exec(packageJson.packageManager)?.[1] : undefined;
+    if (manager) return manager + ' test';
   } catch (error) {
     emitWarning(onWarning, warningFromError(
       'malformed',

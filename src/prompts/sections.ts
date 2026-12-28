@@ -228,10 +228,12 @@ ${has('patch_file') ? '- patch_file: preferred for multi-line or large-file edit
 ${has('append_file') ? '- append_file: append content to a file.' : ''}
 ${has('batch_edit_file') ? '- batch_edit_file: several search/replace operations in one call.' : ''}`
       : '',
-    !compact && hasAny('glob', 'grep', 'web_search', 'fetch_url')
+    !compact && hasAny('glob', 'grep', 'code_intelligence', 'web_search', 'fetch_url')
       ? `## Search
-Use only available search tools: ${['glob', 'grep', 'web_search', 'fetch_url'].filter(has).join(', ')}.`
+Use only available search tools: ${['glob', 'grep', 'code_intelligence', 'web_search', 'fetch_url'].filter(has).join(', ')}.`
       : '',
+    has('code_intelligence') && has('grep')
+      ? 'Use grep for text. Use code_intelligence for symbols and callers. Try the JS/TS name as query before reading whole files.' : '',
     hasAny('run_command', 'git')
       ? `## Commands
 ${has('run_command') ? '- run_command: non-Git commands.' : ''}

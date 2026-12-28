@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 「知识库」页签：代理、技能、记忆、规则（#/agents、#/skills、#/memory、#/rules；移动端 mAgents、mSkills、mMemory、mRules），

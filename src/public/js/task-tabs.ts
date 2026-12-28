@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 「任务」页签：定时、待办是两个路由（#/tasks、#/todos；移动端 mTasks、mTodos）。

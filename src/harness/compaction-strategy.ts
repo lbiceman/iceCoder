@@ -44,6 +44,15 @@ export const FILE_TOOLS_PRESERVE_FULL_OUTPUT = FILE_TOOLS_NEVER_MICROCLEAR;
 
 const OLD_TOOL_STUB = '[Old tool result cleared for context]';
 
+/** Prefer the original outcome. Older records and background checks may only carry text. */
+export function failedDuringCompaction(msg: UnifiedMessage, toolName?: string): boolean {
+  if (msg.toolResultMeta?.success === false) return true;
+  const text = typeof msg.content === 'string' ? msg.content : '';
+  if (toolName === 'run_command' && looksLikeFailedRunCommandOutput(text)) return true;
+  return msg.toolResultMeta?.success === undefined &&
+    /^(?:Tool execution error|工具执行错误|工具调用被拒绝|\[failed\]|\[失败\])/i.test(text.trimStart());
+}
+
 /** 硬压缩时必须保留在 recent 后缀的消息（C 类纠偏等） */
 export function shouldPreserveMessageOnCompaction(msg: UnifiedMessage): boolean {
   return msg.preserveOnCompaction === true;
@@ -262,9 +271,7 @@ export function buildClearedToolResultStub(input: {
       + `This placeholder is NOT the file content. To see it again: ${reread} — `
       + 'this returns the file\'s CURRENT content, which may differ if the file changed since.';
   }
-  const status = typeof msg.content === 'string' && /^(Tool execution error|工具执行错误|工具调用被拒绝)/.test(msg.content)
-    ? 'failed'
-    : 'succeeded';
+  const status = failedDuringCompaction(msg, toolName) ? 'failed' : msg.toolResultMeta?.success ? 'succeeded' : 'unknown';
   const head = `${OLD_TOOL_STUB} tool=${toolName} status=${status} (${size}).${why} This placeholder is NOT the tool output.`;
   if (meta?.spillPath) {
     return `${head} Full original output saved at: ${meta.spillPath} — read it with ${spillReadHint(meta.spillPath)}.`;
@@ -312,7 +319,7 @@ export function applyLightMicrocompactToolClear(
     } else {
       if (FILE_TOOLS_NEVER_MICROCLEAR.has(toolName)) return msg;
       if (!LIGHT_MICROCLEAR_TOOLS.has(toolName)) return msg;
-      if (toolName === 'run_command' && looksLikeFailedRunCommandOutput(msg.content)) return msg;
+      if (failedDuringCompaction(msg, toolName)) return msg;
       // 没落盘的短结果清掉就找不回，省下的也不多
       if (!msg.toolResultMeta?.spillPath && toolResultViewText(msg).length <= SPILL_ALWAYS_MIN_CHARS) return msg;
       stub = buildClearedToolResultStub({ msg, toolName, args });

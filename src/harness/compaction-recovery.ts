@@ -1,4 +1,5 @@
 import { estimateMessageTokens } from '../llm/token-estimator.js';
+import { pendingPathSummary } from './interrupted-writes.js';
 import type { UnifiedMessage } from '../llm/types.js';
 import type { TaskStateSnapshot, RepoContextSnapshot } from '../types/runtime-snapshot.js';
 import type { CompletionFactsView } from './completion-facts-view.js';
@@ -142,10 +143,12 @@ export function buildRecoveryMessage(
   const testCommands = uniqueLatest(repoContext.testCommands);
   const verification = completionFacts.verificationSignal();
   const requiredBlockers = completionFacts.requiredBlockers();
+  const blocker = requiredBlockers.find(item => item.status === 'failed') ?? requiredBlockers[0];
+  const evidence = verification.evidenceRefs.slice(-2).join(', ');
   const pendingOperation = completionFacts.hasPendingOperation();
   const action = nextRecoveryAction(taskState, repoContext, completionFacts);
   const goal = truncateForRecovery(taskState.goal, DEFAULT_RUNTIME_RECOVERY_CAPS.goalChars);
-  const pendingPaths = interruptedTargets?.length ? JSON.stringify(interruptedTargets.slice(0,20)) : '';
+  const pendingPaths = interruptedTargets?.length ? pendingPathSummary(interruptedTargets) : '';
 
   const criticalState = (goalChars: number) => [
     '## Critical Task State',
@@ -160,6 +163,8 @@ export function buildRecoveryMessage(
     `- phase: ${taskState.phase}`,
     `- verificationSignal: ${verification.status}`,
     `- requiredCompletionBlockers: ${requiredBlockers.length}`,
+    ...(blocker ? ['- outstanding: ' + truncateForRecovery(blocker.label, Math.min(goalChars, 150))] : []),
+    ...(evidence ? ['- verification evidence: ' + truncateForRecovery(evidence, Math.min(goalChars, 120))] : []),
     `- pendingOperation: ${pendingOperation}`,
     `- nextAction: ${action}`,
   ];

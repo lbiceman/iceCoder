@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from '../../i18n.ts';
 /**
  * 移动端待办页：wrapper 复用 TodosPage render。

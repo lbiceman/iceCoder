@@ -82,6 +82,10 @@ export function shortcutGroups(k = keys): ShortcutGroup[] {
       [tr('文件内查找下一处', 'Find next match in file'), 'Enter'],
       [tr('文件内查找上一处', 'Find previous match in file'), 'Shift+Enter'],
       [tr('跳转到标识符定义', 'Go to symbol definition'), 'F12', k.modifier + '+' + click],
+      [tr('查找标识符引用', 'Find symbol references'), 'Shift+F12'],
+      [tr('选择引用结果', 'Select a reference'), '↑', '↓'],
+      [tr('打开所选引用', 'Open selected reference'), 'Enter'],
+      [tr('关闭引用列表', 'Close references'), 'Esc'],
       [tr('从定义返回调用位置', 'Go back to caller'), k.caller],
     ]},
     { title: tr('终端', 'Terminal'), items: [

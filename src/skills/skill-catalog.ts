@@ -8,6 +8,10 @@ import type { RegisteredTool } from '../tools/types.js';
 const PROJECT_DIRS = ['.icecoder/skills', '.agents/skills', '.claude/skills', '.opencode/skills', '.codex/skills'];
 const MAX_ITEMS = 256;
 const MAX_BYTES = 256 * 1024;
+const keyOf = (name: string) => name.trim().normalize('NFKC').toLowerCase();
+function skillBody(raw: string) {
+  return raw.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').trim();
+}
 
 interface CatalogEntry {
   id: string;
@@ -44,6 +48,27 @@ async function readBounded(root: string, filename: string, headerOnly: boolean):
   } finally { await handle.close(); }
 }
 
+/** Enumerate bundled documentation on demand. Bound both the listing and the
+ * directory walk, even when a third-party bundle contains many empty folders. */
+async function bundledResources(folder:string) {
+  if (!(await isPlainDirectory(folder))) return [];
+  const names:string[]=[];
+  const queue = ['references','examples','assets'];
+  for (const group of queue) {
+    const sub = path.join(folder,group);
+    if (!(await isPlainDirectory(sub))) continue;
+    const entries = await fs.readdir(sub,{withFileTypes:true}).catch(()=>[]);
+    for (const entry of entries.sort((a,b)=>a.name.localeCompare(b.name))) {
+      if (!NAME.test(entry.name)) continue;
+      const name = group + '/' + entry.name;
+      if (entry.isDirectory() && queue.length < 24 && group.split('/').length < 3) queue.push(name);
+      if (entry.isFile() && /\.(md|txt|json|yaml|yml|csv)$/i.test(entry.name)) names.push(name);
+      if (names.length >= 40) return names;
+    }
+  }
+  return names;
+}
+
 async function directoryEntries(workspace: string, relative: string, source: CatalogEntry['source']) {
   let dir = workspace;
   for (const part of relative.split('/').filter(Boolean)) {
@@ -72,27 +97,18 @@ async function directoryEntries(workspace: string, relative: string, source: Cat
   for (let offset = 0; offset < candidates.length; offset += 12) {
     const batch = await Promise.allSettled(candidates.slice(offset, offset + 12).map(async file => {
       const filename = path.join(root, file);
-      const info = metadata(await readBounded(root, filename, true));
+      const header = await readBounded(root, filename, true);
+      // Do not index a partial front matter block as an automatically invokable skill.
+      if (/^\uFEFF?---\r?\n/.test(header) && !/\n---(?:\r?\n|$)/.test(header)) {
+        throw new Error('Incomplete skill metadata');
+      }
+      const info = metadata(header);
       const stem = /\/skill\.md$/i.test(file) ? file.split('/')[0] : path.basename(file).slice(0, -3);
       const name = info.name || stem;
       const id = NAME.test(stem) ? stem : name;
       if (!NAME.test(id)) throw new Error('Invalid skill name');
       const folder=path.dirname(filename);
-      const resources=async()=>{
-        if(!/\/skill\.md$/i.test(file) || !(await isPlainDirectory(folder)))return [];
-        const names:string[]=[];
-        for(const group of ['references','examples']){
-          const sub=path.join(folder,group);
-          if(!(await isPlainDirectory(sub)))continue;
-          for(const entry of await fs.readdir(sub,{withFileTypes:true})){
-            if(entry.isFile() && NAME.test(entry.name) && /\.(md|txt|json|yaml|yml|csv)$/i.test(entry.name)){
-              names.push(group+'/'+entry.name);
-            }
-            if(names.length>=40)return names;
-          }
-        }
-        return names;
-      };
+      const resources = async ():Promise<string[]> => /\/skill\.md$/i.test(file) ? bundledResources(folder) : [];
       return {
         ...info, id, name, source, location: relative ? relative + '/' + file : file,
         resources, read:()=>readBounded(root,filename,false),
@@ -100,8 +116,7 @@ async function directoryEntries(workspace: string, relative: string, source: Cat
           if(!(await resources()).includes(name))throw new Error('Unknown resource');
           return readBounded(folder,path.join(folder,name),false);
         },
-        load: async () => (await readBounded(root, filename, false))
-          .replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/, '').trim(),
+        load: async () => skillBody(await readBounded(root, filename, false)),
       };
     }));
     for (const item of batch) if (item.status === 'fulfilled') entries.push(item.value);
@@ -116,13 +131,29 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
   ]);
   const byId = new Map<string, CatalogEntry>();
   for (const entry of sets.flat()) {
-    const key = entry.id.toLowerCase();
+    const key = keyOf(entry.id);
     if (!byId.has(key)) byId.set(key, entry);
   }
   const entries = [...byId.values()];
-  const activated = new Set<string>();
-  const lookup = (id: string) => byId.get(id.toLowerCase()) ?? entries.find(entry =>
-    [entry.name, ...entry.aliases].some(label => label.toLowerCase() === id.toLowerCase()));
+  // Stable IDs outrank aliases. Never pick an ambiguous alias by directory order.
+  const aliases = new Map<string, Set<CatalogEntry>>();
+  for (const entry of entries) {
+    for (const label of [entry.name, ...entry.aliases]) {
+      const key = keyOf(label);
+      if (!aliases.has(key)) aliases.set(key, new Set());
+      aliases.get(key)!.add(entry);
+    }
+  }
+  const activated = new Map<string,string>();
+  let contextMessage: string | undefined;
+  const stillMatches = (requested: string, entry: CatalogEntry, info: ReturnType<typeof metadata>) =>
+    [entry.id, info.name ?? '', ...info.aliases].some(label => keyOf(label) === keyOf(requested));
+  const digest = (raw:string) => createHash('sha256').update(raw).digest('hex');
+  const lookup = (id: string) => {
+    const key = keyOf(id);
+    const candidates = aliases.get(key);
+    return byId.get(key) ?? (candidates?.size === 1 ? candidates.values().next().value : undefined);
+  };
   const index = createCapabilityIndex(entries.filter(entry => !entry.manual), entry => ({
     name: entry.id, description: entry.description, aliases: [entry.name, ...entry.phrases],
   }));
@@ -131,19 +162,23 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
       .map(({ id, name, description, source, location, version }) => ({ id, name, description, source, location, version }));
 
   async function explicitContext(message: string): Promise<string | undefined> {
-    const selected = new Set<CatalogEntry>();
+    const selected = new Map<CatalogEntry, string>();
     const plain = message.replace(/^\x60\x60\x60[\s\S]*?^\x60\x60\x60/gm, '').replace(/\x60[^\x60]*\x60/g, '');
-    for (const match of plain.matchAll(/(?:^|\s)(?:\$([\p{L}\p{N}_][\p{L}\p{N}_.-]*)|#project:([\p{L}\p{N}_.-]+)\.md)(?=$|\s|[，。！？,!?])/gu)) {
+    for (const match of plain.matchAll(/(?:^|[\s，。！？；：（、])(?:\$([\p{L}\p{N}_][\p{L}\p{N}_.-]*)|#project:([\p{L}\p{N}_.-]+)\.md)(?=$|\s|[，。！？；：）、,!?])/gu)) {
       const entry = lookup(match[1] || match[2]);
-      if (entry && (!match[2] || entry.source === 'project')) selected.add(entry);
+      if (entry && (!match[2] || entry.source === 'project')) selected.set(entry, match[1] || match[2]);
       if (selected.size >= 6) break;
     }
     const sections = [];
     let left = 16000;
-    for (const entry of selected) {
-      const body = await entry.load().catch(() => '');
-      if (!body) continue;
-      activated.add(entry.id);
+    activated.clear();
+    contextMessage = message;
+    for (const [entry, requested] of selected) {
+      if (left <= 0) break;
+      const raw = await entry.read().catch(() => '');
+      const body = skillBody(raw);
+      if (!body || !stillMatches(requested, entry, metadata(raw))) continue;
+      activated.set(entry.id, digest(raw));
       const chunk = body.slice(0, left);
       left -= chunk.length;
       sections.push('[Active Skill: ' + entry.id + ' (' + entry.location + ')]\n' + chunk
@@ -154,7 +189,8 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
 
   function tools(query: string): RegisteredTool[] {
     if (!entries.length) return [];
-    const suggestions = query.trim() ? search(query, 3).map(item => item.id) : [];
+    const suggestions = query.trim() ? search(query, 3).map(item => item.id)
+      .filter(id => query !== contextMessage || !activated.has(id)) : [];
     return [{
       definition: {
         name: 'search_skills',
@@ -175,11 +211,23 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
         },
       },
       handler: async args => {
-        const entry = lookup(String(args.id ?? ''));
-        const raw=await entry?.read().catch(()=>'');
-        const info=metadata(raw??'');
-        if (!entry || !raw || (info.manual && !activated.has(entry.id))) return { success: false, output: '', error: 'Unknown or unavailable skill' };
-        const body = args.resource===undefined ? raw.replace(/^\uFEFF?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/,'').trim()
+        const id = String(args.id ?? '');
+        const entry = lookup(id);
+        if (!entry) {
+          const choices = [...(aliases.get(keyOf(id)) ?? [])].filter(item => !item.manual).slice(0, 5);
+          if (choices.length) return {success:false, output:'', error:'Ambiguous skill. Choose an exact ID: '
+            + choices.map(item => item.id).join(', ')};
+          return {success:false, output:'', error:'Unknown skill. Use search_skills to find an exact ID.'};
+        }
+        const raw = await entry.read().catch(() => '');
+        const info = metadata(raw);
+        if (!raw || ((info.manual || entry.manual) && activated.get(entry.id) !== digest(raw))) {
+          return { success: false, output: '', error: 'Unknown or unavailable skill. Use a unique ID and explicitly select manual skills again after edits.' };
+        }
+        if (!stillMatches(id, entry, info)) {
+          return { success:false, output:'', error:'Skill alias changed. Use the exact ID or refresh skills.' };
+        }
+        const body = args.resource===undefined ? skillBody(raw)
           : await entry.resource(args.resource).catch(()=>'');
         if(!body)return {success:false,output:'',error:'Unknown or empty skill resource'};
         const revision = createHash('sha256').update(raw).update('\0').update(args.resource??'').update('\0').update(body).digest('hex');

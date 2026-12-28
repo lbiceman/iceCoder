@@ -3,7 +3,38 @@ import { createMcpSearch } from '../../src/mcp/tool-discovery.js';
 import { registeredDefinition } from '../../src/mcp/tool-catalog.js';
 import fixture from '../../scripts/discovery-eval-cases.json';
 
+it.each([
+  ['撤回到前一版，回滚已发布的版本','rollback','publish'],
+  ['回退最近的部署','rollback','deploy'],
+  ['cancel the scheduled deployment','cancel','deploy'],
+  ['恢复之前删除的文件','restore','delete'],
+])('does not activate the operation being reversed in %s',(request,inverse,forward)=>{
+  const pair=[forward,inverse].map(op=>registeredDefinition('provider',{command:'offline'},
+    {name:op+'_files',inputSchema:{type:'object'}},op+' files releases deployments'));
+  const result=createMcpSearch(pair)(request,'');
+  expect(result.ranked).toContain(pair[1]);
+  expect(result.keep(pair[0])).toBe(false);
+});
+
+it('keeps the requested operation distinct from relative clauses independently of provider names',()=>{
+  const tools=['search','delete','erase','purge','send','update'].map(action=>
+    registeredDefinition('other',{command:'offline'},{name:action+'_documents',inputSchema:{type:'object'}},action+' documents'));
+  const search=createMcpSearch(tools);
+  for (const verb of ['清空','编辑','发送','删除','上传','改写']) {
+    for (const time of ['昨天','去年','同事之前']) {
+      const result=search('检索'+time+verb+'过的文档','',10,['erase documents']);
+      expect(result.ranked.map(t=>t.name)).toEqual(['mcp_other_search_documents']);
+      expect(tools.filter(result.keep)).toEqual([tools[0]]);
+    }
+  }
+  expect(search('修改之前上传过的文档','').ranked[0]).toBe(tools[5]);
+  expect(search('删除上次编辑过的文档','').ranked[0]).toBe(tools[1]);
+});
+
 const cases: [string, string | null, string?][] = [
+  ['能不能帮忙列一下所有仓库', 'github_list_repositories','github_create_repository'],
+  ['请查项目里关于登录的议题', 'github_search_issues','github_update_issue'],
+  ['取消日程安排', 'calendar_list_events','calendar_create_event'],
   ['把这个库最近的提交记录给我看看','github_list_commits'],
   ['帮我开个 PR，目标分支是 main','github_create_pull_request'],
   ['这个 PR 的自动检查都绿了吗','github_get_pull_request_checks'],

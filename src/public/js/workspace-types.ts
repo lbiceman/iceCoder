@@ -6,7 +6,7 @@ export interface TabHost {
   page: HTMLElement;
   session: string;
   label: (name: string, title?: string) => void;
-  openFile: (file: string, line?: number) => void;
+  openFile: (file: string, line?: number, column?: number) => void;
   filesChanged: () => void;
   canReturn: () => boolean;
   returnToSource: () => boolean;
@@ -28,13 +28,14 @@ export interface TabView {
   dispose?: () => void;
   url?: string;
   navigate?: (url: URL) => void;
-  goToLine?: (line: number) => void;
+  goToLine?: (line: number, column?: number) => void;
 }
 
 export interface ViewPosition {
   top?: number;
   left?: number;
   line?: number;
+  column?: number;
   directory?: string;
   query?: string;
   folded?: number[];

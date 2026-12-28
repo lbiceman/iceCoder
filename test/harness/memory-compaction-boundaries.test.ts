@@ -6,6 +6,18 @@ import {
 import type { UnifiedMessage } from '../../src/llm/types.js';
 
 describe('long conversations and compaction', () => {
+  it('uses a write receipt in preference to output wording and rejects legacy error messages', () => {
+    const wrote = (content:string,success?:boolean) => hasMemoryWritesSince([
+      {role:'assistant',content:'',toolCalls:[{id:'a',name:'remember_project',arguments:{}}]},
+      {role:'tool',toolCallId:'a',content,toolResultMeta:success === undefined ? undefined : {
+        toolName:'remember_project',memoryWriteSucceeded:success,strategy:'full',originalChars:1,
+        originalTokens:1,injectedChars:1,injectedTokens:1,
+      }},
+    ],0,'.');
+    expect(wrote('Tool execution error: remember_required: explicit permission required')).toBe(false);
+    expect(wrote('Saved.',false)).toBe(false);
+    expect(wrote('示例文本里有工具执行错误',true)).toBe(true);
+  });
   it('uses the same conversation cursor for tool writes and extraction', () => {
     const history: UnifiedMessage[] = [
       { role: 'system', content: 'rules' },

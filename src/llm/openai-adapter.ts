@@ -6,6 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { appendToolDelta, finishToolStream, type ToolFragment } from './stream-tool-calls.js';
 import OpenAI from 'openai';
 import type {
   ContentBlock,
@@ -407,8 +408,8 @@ export class OpenAIAdapter implements ProviderAdapter {
 
           let fullContent = '';
           let reasoningContent = '';
-          let finishReason: LLMResponse['finishReason'] = 'stop';
-          const toolCalls: Map<number, { id: string; name: string; arguments: string }> = new Map();
+          let finishReason: LLMResponse['finishReason'] | undefined;
+          const toolCalls = new Map<number, ToolFragment>();
           let promptTokens = 0;
           let completionTokens = 0;
           let lastUsageExtras: ReturnType<typeof extractPromptCacheFromChatUsage> = {};
@@ -437,23 +438,7 @@ export class OpenAIAdapter implements ProviderAdapter {
                 callback({ channel: 'reasoning', delta: reasoningDelta }, false);
               }
 
-              // Handle tool calls in streaming
-              if (delta.tool_calls) {
-                for (const toolCall of delta.tool_calls) {
-                  const index = toolCall.index;
-                  if (!toolCalls.has(index)) {
-                    toolCalls.set(index, {
-                      id: toolCall.id || '',
-                      name: toolCall.function?.name || '',
-                      arguments: '',
-                    });
-                  }
-                  const existing = toolCalls.get(index)!;
-                  if (toolCall.id) existing.id = toolCall.id;
-                  if (toolCall.function?.name) existing.name = toolCall.function.name;
-                  if (toolCall.function?.arguments) existing.arguments += toolCall.function.arguments;
-                }
-              }
+              for (const call of delta.tool_calls ?? []) appendToolDelta(toolCalls, call);
             }
 
             if (chunkFinishReason) {
@@ -468,6 +453,7 @@ export class OpenAIAdapter implements ProviderAdapter {
             }
           }
 
+          const parsedToolCalls = finishToolStream(toolCalls, finishReason);
           callback('', true);
 
           const elapsed = Date.now() - startTime;
@@ -480,8 +466,6 @@ export class OpenAIAdapter implements ProviderAdapter {
             `[OpenAI] stream 完成 : ${elapsed}ms | tokens: ${promptTokens} | ${completionTokens}${streamCacheFrag}`,
           );
 
-          const parsedToolCalls = this.parseStreamToolCalls(toolCalls);
-
           return {
             content: fullContent,
             reasoningContent: reasoningContent || undefined,
@@ -493,7 +477,7 @@ export class OpenAIAdapter implements ProviderAdapter {
               provider: this.name,
               ...lastUsageExtras,
             },
-            finishReason,
+            finishReason: finishReason ?? 'stop',
           };
         },
       );
@@ -881,23 +865,6 @@ export class OpenAIAdapter implements ProviderAdapter {
         name: tc.function.name,
         arguments: this.safeParseJSON(tc.function.arguments),
       }));
-  }
-
-  /**
-   * Parse accumulated tool calls from streaming.
-   */
-  private parseStreamToolCalls(
-    toolCalls: Map<number, { id: string; name: string; arguments: string }>,
-  ): ToolCall[] {
-    const result: ToolCall[] = [];
-    for (const [, tc] of toolCalls) {
-      result.push({
-        id: tc.id,
-        name: tc.name,
-        arguments: this.safeParseJSON(tc.arguments),
-      });
-    }
-    return result;
   }
 
   /**

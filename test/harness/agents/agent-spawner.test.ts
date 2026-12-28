@@ -475,6 +475,28 @@ describe('AgentSpawner 并发与生命周期', () => {
     workspaceRoot: root,
   });
 
+  it('shares simultaneous identical explorations only, without spending another slot or replaying a stale report', async () => {
+    const control: StubControl = { started: [], active: 0, maxActive: 0 };
+    const ctx = parentCtx();
+    const spawner = new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId: 'm', persist: false, maxPerRun: 2,
+      createLlm: () => ({ chat: async () => final('x') }),
+      harnessFactory: stubFactory(control, async () => ({content:'unique result'})),
+    });
+    const run = (id:string, prompt = 'Trace calculate') => spawner.runTask({
+      id, name:'task', arguments:{prompt, subagent_type:'explore', description:id},
+    },ctx);
+    const [first, duplicate, other] = await Promise.all([run('a'), run('b'), run('c','Trace save')]);
+    expect(first.output).toContain('unique result');
+    expect(duplicate.output).toContain('task a');
+    expect(duplicate.output).not.toContain('unique result');
+    expect(other.success).toBe(true);
+    expect(control.started).toHaveLength(2);
+    spawner.beginParentRun();
+    expect((await run('d')).output).toContain('unique result');
+    expect(control.started).toHaveLength(3);
+  });
+
   it('同时派出 6 个时最多 4 个并行，其余排队', async () => {
     const control: StubControl = { started: [], active: 0, maxActive: 0 };
     const spawner = new AgentSpawner({
@@ -717,6 +739,31 @@ describe('Git worktree agents', () => {
       await Promise.all(trees.map(removeAgentWorktree));
     }
   });
+
+  it('combines independent same-file edits, avoids double counting, and leaves staging alone',async()=>{
+    const lines = Array.from({length:20}, (_,i) => 'line '+i+'\n');
+    const file = path.join(root,'a.txt');
+    await fs.writeFile(file,lines.join(''));
+    git('add','a.txt');
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','lines');
+    const tree = await createAgentWorktree(root,['a.txt']);
+    try {
+      const local = [...lines], child = [...lines];
+      local[3] = 'parent\n';
+      child[6] = 'worker\n';
+      await fs.writeFile(file,local.join(''));
+      await fs.writeFile(path.join(tree.root,'a.txt'),child.join(''));
+      git('add','a.txt');
+      await expect(mergeAgentWorktree(tree,async()=>{})).rejects.toThrow(/staged.*a\.txt/);
+      expect(git('show',':a.txt')).toContain('parent');
+      git('reset','-q','HEAD','--','a.txt');
+      expect(await mergeAgentWorktree(tree,async()=>{})).toMatchObject([{path:'a.txt',additions:1,deletions:1}]);
+      expect(await mergeAgentWorktree(tree,async()=>{})).toEqual([]);
+      local[6] = child[6];
+      expect((await fs.readFile(file,'utf8')).replaceAll('\r\n','\n')).toBe(local.join(''));
+      expect(git('diff','--cached')).toBe('');
+    } finally { await removeAgentWorktree(tree); }
+  },30000);
 
   it('imports selected uncommitted context, preserves the index and rejects dependency drift',async()=>{
     await fs.writeFile(path.join(root,'a.txt'),'staged\n');

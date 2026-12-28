@@ -37,6 +37,7 @@ function main() {
   };
 
   const child = spawn(process.execPath, [distEntry], {
+    windowsHide: true,
     cwd: bundleDir,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],

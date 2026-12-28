@@ -6,6 +6,7 @@ import { shouldApplyCasualHarness } from './casual-mode.js';
 import type { CompactionDeps } from './harness-compaction.js';
 import { maybeCompact } from './harness-compaction.js';
 import { resolveVerificationPlan } from './verification-plan.js';
+import { mcpEvidenceHint, reserveLookupAnswer, roundToolView } from './round-tool-view.js';
 import { composeBgStatusUserMessage } from './harness-bg-summary.js';
 import { formatBackgroundInjection } from './agents/agent-background-hub.js';
 import { mergeAgentFileChanges } from './agents/agent-merge.js';
@@ -73,7 +74,7 @@ export interface PrepareHarnessRoundArgs {
 }
 
 export type PrepareHarnessRoundResult =
-  | { action: 'continue'; normalizedMsgs: UnifiedMessage[]; round: number; maxTokens: number; acknowledge: () => Promise<void> }
+  | { action: 'continue'; normalizedMsgs: UnifiedMessage[]; requestTools: HarnessRunState['tools']; round: number; maxTokens: number; acknowledge: () => Promise<void> }
   | { action: 'stop'; result: HarnessResult };
 
 /** 用户在问以前记下的约定、偏好或配置。普通「上次测试失败」不算。 */
@@ -151,7 +152,7 @@ export async function prepareHarnessRound(
     state.verificationPlanResolution = await resolveVerificationPlan({
       goal: state.sessionGoalAnchor,
       workspaceRoot: deps.workspaceRoot,
-      changedFiles: state.taskState.snapshot().filesChanged,
+      changedFiles: state.taskState.verificationTargets(),
     });
   }
 
@@ -281,9 +282,21 @@ export async function prepareHarnessRound(
     state.taskSwitchInjected = true;
   }
 
+  const finishingLookup = reserveLookupAnswer(state, state.sessionGoalAnchor || userMessage,
+    deps.loopController.getRemainingRounds?.() ?? Infinity);
+  const offered = finishingLookup ? [] : roundToolView(state, userMessage, ephemeralBlocks);
+  // Re-evaluate after user supplements. The executor still checks the live write guard.
+  const requestTools = offered.some(t => t.name === 'remember_project') && !deps.memoryIntegration.canRequestProjectSave()
+    ? offered.filter(t => t.name !== 'remember_project') : offered;
+  const evidence = mcpEvidenceHint(msgs);
+  if (finishingLookup) {
+    ephemeralBlocks.push(/\p{Script=Han}/u.test(state.sessionGoalAnchor || userMessage)
+      ? '本轮是最后一次回答。仅根据实际返回的记录逐条核对用户条件和时间范围。证据充分时严格按用户指定的字段和格式作答。证据不足或操作未完成时明确说明，不猜测。'
+      : 'Last response. Check each returned record against all requested conditions and date ranges. Follow the requested fields and format exactly. Disclose missing evidence or unfinished actions. Do not guess.');
+  } else if (evidence) ephemeralBlocks.push(evidence);
   const { normalized: normalizedMsgs, budget: budgetCheck, maxTokens, removed, sentMemory, toolCost } =
     timeSync('prep_build_msgs', () => fitRequestWindow({
-      messages: msgs, blocks: ephemeralBlocks, tools: currentTools,
+      messages: msgs, blocks: ephemeralBlocks, tools: requestTools,
       sessionContext: deps.sessionContext,
       recall: state.requestMemory?.prompt, asksMemory: asksAboutRememberedContext(state.requestMemory?.query ?? ''),
       window: readEffectiveContextWindowTokens(),
@@ -342,5 +355,5 @@ export async function prepareHarnessRound(
     await spawner?.acknowledgeBackgroundResults(reports);
     bgStatus?.acknowledge();
   };
-  return { action: 'continue', normalizedMsgs, round, acknowledge, maxTokens };
+  return { action: 'continue', normalizedMsgs, requestTools, round, acknowledge, maxTokens };
 }

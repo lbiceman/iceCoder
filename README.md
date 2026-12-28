@@ -94,6 +94,7 @@ What the loop still enforces:
 - **Permission rules** (allow / confirm / deny); `skipPermissionChecks` never skips an explicit deny. Shell sandbox, host-process guard, workspace write boundary, and missing-file preflight.
 - **All-tools-failed ladder**: failure-evidence bundle at 2–6 consecutive failed rounds, strong warning at 7–9, `circuit_breaker` stop at ≥10. The first failed round keeps the tool result only. Same-arguments repeat failures get a hint.
 - **D′ stop-time verification**: engineering edits may run a bounded acceptance plan through the same permission and execution path as ordinary tool rounds.
+- Verification tracks shell edits, deleted sources and dependency manifests across affected packages. Long failure logs retain diagnostic lines and the final output for the repair turn.
 - No-tool recovery and micro/hard compaction with runtime re-injection.
 - **TaskState + RepoContext** track intent, phase, touched files, and verification status.
 - **CheckpointEngine v2** adds `runtimeV2` on the same `{sessionId}.checkpoint.json` (recent tools, failures, verification state). It saves on `tool_failed` / `verification_failed` / compaction / final draft, plus once at the end of each round. Old checkpoints that still carry branch-budget or execution-mode fields open normally; those fields are dropped.
@@ -112,6 +113,8 @@ In the default mode the parent agent calls **`task`** to run a full child Harnes
 
 - **`run_in_background: true`** returns an agent id immediately. The parent keeps working, polls with **`check_agent`**, or receives the report on a later round.
 - **Write leases** stop parallel sub-agents from editing the same file. A sub-agent cannot spawn another sub-agent, and cannot run history-changing git (`commit`, `push`, `reset`, `checkout`, and similar).
+- Post an `agent_team` job with `require_review: true` to require worker delivery and parent approval. After checking evidence, the parent uses `accept` to release dependent jobs with prerequisite summaries. Use `reopen` to reset a job and its dependents.
+- With `isolation: "worktree"` and `write_paths`, agents edit independent checkouts. Overlapping unstaged text edits go through a three-way merge in a temporary index. Conflicts or staged target changes leave the checkout available for review.
 - **Delegation cards** sit apart from that turn’s tool list. Collapsed, a card is the title, status, and the current line; the trail, report, and edits are inside. The child transcript opens read-only. Confirm dialogs name the sub-agent that asked.
 - The parent context only receives `[Agent Result]`. The child transcript stays out of it.
 
@@ -131,7 +134,9 @@ Other `/` commands: `/also` (inject a note while a turn is running), `/next` (qu
 
 Choose **Open project** on the welcome screen to start a session in a directory. **Review changes** shows staged and unstaged edits across the entire Git repository, including manual edits. Quote a line into the composer, stage or unstage a hunk, discard tracked text edits after confirmation, or commit the full index locally. **Worktrees** lets you choose a local branch, optionally copy tracked edits from HEAD, reopen existing checkouts, compare branches from their merge base, and prepare a local PR draft. Open the repository root to use these actions.
 
-Agents can query the built-in JS/TS language service and optional local stdio servers configured with `ICE_LSP_SERVERS`. Review can turn working-copy diagnostics into a draft fix request. Automatic verification discovers tests by changed package and tracks results separately by directory.
+In a source preview, click an identifier and press **F12** for its definition or **Shift+F12** for references, callers and callees. Filter long lists by file or symbol, select a result with **↑ / ↓**, press **Enter** to jump to its line and column, or press **Esc** to return to the source.
+
+Agents use ripgrep for text and can look up JS/TS symbols by name with the built-in language service. Other languages can use local stdio servers configured with `ICE_LSP_SERVERS`. Review can turn working-copy diagnostics into a draft fix request.
 
 **Context** shows estimated token use of saved messages, the latest available compaction counts, and recalled memory sources. Each Harness run keeps its model window across asynchronous calls. Recall and reinjection share a budget that includes metadata and formatting.
 
@@ -160,6 +165,8 @@ Long-term facts live as **Markdown** under `data/memory-files/` (no external vec
 - Export is a ZIP. To import, put the Markdown files back into the memory directory.
 
 ### Agent Skills and user rules
+
+Directory skills can bundle guides and templates under `references/`, `examples/` or `assets/`. Use `read_skill` to load listed text resources on demand. Listings include up to 40 files and two levels of subdirectories.
 
 Reusable **Markdown skill files** live under `data/skills/` (`ICE_SKILLS_DIR`).
 
@@ -198,10 +205,13 @@ Sidebar **CRUD** per session — isolated history, `session-notes`, checkpoints,
 Disk checkpoints bundle **task state and runtimeV2** (recent tools, failures, verification state, background tasks). Writes are serialized via the Harness tail.
 
 - After **hard compaction**, TaskState + RepoContext are re-injected.
+- Recovery checks up to 256 paths, prioritizing interrupted writes and recent changes. Incomplete snapshots or changed verification inputs require a fresh check.
 - **F5 / WS reconnect** uses `runningTurn` + checkpoint replay.
 - Legacy checkpoints without `runtimeV2` remain readable.
 
 ### Tools (built-in + MCP)
+
+MCP search follows composed parameter schemas and local references to `$defs` and `definitions`. Only selected field metadata and short enum values enter the local search index. No external schema downloads are needed.
 
 Default mode ships about **30** built-in tools: file read/write/patch, `glob` / `grep`, Git, `run_command`, search and URL fetch, Office / XMind / notebook parse, system filesystem browser, `image_read`, `undo_edit`, `env_info`, plus `task`, `check_agent`, and `scheduled_task`.
 
@@ -292,7 +302,7 @@ CLI / Web / WS / Mobile H5
 | [**使用文档**](./docs/使用文档.md) | **Commands** — install, dev, CLI, tests, benchmark |
 | [**Desktop build / node-pty**](./docs/使用文档.md#桌面打包electron) | Electron packaging, VS 2022, Windows SDK (Chinese) |
 | [**Shell collaboration / `/shell`**](./docs/shell协作模式.md) | Persistent PTY sessions (Chinese) |
-| [**Multi-agent design**](./docs/requirement/多agent协同.md) | `task` child Harness, including custom types and worktree isolation that are not built yet |
+| [**Multi-agent design**](./docs/requirement/多agent协同.md) | `task` child Harness and worktree isolation |
 | [PROJECT-GUIDE](./docs/PROJECT-GUIDE.md) | Architecture (some sections still describe the removed `request_analysis` path) |
 | [项目介绍](./docs/项目介绍.md) | Chinese architecture notes (same caveat; prefer this README and the source) |
 | [记忆系统详解](./docs/记忆系统详解.md) | Memory v2 |

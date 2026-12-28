@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 聊天历史区虚拟滚动（translateY + 前缀偏移 + 二分可见区 + 逐条 ResizeObserver）。
  * 尾部最近 1 轮用户对话由 chat-ui 真实 DOM 负责。
@@ -268,7 +267,7 @@ export const ChatVirtualHistory = (() => {
     /**
      * 更新偏移/总高前后用 DOM 锚点保持视口稳定（避免 F5 后首次遇到长消息时 scrollHeight 跳变）。
      */
-    function applyHeightDirty(dirtyFrom, opts) {
+    function applyHeightDirty(dirtyFrom, opts = null) {
       if (dirtyFrom < 0 || !units.length) return;
       opts = opts || {};
       const coords = getViewCoords();

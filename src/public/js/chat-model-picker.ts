@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 聊天底部模型下拉选择器。
@@ -113,10 +112,10 @@ export const ChatModelPicker = (() => {
       supportsVision: p.supportsVision !== undefined ? p.supportsVision : true,
       maxContextTokens: p.maxContextTokens,
       requestTimeoutMs: p.requestTimeoutMs,
+      ...(p.headers && typeof p.headers === 'object' ? {headers:p.headers} : {}),
+      ...(p.apiMode ? {apiMode:p.apiMode} : {}),
+      ...(p.reasoningEffort ? {reasoningEffort:p.reasoningEffort} : {}),
     };
-    if (p.headers && typeof p.headers === 'object') row.headers = p.headers;
-    if (p.apiMode) row.apiMode = p.apiMode;
-    if (p.reasoningEffort) row.reasoningEffort = p.reasoningEffort;
     if (overrides) {
       for (const key in overrides) {
         if (Object.prototype.hasOwnProperty.call(overrides, key)) row[key] = overrides[key];
@@ -163,7 +162,7 @@ export const ChatModelPicker = (() => {
         if (elLabel) {
           elLabel.textContent = def ? (resolveActiveModelName(def) || t('chat.unconfigured')) : t('chat.unconfigured');
         }
-        Notification.error(t('model.switchFailed', { message: err && err.message ? err.message : err }));
+        window.Notification.error(t('model.switchFailed', { message: err && err.message ? err.message : err }));
       });
   }
 
@@ -175,7 +174,7 @@ export const ChatModelPicker = (() => {
     Promise.resolve(ensure).then(() => {
       const items = buildItems();
       if (!items.length) {
-        Notification.info(t('model.none'));
+        window.Notification.info(t('model.none'));
         return;
       }
       // 如果在 await 期间用户已经切换到别的会话、或 dropdown 被关掉了，直接放弃

@@ -2,7 +2,22 @@ import path from 'node:path';
 import type { ToolCall } from '../llm/types.js';
 import type { OperationOutcome } from './operation-outcome.js';
 
-const directWrites = new Set(['write_file','append_file','edit_file','batch_edit_file']);
+import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
+
+export const MAX_RECOVERY_FILES = 256;
+
+// The prompt is a page of the outstanding work, never the persistence limit.
+export function pendingPathSummary(paths: readonly string[]) {
+  const page: string[] = [];
+  let size = 0;
+  for (const file of paths) {
+    const item = JSON.stringify(file).replaceAll('<','\\u003c').replaceAll('>','\\u003e');
+    if (page.length && (size + item.length > 960 || page.length === 20)) break;
+    size += item.length + 1;
+    page.push(item);
+  }
+  return '[' + page.join(',') + ']' + (paths.length > page.length ? ' (+' + (paths.length - page.length) + ')' : '');
+}
 
 /** Checkpoints may carry a relative target, never the raw call or file contents. */
 function relativeTarget(root: string, value: unknown) {
@@ -15,10 +30,10 @@ function relativeTarget(root: string, value: unknown) {
 export function boundedTargets(root: string, values: unknown) {
   if (!Array.isArray(values)) return [];
   const targets = new Set<string>();
-  for (const value of values.slice(0, 64)) {
+  for (const value of values.slice(0, MAX_RECOVERY_FILES * 2)) {
     const target = relativeTarget(root, value);
     if (target) targets.add(target);
-    if (targets.size === 20) break;
+    if (targets.size === MAX_RECOVERY_FILES) break;
   }
   return [...targets];
 }
@@ -28,7 +43,7 @@ function fileArgument(call: ToolCall) {
 }
 
 export function pendingWriteTargets(root: string, calls: readonly ToolCall[]) {
-  return boundedTargets(root, calls.filter(call=>directWrites.has(call.name))
+  return boundedTargets(root, calls.filter(call=>isIntentCheckpointWriteTool(call.name))
     .map(fileArgument));
 }
 

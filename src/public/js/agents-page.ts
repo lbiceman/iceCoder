@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 知识库 ·「代理」页签：用户自定义 Agent 的列表、新增、编辑与删除。

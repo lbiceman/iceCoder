@@ -43,8 +43,12 @@ export async function repairTarget(target: string, directory: boolean) {
 
 /** Never replace the DACL, take ownership, recurse, or request elevation. */
 export async function grantDataModify(target: string, directory = false) {
-  if (process.platform !== 'win32' || !await repairTarget(target, directory)) return false;
+  if (process.platform !== 'win32') return false;
+  const before = await repairTarget(target, directory);
+  if (!before) return false;
   const identity = await (sid ??= currentSid().catch(error => { sid = undefined; throw error; }));
+  const now = await repairTarget(target, directory);
+  if (!now || now.dev !== before.dev || now.ino !== before.ino) return false;
   await promisify(execFile)(path.join(system32, 'icacls.exe'), [path.resolve(target), '/grant', '*' + identity + ':M', '/L'], options);
   return true;
 }

@@ -9,14 +9,19 @@ import { inspectContinuity } from '../src/harness/checkpoint-continuity.js';
 import { Harness } from '../src/harness/harness.js';
 import { ToolExecutor } from '../src/tools/tool-executor.js';
 import { ToolRegistry } from '../src/tools/tool-registry.js';
+import { createFileTools } from '../src/tools/builtin/file-tools.js';
 
 const minutes = Number(process.argv.find(a => a.startsWith('--minutes='))?.slice(10) ?? 0);
-assert(process.argv.slice(2).length <= 1 && process.argv.slice(2).every(arg=>/^--minutes=\d+(\.\d+)?$/.test(arg)),
-  'Expected one optional --minutes=<duration>');
+const restarts = Number(process.argv.find(a => a.startsWith('--restarts='))?.slice(11) ?? 1);
+const flags = process.argv.slice(2);
+assert(flags.every(arg=>/^--(?:minutes=\d+(?:\.\d+)?|restarts=\d+)$/.test(arg))
+  && new Set(flags.map(a=>a.split('=')[0])).size === flags.length,'Use --minutes=<duration> and --restarts=<count>');
+assert(Number.isSafeInteger(restarts) && restarts >= 0 && restarts <= 100, 'Use --restarts=0..100');
 assert(Number.isFinite(minutes) && minutes >= 0 && minutes <= 1440, 'Use --minutes=0..1440, default one pass');
 const start = performance.now();
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('ICE_')));
-let exits = 0, reconnects = 0, passes = 0;
+let exits = 0, reconnects = 0, passes = 0, resumed = 0;
+let interruptedReads = 0, confirmed = 0;
 async function check(dir: string, args: string[], expected: number, marker?: string) {
   const child = spawn(process.execPath, ['--import','tsx',...args], {
     env: {...env, ICE_DATA_DIR:dir, ICE_DEFAULT_WORK_DIR:dir, ICE_CONFIG_PATH:path.join(dir,'config.json')},
@@ -59,6 +64,34 @@ async function resume(dir: string, root: string, phase: string) {
     throw e;
   });
   assert.equal(content,phase === 'before' ? null : phase === 'after' ? 'effect\n' : 'external mutation');
+  resumed++;
+}
+
+// Complete only after a real read, then load from disk once more to catch
+// stale uncertainty markers and duplicate edits across process boundaries.
+async function confirm(dir:string, root:string, expected:string) {
+  const registry = new ToolRegistry();
+  registry.register(createFileTools(root,'restart').find(t=>t.definition.name==='read_file')!);
+  const harness = new Harness({
+    context:{systemPrompt:'Inspect the recovered output.',tools:registry.getDefinitions()},memoryDisabled:true,
+    loop:{maxRounds:4},sessionId:'restart',sessionDir:dir,workspaceRoot:root,skipPermissionChecks:true,
+    workspaceLock:{lockedRoot:root,referenceReads:[]},
+  },new ToolExecutor(registry));
+  let calls = 0;
+  const result = await harness.run('继续',async messages=>{
+    const usage={provider:'local',inputTokens:16,outputTokens:10,totalTokens:26};
+    if (calls++ === 0) return {content:'',finishReason:'tool_calls',usage,
+      toolCalls:[{id:'verify',name:'read_file',arguments:{path:'result.txt'}}]};
+    assert(messages.some(m=>m.role==='tool' && m.toolCallId==='verify' && String(m.content).includes(expected.trim())));
+    return {content:'Confirmed',finishReason:'stop',usage};
+  });
+  assert.equal(result.completionStatus,'completed');
+  assert.equal(await readFile(path.join(root,'result.txt'),'utf8'),expected);
+  const saved = await new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'}).load();
+  assert(saved);
+  const state = await inspectContinuity(saved,[]);
+  assert.deepEqual([...state.interrupted,...state.unchecked,...state.missing],[]);
+  confirmed++;
 }
 
 do {
@@ -85,6 +118,24 @@ do {
         assert.deepEqual(state.unchecked,phase === 'before' ? [] : ['result.txt']);
       }
       await resume(dir,root,phase);
+      // A failed attempt to resume must not acknowledge the unknown effect.
+      // Start with a new runtime and independently reload the saved state.
+      if (phase !== 'durable') {
+        await resume(dir,root,phase);
+        const again = await new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'}).load();
+        assert(again && (await inspectContinuity(again,[])).interrupted.includes('write_file'));
+      }
+      // A repair performed outside the original process must survive further
+      // crashes during inspection. Each retry reloads the same on-disk session.
+      if (phase === 'before') await writeFile(file,'external repair',{flag:'wx'});
+      for (let n=0; n<restarts; n++) {
+        await check(dir,['test/harness/continuity-worker.ts',dir,'during-read'],74);
+        const current = await new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'}).load();
+        assert(current);
+        assert.deepEqual((await inspectContinuity(current,[])).unchecked,['result.txt']);
+        interruptedReads++;
+      }
+      await confirm(dir,root,phase === 'before' ? 'external repair' : phase === 'after' ? 'effect\n' : 'external mutation');
       exits++;
     } finally { await rm(dir,{recursive:true,force:true,maxRetries:5}); }
   }
@@ -96,6 +147,6 @@ do {
     await check(dir,[fixture,'recover'],0,'receipt recovered without replay');
     reconnects += 2;
   } finally { await rm(dir,{recursive:true,force:true,maxRetries:5}); }
-  console.log(JSON.stringify({passes:++passes,interruptedWrites:exits,receiptRecoveries:reconnects,
+  console.log(JSON.stringify({passes:++passes,interruptedWrites:exits,interruptedReads,receiptRecoveries:reconnects,resumed,confirmed,
     elapsedSeconds:Math.round((performance.now()-start)/1000)}));
 } while (performance.now()-start < minutes * 60000);

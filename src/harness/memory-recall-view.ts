@@ -47,12 +47,13 @@ export function filterMemoriesForExecutionIntent(query: string, memories: Memory
 
   const tokens = tokenize(query, { minWordLength: 2 });
   const filtered = memories.filter(memory => {
+    if (memory.evidenceStrength === 'explicit' && memory.level === 'hard_rule') return true;
     if (memory.type === 'project' || memory.type === 'reference') return true;
     return hasStrongMemoryMatch(tokens, memory);
   });
 
-  // 不让门控把所有上下文都清空；召回本身已做相关性判断。
-  return filtered.length > 0 ? filtered : memories;
+  // Empty is preferable to injecting unrelated prior tasks into an edit.
+  return filtered;
 }
 
 /**

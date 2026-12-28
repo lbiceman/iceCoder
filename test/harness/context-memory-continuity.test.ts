@@ -58,6 +58,35 @@ function memory(sessionId: string, onNotice?: (notice: string) => void) {
 }
 
 describe('long-running context and memory', () => {
+  it('updates a matching preference at the cap without authorizing creation or assistant-only evidence', async () => {
+    const sid = 'revise-preference';
+    const extract = async (input:string, value:string, filename='editor-layout.md') => {
+      const mem = memory(sid);
+      const messages = [user(input),assistant('Assistant-only example: 999 tabs')];
+      const chat = vi.fn(async (submitted:UnifiedMessage[]) => {
+        expect(JSON.stringify(submitted)).not.toContain('999 tabs');
+        return answer(JSON.stringify([{type:'user',memoryCategory:'stable_preference',filename,
+          name:'编辑器缩进',description:'编辑器缩进设置',content:value,confidence:.95,evidenceStrength:'explicit'}]));
+      });
+      mem.onLoopStart(input,{chat} as unknown as LLMAdapterInterface);
+      await mem.refreshRetainedMemories(messages);
+      await mem.onLoopEnd(messages,1,200,undefined,{stopReason:'model_done'});
+      await mem.drain(3000);
+      mem.dispose();
+      return chat.mock.calls.length;
+    };
+    const before = '编辑器缩进用两个空格';
+    const after = '编辑器缩进用四个空格';
+    expect(await extract('我喜欢'+before,before)).toBe(1);
+    expect(await extract('我喜欢换个图标','图标','unrelated.md')).toBe(0);
+    expect(await extract('我现在喜欢'+after,after,'new-file.md')).toBe(1);
+    expect(await readdir(userDir)).not.toContain('new-file.md');
+    expect(await extract('我现在喜欢'+after,after)).toBe(1);
+    const saved = await readFile(path.join(userDir,'editor-layout.md'),'utf8');
+    expect(saved).toContain(after);
+    expect(saved).not.toContain(before);
+    expect(sessionMemoryRuntime(sessionDir,sid,root,memoryDir).successful).toBe(1);
+  });
   it('preserves corrections across notes, repeated compression, emergency fork and pre-send trimming', async () => {
     const cp = new ContextCompactor({keepRecent:8, enableLLMSummary:false});
     const correction = '修正，打包必须使用 pnpm，禁止改动锁文件。';

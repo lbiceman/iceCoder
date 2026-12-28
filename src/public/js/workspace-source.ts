@@ -6,6 +6,7 @@ import type { TabHost, TabView } from './workspace-types.ts';
 import { action } from './views/preview-controls.ts';
 import { sourceSyntax } from './models/source-syntax.ts';
 import { renderSource } from './views/source-lines.ts';
+import { sourceLinks } from './views/source-links.ts';
 import { attachReference } from './workspace-references.ts';
 import type { ViewPosition } from './workspace-types.ts';
 
@@ -27,12 +28,12 @@ export function mountText(host: TabHost, file: string): TabView {
   let lines: string[] = [];
   let selected = -1;
   let info = '';
-  let requestedLine = 0;
+  let requested: {line:number; column?:number} | undefined;
   let matches: number[] = [];
   let source: ReturnType<typeof renderSource>;
   let restored: ViewPosition | undefined;
-  let lookup: AbortController;
   let column = 1;
+  const links = sourceLinks(host, file, code, status, () => ({ line: selected + 1, column }));
   const searchBar = el('div', 'workspace-find');
   const count = el('small');
   count.setAttribute('role', 'status');
@@ -84,21 +85,28 @@ export function mountText(host: TabHost, file: string): TabView {
   const definition = el('button', 'workspace-definition', wt('source.definition'));
   definition.title = wt('source.definitionHint');
   definition.disabled = true;
-  definition.onclick = () => void jump();
-  bar.append(path, el('small', '', wt('source.readOnly')), definition, findToggle, action('reload', wt('source.reload'), load), quote);
-  host.page.append(bar, searchBar, code, status);
+  definition.onclick = () => void links.jump();
+  bar.append(path, el('small', '', wt('source.readOnly')), definition, links.toggle, findToggle, action('reload', wt('source.reload'), load), quote);
+  host.page.append(bar, searchBar, links.panel, code, status);
 
-  function select(index: number, reveal = false) {
-    lookup?.abort();
+  function select(index: number, reveal = false, at?: number) {
+    links.reset();
     selected = index;
-    definition.disabled = index < 0;
+    definition.disabled = links.toggle.disabled = index < 0;
     column = 1;
     const position = matches.indexOf(selected);
     count.textContent = !find.value ? '' : (position + 1) + ' / ' + matches.length;
     status.textContent = selected < 0 ? info : file + ':' + (selected + 1);
     const from = position < 0 ? -1 : lines[selected].toLowerCase().indexOf(find.value.toLowerCase());
     if (from >= 0) column = from + 1;
-    source?.select(index, reveal, from < 0 ? undefined : { from, to: from + find.value.length });
+    let highlight = from < 0 ? undefined : { from, to: from + find.value.length };
+    if (at && at > 0 && at <= lines[index]?.length) {
+      column = at;
+      status.textContent += ':' + column;
+      const symbol = lines[index].slice(at - 1).match(/^[\p{ID_Continue}$]+/u)?.[0];
+      if (symbol) highlight = {from:at - 1, to:at - 1 + symbol.length};
+    }
+    source?.select(index, reveal, highlight);
   }
 
   function step(direction: number) {
@@ -119,48 +127,28 @@ export function mountText(host: TabHost, file: string): TabView {
     select(-1);
     status.textContent = wt('source.noMatches');
   }
-  function goToLine(line: number) {
-    requestedLine = line;
+  function goToLine(line: number, at?: number) {
+    requested = {line, column:at};
     if (!lines.length || find.disabled) return;
-    requestedLine = 0;
+    requested = undefined;
     find.value = '';
     search();
     if (line > lines.length) {
       status.textContent = wt('source.outside');
       return;
     }
-    select(line - 1, true);
+    select(line - 1, true, at);
   }
   find.oninput = () => search();
   find.onkeydown = event => {
     if (event.isComposing) return;
     if (event.key === 'Enter') step(event.shiftKey ? -1 : 1);
   };
-  async function jump() {
-    if (selected < 0) return;
-    lookup?.abort();
-    lookup = new AbortController();
-    const { signal } = lookup;
-    status.textContent = wt('source.finding');
-    try {
-      const res = await fetch('/api/workspace/definition', {method:'POST', signal,
-        headers:{'Content-Type':'application/json', 'X-Ice-Workspace':'1'},
-        body:JSON.stringify({sessionId:host.session, path:file, line:selected + 1, column})});
-      const data = await res.json();
-      if (signal.aborted || !host.isOpen() || host.page.hidden) return;
-      if (!res.ok) throw Error(data.error);
-      if (data.definition) {
-        status.textContent = file + ':' + (selected + 1);
-        host.openFile(data.definition.path, data.definition.line);
-      } else status.textContent = wt('source.noDefinition');
-    } catch (err) {
-      if (!signal.aborted) status.textContent = (err as Error).message;
-    }
-  }
   code.onkeydown = event => {
+    if (links.navigate(event)) return;
     if (event.key === 'F12' && selected >= 0) {
       event.preventDefault();
-      void jump();
+      void links.jump(event.shiftKey ? 'references' : 'definition');
     }
   };
   code.onclick = event => {
@@ -177,11 +165,11 @@ export function mountText(host: TabHost, file: string): TabView {
     }
     select(Number(row.dataset.line) - 1);
     column = Math.min(offset, Math.max(1, lines[selected].length));
-    if (event.ctrlKey || event.metaKey) void jump();
+    if (event.ctrlKey || event.metaKey) void links.jump();
   };
   async function load() {
     controller?.abort();
-    lookup?.abort();
+    links.reset();
     controller = new AbortController();
     const { signal } = controller;
     status.textContent = wt('source.loading');
@@ -200,7 +188,7 @@ export function mountText(host: TabHost, file: string): TabView {
       if (lines.length === nextLines.length && lines.every((line, i) => line === nextLines[i])) {
         info = summary;
         find.disabled = quote.disabled = false;
-        if (requestedLine) goToLine(requestedLine);
+        if (requested) goToLine(requested.line, requested.column);
         else status.textContent = selected >= 0 ? file + ':' + (selected + 1) : find.value ? wt('source.noMatches') : info;
         return;
       }
@@ -213,7 +201,7 @@ export function mountText(host: TabHost, file: string): TabView {
       source = renderSource(code, lines, syntax, restored?.folded || Array.from(source?.folded || []));
       info = summary;
       find.disabled = quote.disabled = false;
-      if (requestedLine) goToLine(requestedLine);
+      if (requested) goToLine(requested.line, requested.column);
       else {
         if (restored) {
           find.value = restored.query || '';
@@ -230,7 +218,7 @@ export function mountText(host: TabHost, file: string): TabView {
         source?.dispose();
         source = undefined;
         code.replaceChildren();
-        requestedLine = 0;
+        requested = undefined;
         lines = [];
         matches = [];
         find.value = '';
@@ -251,10 +239,10 @@ export function mountText(host: TabHost, file: string): TabView {
       if (target === 'file' && document.activeElement?.id !== 'chat-input') code.focus({ preventScroll: true });
     },
     goToLine,
-    position: () => restored || ({ top: code.scrollTop, left: code.scrollLeft, line: selected + 1,
+    position: () => restored || ({ top: code.scrollTop, left: code.scrollLeft, line: selected + 1, column,
       folded: Array.from(source?.folded || []), query:find.value }),
     restore(position) { restored = position; },
-    deactivate() { lookup?.abort(); },
-    dispose() { source?.dispose(); controller?.abort(); lookup?.abort(); },
+    deactivate() { links.reset(); },
+    dispose() { source?.dispose(); controller?.abort(); links.reset(); },
   };
 }

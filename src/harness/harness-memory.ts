@@ -3,6 +3,7 @@ import path from 'node:path';
 import { currentTurnMessages, sessionMemoryRuntime, type SessionMemoryRuntime } from './session-memory-runtime.js';
 import { updateSessionNotes } from './session-notes-writer.js';
 import { projectMemory, type RequestMemory } from './request-memory.js';
+import { independentObservation, revisionTargets, trackExtraction, waitForRelatedExtraction } from './memory-learning.js';
 import { readNotesVersion } from './notes-coverage.js';
 import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
 import { existsSync, promises as fs } from 'node:fs';
@@ -16,6 +17,7 @@ import { getScannerCache } from '../memory/file-memory/memory-scanner-cache.js';
 import { recallRelevantMemories, filterByContextRelevance, filterByBudget, invalidateRescueCache, scanRecallSources, dedupeConflictingMemories, LLM_RECALL_TIMEOUT_MS } from '../memory/file-memory/memory-recall.js';
 import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
 import { LLMMemoryExtractor } from '../memory/file-memory/memory-llm-extractor.js';
+import { autoExtractionLimit } from '../memory/file-memory/memory-config.js';
 import { MemoryDream } from '../memory/file-memory/memory-dream.js';
 import { scheduleAutoDream } from '../memory/file-memory/memory-dream-runner.js';
 import { getMemoryTelemetry } from '../memory/file-memory/memory-telemetry.js';
@@ -49,6 +51,7 @@ import {
 import {
   registerAgentMemoryWriteGuard,
   createRememberSignalWriteGuard,
+  hasExplicitRememberWriteRequest,
   declinesMemoryWrite,
   getOrCreateSessionLongTermMemoryWriteCap,
   releaseRememberGuard,
@@ -262,7 +265,11 @@ export class HarnessMemoryIntegration {
   private loopEndTotalInputTokens?: number;
   /** onLoopEnd 时已运行命令（ops 门控） */
   private loopEndCommandsRun: string[] = [];
-  /** 本会话已成功 Extract 写盘次数（≤1） */
+  private get learningScope() {
+    return JSON.stringify([path.resolve(this.memoryDir), path.resolve(this.workspaceRoot), resolveUserMemoryDir()]);
+  }
+
+  /** 本会话自动新增次数，更新已有主题不消耗新增额度。 */
   private get sessionSuccessfulExtractCount() { return this.runtime.successful; }
   private set sessionSuccessfulExtractCount(n: number) { this.runtime.successful = n; }
   /** 本会话 Extract 累计写盘条数 */
@@ -305,6 +312,10 @@ export class HarnessMemoryIntegration {
 
   addUserSupplement(text: string): void {
     if (!this.readOnly) this.supplements.push(text);
+  }
+
+  canRequestProjectSave(): boolean {
+    return !this.readOnly && hasExplicitRememberWriteRequest(this.activeUserMessageForGate());
   }
 
   get enabled(): boolean {
@@ -356,6 +367,7 @@ export class HarnessMemoryIntegration {
   async refreshRetainedMemories(messages: UnifiedMessage[]): Promise<void> {
     if (!this.refreshPending) return;
     this.refreshPending = false;
+    await waitForRelatedExtraction(this.learningScope, this.triggerUserMessage);
     const previous = new Set<string>();
     for (const msg of messages) {
       if (!isMemoryPrompt(msg) || typeof msg.content !== 'string') continue;
@@ -1099,6 +1111,8 @@ ${candidateList}`;
       commandsRun: ctx.commandsRun,
       extractionConfig: cfg,
       casualConfig: casualCfg,
+      hasUpdateTarget: !!ctx.revisionTargets?.length,
+      repeatedStatement: ctx.repeatedStatement,
     });
 
     if (gate.allow) {
@@ -1146,6 +1160,8 @@ ${candidateList}`;
    * 带 inProgress 互斥 + trailing run 机制。
    */
   private async _extractMemoriesImpl(ctx: ExtractionQueueContext): Promise<void> {
+    ctx.revisionTargets = revisionTargets(ctx.gateUserMessage, this.recallRows);
+    ctx.repeatedStatement = independentObservation(this.learningScope, this.sessionId, ctx.gateUserMessage);
     const decision = this.evaluateExtractDecision(ctx);
     if (!decision.allow) {
       await this.logExtractSkip(decision.reason ?? 'gate_denied').catch((e) =>
@@ -1160,7 +1176,8 @@ ${candidateList}`;
       return;
     }
 
-    await this._doExtract(ctx);
+    const finished = trackExtraction(this.learningScope,ctx.gateUserMessage);
+    try { await this._doExtract(ctx); } finally { finished(); }
   }
 
   /** 提取新消息。分块容量和会话写入上限共同限制单次工作量。 */
@@ -1218,6 +1235,7 @@ ${candidateList}`;
       }
 
       let totalWritten = 0;
+      let totalUpdated = 0;
       let totalDuration = 0;
       let usedPromptCache = false;
       let cacheActuallyHit = false;
@@ -1238,10 +1256,16 @@ ${candidateList}`;
           undefined,
           ctx.workspaceRoot ?? this.workspaceRoot,
           active,
+          {
+            targets: ctx.revisionTargets,
+            updateOnly: this.sessionSuccessfulExtractCount >= autoExtractionLimit(),
+            repeated: ctx.repeatedStatement,
+          },
         );
         if (!active()) return;
 
         totalWritten += result.writtenPaths.length;
+        totalUpdated += result.updatedPaths?.length ?? 0;
         totalDuration += result.duration;
         if (result.usedPromptCache) usedPromptCache = true;
         if (result.cacheActuallyHit) cacheActuallyHit = true;
@@ -1264,7 +1288,7 @@ ${candidateList}`;
       }).catch((e) => console.debug('[harness-memory] 记忆后台副作用失败:', e instanceof Error ? e.message : e));
 
       if (totalWritten > 0) {
-        this.sessionSuccessfulExtractCount++;
+        if (totalWritten > totalUpdated) this.sessionSuccessfulExtractCount++;
         this.sessionExtractWrittenCount += totalWritten;
         const cacheNote = usedPromptCache
           ? `(cache ${cacheActuallyHit ? 'HIT' : 'MISS'})`
@@ -1284,7 +1308,7 @@ ${candidateList}`;
         const summary = filenames
           .map(f => f.replace(/^(user|feedback|project|reference)_/, '').replace(/_/g, ' '))
           .join(', ');
-        this.notify(`💾 已记住：${summary}`);
+        this.notify(totalUpdated ? `💾 已更新记忆：${summary}` : `💾 已记住：${summary}`);
 
         // 记录最近确认的记忆（用于反馈检测）
         this.runtime.lastConfirmed = {

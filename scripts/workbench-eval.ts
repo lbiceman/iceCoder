@@ -108,6 +108,17 @@ try{
             ...nested ? [] : [{name:'src',path:workspaceRoot+'/src',isDirectory:true}],
           ]}});
         }
+        if (url.pathname === '/api/workspace/relations') {
+          const {action, path, line} = route.request().postDataJSON();
+          assert.equal(path, 'src/index.ts');
+          assert.equal(line, 2);
+          const label = action === 'references' ? 'useValue()' : 'calculate';
+          const locations = [{path:'src/index.ts',line:1,column:1,label}];
+          if (action === 'references') {
+            for (let i=1;i<7;i++) locations.push({path:'src/index.ts',line:1,column:1,label:'helper'+i});
+          }
+          return route.fulfill({json:{locations,total:locations.length}});
+        }
         if (url.pathname === '/api/workspace/text') {
           assert(['index.ts', 'src/index.ts'].includes(route.request().postDataJSON().path));
           if (width === 1280 && route.request().postDataJSON().path === 'index.ts') {
@@ -437,6 +448,26 @@ try{
         await dock.locator('.workspace-tools .summary-toggle').click();
         await summary.locator('.summary-file[title="src/index.ts"]').click();
         await dock.locator('.workspace-source').waitFor();
+        await dock.locator('.workspace-source:visible [data-line="2"]').click();
+        await dock.locator('.workspace-source:visible').press('Shift+F12');
+        const links = dock.locator('.workspace-links:visible');
+        await links.getByText('useValue()').waitFor();
+        const linkFilter = links.locator('input');
+        await linkFilter.fill('helper3');
+        await linkFilter.press('ArrowDown');
+        assert.equal(await links.locator('button:focus code').innerText(),'helper3');
+        await page.keyboard.press('Escape');
+        await dock.locator('.workspace-source:visible:focus').waitFor();
+        await page.keyboard.press('Shift+F12');
+        await links.getByText('useValue()').waitFor();
+        await links.locator('[data-relation="callers"]').click();
+        await links.getByText('calculate').waitFor();
+        await links.locator('[data-relation="callers"]').press('ArrowDown');
+        assert.equal(await links.locator('button:focus code').innerText(),'calculate');
+        await page.keyboard.press('Enter');
+        await dock.locator('.workspace-source:visible [data-line="1"].is-current').waitFor();
+        assert.equal(await dock.locator('.workspace-source:visible [data-line="1"] mark').innerText(),'one');
+        assert.equal(await links.count(), 0);
         await dock.locator('.preview-tab:has([aria-selected=true]) .preview-icon').click();
         await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
         assert.equal(await page.locator('dialog.ice-review').count(), 0);
@@ -484,7 +515,7 @@ try{
           assert.equal(await search.count(),0);
           await source.locator('[data-line="3"] .workspace-fold').click();
           await source.locator('[data-line="3"].is-folded').waitFor();
-          await dock.locator('.workspace-page:visible .workspace-bar button[aria-expanded=false]').click();
+          await dock.locator('.workspace-page:visible .workspace-bar').getByRole('button', { name: /在文件中查找|Find in file/ }).click();
           await search.fill('row 5000');
           await source.locator('[data-line="5000"] mark').waitFor();
           await search.fill('row 9999');

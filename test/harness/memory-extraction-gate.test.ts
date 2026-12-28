@@ -26,6 +26,14 @@ const base = {
 };
 
 describe('memory-extraction-gate', () => {
+  it('skips ordinary questions but retains mixed requests, corrections and opt-outs', () => {
+    const gate = (currentUserMessage:string) => evaluateMemoryExtractionGate({...base, currentUserMessage});
+    expect(gate('构建缓存应该如何清理？').allow).toBe(false);
+    expect(gate('How should I check the build?').allow).toBe(false);
+    expect(gate('我喜欢用简体中文，怎么打开这个文件？').allow).toBe(true);
+    expect(gate('以后用简洁格式，不要保存到长期记忆。').allow).toBe(false);
+  });
+
   it.each([
     '按我之前最后一次纠正的约定，打包工具、验收简称和禁止事项分别是什么？只输出三项，用竖线分隔，勿调用工具。',
     '我之前让你记住的交付标识是什么？',

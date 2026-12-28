@@ -88,13 +88,15 @@ export function createDeliveryPanel({id, host, area, feedback, pending, read, mu
       content.append(link);
     }
     const badges=el('div','ir-ci-state');
-    const state=el('strong','',view.verified?wt('delivery.passed')
-      :!view.matchesHead?wt('delivery.different')
+    const requests = (view.reviews?.decisions ?? []).filter(r=>r.state === 'changes_requested');
+    const reviewWarning = requests.length ? wt('delivery.changesPending') :
+      view.reviews?.partial ? wt('delivery.reviewsPending') : '';
+    const state=el('strong','',!view.matchesHead?wt('delivery.different')
       :view.dirty?wt('delivery.dirty')
       :!ci.complete?wt('delivery.incomplete')
       :ci.state==='failure'?wt('delivery.failed')
-      :ci.state==='pending'?wt('delivery.pending'):wt('delivery.unverified'));
-    state.dataset.state=view.verified?'ok':ci.state==='failure'?'error':'wait';
+      :ci.state==='pending'?wt('delivery.pending'):reviewWarning || (view.verified?wt('delivery.passed'):wt('delivery.unverified')));
+    state.dataset.state=view.verified && !reviewWarning?'ok':ci.state==='failure'?'error':'wait';
     badges.append(state,el('code','',view.matchesHead?short(head):'HEAD '+short(head)+' · origin '+short(pushed)));
     const watch=button(watching?wt('delivery.unwatch'):wt('delivery.watch'),()=>{
       watching = !watching;
@@ -135,7 +137,6 @@ export function createDeliveryPanel({id, host, area, feedback, pending, read, mu
     const failed=ci.details.filter(d=>!['success','skipped','neutral','pending'].includes(d.state));
     const recent=view.comments.filter(c=>c.current);
     const decisions = view.reviews?.decisions ?? [];
-    const requests = decisions.filter(r=>r.state === 'changes_requested');
     if (view.reviews?.partial) content.append(el('p','ir-change-note',wt('delivery.partialReviews')));
     if (decisions.length) {
       content.append(el('strong','',wt('delivery.reviewSummary',{approved:decisions.length-requests.length,changes:requests.length})));

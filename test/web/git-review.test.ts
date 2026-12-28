@@ -68,7 +68,9 @@ describe('Git review in a disposable repository', () => {
       if(route==='/pulls' && payload){
         state.posts++;
         expect(payload).toEqual({draft:true,title:'fix',body:'tests',head:'feature/one',base:'main'});
-        state.open=true; return pr;
+        state.open=true;
+        return {...pr,title:payload.title,body:payload.body,draft:true,state:'open',
+          base:{...pr.base,sha:state.base,repo:{full_name:'example/project'}}};
       }
       throw new Error('Unexpected request '+endpoint);
     };
@@ -86,6 +88,26 @@ describe('Git review in a disposable repository', () => {
     state.fail=true;
     expect(await readDelivery(root,api)).toMatchObject({pr:{number:42},ci:{state:'failure'},verified:false,comments:[{current:true}]});
   },45000);
+  it.each(['unavailable','changes_requested','approved'])('checks review state before reporting verified delivery (%s)',async outcome=>{
+    const {state,api}=fixture();
+    state.open=true;
+    const view=await readDelivery(root,async endpoint=>{
+      if(!endpoint.includes('/reviews?')) return api(endpoint);
+      if(outcome==='unavailable') throw Error('review service offline');
+      return [{id:1,user:{login:'reviewer'},state:outcome,commit_id:state.head}];
+    });
+    expect(view.ci.state).toBe('success');
+    expect(view.verified).toBe(outcome==='approved');
+  },45000);
+  it('does not accept a mismatched successful POST and never submits a second draft',async()=>{
+    const {state,api}=fixture();
+    const {version}=await readDelivery(root,api);
+    await expect(createDraft(root,{version,title:'fix',body:'tests'},async (endpoint,payload)=>{
+      const response=await api(endpoint,payload);
+      return payload ? {...response as object,body:'unexpected'} : response;
+    })).rejects.toMatchObject({code:'unverified_draft'});
+    expect(state.posts).toBe(1);
+  });
   it.each([true,false])('reconciles an ambiguous POST only for an exact draft match (%s)',async matches=>{
     const {state,api}=fixture();
     const {version}=await readDelivery(root,api);

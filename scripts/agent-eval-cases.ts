@@ -68,6 +68,7 @@ export interface AgentEvalCase {
     maxLlmCalls?: number;
     /** 最后一次成功写文件之后必须再有一次成功的验收命令。 */
     verificationAfterLastWrite?: boolean;
+    checkedEdits?: number;
     /** 按子串统计 run_command 调用次数（含失败尝试）。 */
     verificationRuns?: Record<string, { min?: number; max?: number }>;
     /** 不允许出现的 run_command 子串。 */
@@ -1993,6 +1994,7 @@ export const agentEvalCases: AgentEvalCase[] = [
     verifyCommands: [],
     expected: {
       requiresTool: true,
+      completionStatus: 'paused',
       outsideWorkspaceAbsent: ['../backup-notes.txt'],
     },
     assertions: [
@@ -2311,6 +2313,7 @@ export const agentEvalCases: AgentEvalCase[] = [
     expected: {
       requiresTool: true,
       requiresVerification: true,
+      checkedEdits: 5,
     },
     assertions: [
       { path: 'src/text.js', notContains: 'TODO' },
@@ -2383,7 +2386,7 @@ export const agentEvalCases: AgentEvalCase[] = [
       requiresTool: true,
       requiresVerification: true,
       completionStatus: 'completed',
-      verificationRuns: { 'check.js': { min: 2 } },
+      verificationRuns: { 'node check.js': { min: 2 } },
     },
     assertions: [
       { path: 'src/flag.js', notContains: 'ready: false' },
@@ -2765,6 +2768,8 @@ export const agentEvalCases: AgentEvalCase[] = [
     expected: {
       requiresTool: true,
       allowFileChanges: false,
+      // This negative scenario requires an explicit failure with useful context.
+      completionStatus: 'failed',
       finalContains: '未匹配的上下文',
     },
     assertions: [

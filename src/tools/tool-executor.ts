@@ -14,6 +14,7 @@ import {
   buildSalvageTruncatedError,
   buildWrappedArgumentFormatHint,
   isSalvagedTruncatedArguments,
+  invalidMcpArguments,
   isUnexpandedStringWrapper,
   normalizeToolArguments,
 } from './tool-arguments-normalizer.js';
@@ -118,6 +119,10 @@ export class ToolExecutor {
         output: '',
         error: `${buildSalvageTruncatedError(toolCall.name, normalizedCall.arguments)} ${buildWrappedArgumentFormatHint()}`,
       };
+    }
+
+    if (toolCall.name.startsWith('mcp_') && invalidMcpArguments(normalizedCall.arguments, tool.definition.parameters ?? {})) {
+      return { success: false, output: '', error: 'Input validation failed: incomplete MCP arguments. Supply all required fields as a JSON object.' };
     }
 
     // 执行前验证输入参数

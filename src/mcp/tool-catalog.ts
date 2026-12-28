@@ -63,9 +63,23 @@ export function namespaceOf(tool: ToolDefinition) {
  * Never stringify the whole schema or use examples/default values as synonyms. */
 function schemaText(root: unknown): string {
   const parts: string[] = [];
+  const seen = new Set<object>();
   let remaining = 48;
+  // Follow only referenced, local schema definitions. Do not fetch external
+  // schemas or walk unrelated $defs, credentials in examples, or recursive cycles.
+  function definition(ref: string) {
+    if (ref.length > 512 || !/^#\/(?:\$defs|definitions)\//.test(ref)) return;
+    let node = root;
+    for (const segment of ref.slice(2).split('/')) {
+      const key = segment.replaceAll('~1','/').replaceAll('~0','~');
+      if (!node || typeof node !== 'object' || !Object.hasOwn(node,key)) return;
+      node = (node as Record<string, unknown>)[key];
+    }
+    return node;
+  }
   function visit(value: unknown, depth: number) {
-    if (!value || typeof value !== 'object' || depth > 3 || --remaining < 0) return;
+    if (--remaining < 0 || !value || typeof value !== 'object' || depth > 6 || seen.has(value)) return;
+    seen.add(value);
     const node = value as Record<string, unknown>;
     for (const key of ['title','description']) {
       const s = node[key];
@@ -74,17 +88,22 @@ function schemaText(root: unknown): string {
     if (Array.isArray(node.enum)) {
       for (const s of node.enum.slice(0, 10)) if (typeof s === 'string') parts.push(s.slice(0, 48));
     }
+    if (depth === 6) return;
+    if (typeof node.$ref === 'string') visit(definition(node.$ref), depth + 1);
     const props = node.properties;
     if (props && typeof props === 'object') {
       for (const name in props) {
-        if (remaining <= 0 || depth === 3) break;
+        if (remaining <= 0) break;
         if (!Object.hasOwn(props, name)) continue;
         parts.push(name.slice(0, 80));
         visit((props as Record<string, unknown>)[name], depth + 1);
-        remaining--;
       }
     }
     if (node.items) visit(node.items, depth + 1);
+    for (const key of ['anyOf','oneOf','allOf']) {
+      const variants = node[key];
+      if (Array.isArray(variants)) for (const variant of variants.slice(0, 8)) visit(variant, depth + 1);
+    }
   }
   visit(root, 0);
   return parts.join(' ').slice(0, 2048);

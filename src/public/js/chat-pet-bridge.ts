@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 冰豆状态桥接模块
@@ -195,7 +194,7 @@ export const ChatPetBridge = (() => {
         success: opts.success !== false,
         summary: typeof opts.summary === 'string' ? opts.summary : '',
       };
-      if (opts.sessionId) payload.sessionId = opts.sessionId;
+      if (opts.sessionId) Object.assign(payload, { sessionId: opts.sessionId });
       window.iceDesktop.notifyTaskDone(payload);
     } catch (_e) { /* 通知失败不影响主流程 */ }
   }
@@ -223,7 +222,7 @@ export const ChatPetBridge = (() => {
    * 成功只报真正跑过工具的任务；失败把停因放进摘要。
    * 不注册任何常驻监听器（一次性读取配置后即发），无内存泄漏风险。
    */
-  function maybeNotifyTaskDone(opts) {
+  function maybeNotifyTaskDone(opts = null) {
     opts = opts || {};
     const success = opts.success !== false;
     try {
@@ -242,10 +241,10 @@ export const ChatPetBridge = (() => {
           ? summarizeUserPrompt()
           : (typeof opts.summary === 'string' ? opts.summary : ''),
       };
-      if (opts.sessionId) payload.sessionId = opts.sessionId;
+      if (opts.sessionId) Object.assign(payload, { sessionId: opts.sessionId });
       else if (window.ChatSessionStore && typeof window.ChatSessionStore.getActiveSessionId === 'function') {
         const sid = window.ChatSessionStore.getActiveSessionId();
-        if (sid) payload.sessionId = sid;
+        if (sid) Object.assign(payload, { sessionId: sid });
       }
       window.iceDesktop.notifyTaskDone(payload);
     } catch (_e) { /* 通知失败不影响主流程 */ }

@@ -67,6 +67,7 @@ interface Entry {
 
 function format(root: string, uri: string, request: CodeQuery, entries: Entry[], language: string): CodeResponse {
   const rows: string[] = [];
+  const locations: CodeResponse['locations'] = [];
   const limit = Math.min(100, Math.max(1, Number(request.limit) || 40));
   let total = 0;
   const add = (item: Entry) => {
@@ -77,6 +78,9 @@ function format(root: string, uri: string, request: CodeQuery, entries: Entry[],
     if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel) || /(^|[\\/])(?:node_modules|\.git)[\\/]/.test(rel)) return;
     const start = (at.selectionRange || at.targetSelectionRange || at.range)?.start;
     const label = item.message ?? item.name ?? '';
+    if (start && total < limit) locations.push({
+      path: rel.split(path.sep).join('/'), line: start.line + 1, column: start.character + 1, label: label.slice(0, 140),
+    });
     if (++total <= limit) rows.push([
       rel.split(path.sep).join('/') + (start ? ':' + (start.line + 1) + ':' + (start.character + 1) : ''),
       item.code, label.replace(/\s+/g, ' '),
@@ -84,7 +88,7 @@ function format(root: string, uri: string, request: CodeQuery, entries: Entry[],
     item.children?.forEach(add);
   };
   entries.forEach(add);
-  return { rows, total, truncated: total > rows.length, project: language + ' · LSP' };
+  return { rows, locations, total, truncated: total > rows.length, project: language + ' · LSP' };
 }
 
 let active = 0;

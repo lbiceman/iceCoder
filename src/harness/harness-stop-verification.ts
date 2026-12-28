@@ -1,4 +1,5 @@
 import type { ToolCall } from '../llm/types.js';
+import { verificationEvidence } from './verification-digest.js';
 import type { ToolResultStatus } from '../tools/types.js';
 import {
   extractRunCommandTaskId,
@@ -618,7 +619,7 @@ function outputTail(output: string, limit?: number): string | undefined {
 
 function boundedTail(value: string, limit?: number): string {
   const cap = positiveInteger(limit, DEFAULT_OUTPUT_TAIL_CHARS);
-  return value.length <= cap ? value : value.slice(-cap);
+  return verificationEvidence(value, cap);
 }
 
 function elapsedMs(now: () => number, startedAt: number, syntheticElapsedMs: number): number {

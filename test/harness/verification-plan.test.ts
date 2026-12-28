@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { TaskState } from '../../src/harness/task-state.js';
 
 import {
   buildVerificationPlan,
@@ -392,6 +393,35 @@ describe('resolveVerificationPlan', () => {
         commands: [{ command: 'npm test', required: true }],
       },
     });
+  });
+
+  it('restores affected packages for shell edits and deleted sources without inventing deliverables', async () => {
+    const root = temporaryWorkspace();
+    for (const dir of ['ui', 'api']) mkdirSync(join(root, dir));
+    writeJson(root, 'ui/package.json', { packageManager: 'pnpm@9.3.0', scripts: { test: 'vitest' } });
+    writeFileSync(join(root, 'api/go.mod'), 'module example.org/api');
+    const task = new TaskState('update dependencies');
+    task.recordCommandWorkspaceMutation(['ui/package.json', 'ui/pnpm-lock.yaml', 'notes.md']);
+    task.recordToolResult({ id: 'd', name: 'fs_operation', arguments: { operation: 'delete', path: 'api/old.go' } },
+      { success: true, output: '' });
+    const restored = new TaskState('');
+    restored.applySnapshot(task.snapshot());
+    expect(restored.snapshot().filesChanged).toEqual([]);
+    const options = { workspaceRoot: root, goal: '', changedFiles: restored.verificationTargets() };
+    expect(await resolveVerificationPlan(options)).toMatchObject({ plan: { commands: [
+      { command: 'cd "api" && go test ./...' }, { command: 'cd "ui" && pnpm test' },
+    ] } });
+    options.changedFiles.push('unknown/Cargo.lock');
+    expect(await resolveVerificationPlan(options)).toEqual({ kind: 'unavailable' });
+  });
+
+  it('ignores unconfigured npm tests and never executes raw package manager metadata', async () => {
+    const workspaceRoot = temporaryWorkspace();
+    const options = { workspaceRoot, goal: '', changedFiles: ['package.json'] };
+    writeJson(workspaceRoot, 'package.json', { scripts: { test: 'echo "Error: no test specified" && exit 1' } });
+    expect(await resolveVerificationPlan(options)).toEqual({ kind: 'unavailable' });
+    writeJson(workspaceRoot, 'package.json', { packageManager: 'bun@1 && echo unsafe', scripts: { test: 'vitest' } });
+    expect(await resolveVerificationPlan(options)).toMatchObject({ plan: { commands: [{ command: 'npm test' }] } });
   });
 
   it('never selects non-test package scripts as the runtime default', async () => {

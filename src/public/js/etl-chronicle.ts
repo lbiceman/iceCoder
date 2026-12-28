@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 执行流编年史 — 纯装配。
@@ -184,7 +183,7 @@ export const EtlChronicle = (() => {
     return 'done';
   }
 
-  function makeTool(tc, extras) {
+  function makeTool(tc, extras = null) {
     extras = extras || {};
     const name = tc && (tc.name || tc.toolName) ? String(tc.name || tc.toolName) : '';
     const args = tc && (tc.arguments || tc.toolArgs || tc.args);
@@ -200,7 +199,7 @@ export const EtlChronicle = (() => {
       status: toolStatus(extras.status || (tc && tc.status)),
     };
     const iteration = normalizeIter(extras.iteration != null ? extras.iteration : (tc && tc.iteration));
-    if (iteration) tool.iteration = iteration;
+    if (iteration) return { ...tool, iteration };
     return tool;
   }
 
@@ -460,8 +459,7 @@ export const EtlChronicle = (() => {
         toolCallId: m.toolCallId || '',
       };
       const iter = normalizeIter(m.iteration);
-      if (iter) row.iteration = iter;
-      traces[pid].push(row);
+      traces[pid].push(iter ? { ...row, iteration: iter } : row);
     }
     return traces;
   }
@@ -1044,7 +1042,7 @@ export const EtlChronicle = (() => {
       status: toolStatus(rec.status),
     };
     const iteration = normalizeIter(rec.iteration);
-    if (iteration) tool.iteration = iteration;
+    if (iteration) return { ...tool, iteration };
     return tool;
   }
 

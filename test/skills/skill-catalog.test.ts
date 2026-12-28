@@ -27,6 +27,37 @@ beforeEach(async () => {
 afterEach(async () => fs.rm(root, { recursive: true, force: true }));
 
 describe('scoped skill catalog', () => {
+  it('handles Chinese delimiters, reports only discoverable IDs and avoids suggesting already active skills', async () => {
+    await put(path.join(root,'.agents/skills/other/SKILL.md'), '---\naliases: [上线]\n---\nOTHER');
+    await put(path.join(root,'.agents/skills/private/SKILL.md'), '---\naliases: [上线]\ndisable-model-invocation: true\n---\nPRIVATE');
+    const catalog = await discoverSkills(root, '');
+    expect(await catalog.explicitContext('请使用：$上线。')).toBeUndefined();
+    expect(await catalog.explicitContext('请使用：$部署。')).toContain('PROJECT');
+    const [search, read] = catalog.tools('请使用：$部署。');
+    expect(search.definition.description).not.toContain('ship');
+    const conflict = await read.handler({id:'上线'});
+    expect(conflict.error).toContain('ship');
+    expect(conflict.error).toContain('other');
+    expect(conflict.error).not.toContain('private');
+    await put(path.join(root,'.agents/skills/ship/SKILL.md'), '---\nname: new\n---\nNEW');
+    expect((await read.handler({id:'部署'})).success).toBe(false);
+    expect(await catalog.explicitContext('$部署')).toBeUndefined();
+    expect((await read.handler({id:'ship'})).output).toContain('NEW');
+  });
+  it('requires stable IDs for ambiguous aliases and reactivation for changed manual instructions',async()=>{
+    const file=path.join(root,'.agents/skills/cargo/SKILL.md');
+    const header='---\naliases: [deliver, 上线]\ndisable-model-invocation: true\n---\n';
+    await put(file,header+'ORIGINAL');
+    const c=await discoverSkills(root,user);
+    expect(await c.explicitContext('$deliver')).toBeUndefined();
+    expect(await c.explicitContext('$上线')).toBeUndefined();
+    expect(await c.explicitContext('$cargo')).toContain('ORIGINAL');
+    const [,reader] = c.tools('');
+    await put(file,header+'UPDATED');
+    expect((await reader.handler({id:'cargo'})).success).toBe(false);
+    expect(await c.explicitContext('$cargo')).toContain('UPDATED');
+    expect((await reader.handler({id:'cargo'})).success).toBe(true);
+  });
   it('indexes multi-word trigger phrases, aliases and keywords without making them automatic commands', async () => {
     await put(path.join(root,'.icecoder/skills/notes/SKILL.md'), [
       '---', 'aliases: [reporting, "customer recap"]', 'triggers:',
@@ -42,6 +73,19 @@ describe('scoped skill catalog', () => {
     expect(await c.explicitContext('$reporting')).toContain('private body');
     expect(c.tools('逐周汇总客户反馈')[0].definition.description).toContain('notes');
     expect(JSON.stringify(c.search('outreach metrics'))).not.toContain('private body');
+  });
+
+  it('reads nested skill guides and asset templates without following links or exposing scripts',async()=>{
+    const folder=path.join(root,'.agents/skills/ship');
+    await put(path.join(folder,'references','docs','zh','指南.md'),'指南正文');
+    await put(path.join(folder,'assets','template.yaml'),'template: test');
+    await put(path.join(folder,'assets','setup.cmd'),'skip');
+    await fs.symlink(user,path.join(folder,'references','external'),process.platform==='win32'?'junction':'dir');
+    const [,read]=(await discoverSkills(root,user)).tools('ship');
+    const page=JSON.parse((await read.handler({id:'ship'})).output);
+    expect(page.resources).toEqual(['assets/template.yaml','references/docs/zh/指南.md']);
+    expect((await read.handler({id:'ship',resource:'references/docs/zh/指南.md'})).output).toContain('指南正文');
+    expect((await read.handler({id:'ship',resource:'references/external/ship.md'})).success).toBe(false);
   });
 
   it('advertises only bundled text references and checks revisions even for metadata-only updates',async()=>{

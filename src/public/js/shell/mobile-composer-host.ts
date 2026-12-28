@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from '../i18n.ts';
 /**
  * 移动端共享 Composer：复用 ChatPage 完整输入区（+ / 模型 / 命令 / @ / # / 附件）。

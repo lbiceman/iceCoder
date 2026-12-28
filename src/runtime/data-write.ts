@@ -1,17 +1,39 @@
 import { randomUUID } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { accessDenied, isRuntimeFile, prepareDataFile, repairTarget } from './windows-data-access.js';
 
-/** Never replace a configuration created by another process at first launch. */
+/** Publish a complete default file without replacing another process's config.
+ * Opening the final name with wx alone exposes an empty or partial file to
+ * other readers between creation and the last write. */
 export async function seedDataFile(file: string, contents: string): Promise<boolean> {
+  const tmp = path.join(path.dirname(file), '.ice-' + randomUUID() + '.seed');
+  let created = false;
   try {
-    await fs.writeFile(file, contents, { flag: 'wx', mode: 0o600 });
-    return true;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
-    throw error;
+    try { await fs.lstat(file); return false; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const handle = await fs.open(tmp, 'wx', 0o600);
+    created = true;
+    try {
+      await handle.writeFile(contents);
+      await handle.sync();
+    } finally { await handle.close(); }
+    try {
+      try { await fs.link(tmp, file); }
+      catch (err) {
+        // FAT and some network shares lack hard links. Keep no-replace
+        // semantics even on filesystems without an atomic link primitive.
+        if (!['ENOTSUP','EOPNOTSUPP','ENOSYS','EPERM','EINVAL'].includes((err as NodeJS.ErrnoException).code ?? '')) throw err;
+        await fs.copyFile(tmp,file,constants.COPYFILE_EXCL);
+      }
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false;
+      throw error;
+    }
+  } finally {
+    if (created) await fs.unlink(tmp).catch(()=>{});
   }
 }
 

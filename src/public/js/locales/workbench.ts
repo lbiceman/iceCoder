@@ -124,6 +124,8 @@ export const workbenchMessages = {
   },
   'delivery.partialNotes': { zh: '诊断或审查信息不完整，请到 GitHub 查看全部。', en: 'Partial diagnostics or reviews. See GitHub for the full list.' },
   'delivery.passed': { zh: '当前提交通过检查', en: 'Current commit passed checks' },
+  'delivery.changesPending': { zh: 'CI 已通过，审查要求修改', en: 'CI passed, changes requested' },
+  'delivery.reviewsPending': { zh: 'CI 已通过，审查状态待核对', en: 'CI passed, review status incomplete' },
   'delivery.reviewSummary': { zh: '当前提交 · {approved} 人批准，{changes} 人要求修改', en: 'Current commit · {approved} approvals, {changes} changes requested' },
   'delivery.partialReviews': { zh: '未能完整获取审查结论，请在 GitHub 核对。', en: 'Review decisions incomplete. Check GitHub for the latest state.' },
   'delivery.openLocation': { zh: '打开对应文件', en: 'Open file at location' },

@@ -167,7 +167,7 @@ export async function loadMemoryPrompt(
       'Use relevant facts only as background. Current user instructions and observed project state take priority.',
       'Never use file or shell tools for application memory or MEMORY.md. The application maintains its own index.',
       options.canRemember
-        ? 'For an explicit request to remember a project fact call remember_project once per requested topic (up to four this turn). It writes only application storage. Confirm only on success.'
+        ? 'Only when offered and explicitly asked to remember a project fact, call remember_project once per topic (up to four). Confirm saving only on a successful receipt. Personal preferences are handled separately after the reply.'
         : 'There is no writable memory tool for this turn. Do not claim to have saved anything.',
     ].join('\n');
     if (options.deferFacts) return instructions;

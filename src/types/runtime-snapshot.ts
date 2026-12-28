@@ -15,6 +15,8 @@ export interface TaskStateSnapshot {
   phase: TaskPhase;
   filesRead: string[];
   filesChanged: string[];
+  /** Engineering inputs changed by shell or filesystem operations, including deletions. */
+  verificationPaths?: string[];
   commandsRun: string[];
   /** 本任务内成功落地的工作区变更次数；只增不减并饱和于安全整数上限 */
   workspaceMutationVersion: number;

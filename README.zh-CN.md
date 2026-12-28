@@ -94,6 +94,7 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 - **权限规则**（allow / confirm / deny），`skipPermissionChecks` 也不能跳过显式 deny；Shell 沙箱、宿主进程保护（HostGuard）、工作区写边界、missing-file 预检。
 - **连续工具全失败阶梯**：第 1 轮只保留工具结果；2~6 轮失败证据包、7~9 轮强警告、≥10 轮熔断（`circuit_breaker`）；「同参数重复失败」会给提示。
 - **D′ 停时验收**：工程改动可跑一次有界验收计划，验收命令走与普通工具轮相同的权限与执行链。
+- 验收会考虑命令行改动、删除的源码和依赖清单。多包工程按受影响目录寻找测试命令。遇到长日志，修复轮会同时收到关键报错和输出末尾。
 - 无工具早停兜底、上下文微/硬压缩与恢复重注入。
 - **TaskState + RepoContext**：跟踪 intent、阶段、改动文件、验证状态与读过的仓库面。
 - **CheckpointEngine v2**：在同一份 `{sessionId}.checkpoint.json` 上叠加 `runtimeV2`（最近工具、失败、验收状态），在 `tool_failed` / `verification_failed` / 压缩 / 最终草稿时单独落盘，每轮收尾再落一次，长会话可续跑。带分支预算、执行档字段的旧 checkpoint 仍能打开，读取时丢弃这些字段。
@@ -112,6 +113,8 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 
 - **`run_in_background: true`**：立刻返回 agentId，主 Agent 继续干活；用 **`check_agent`** 查询，或等结束后自动注入报告。
 - **写租约**：并行的子 Agent 不能写同一个文件。子 Agent 不能再派子 Agent，也不能 `git commit` / `push` / `reset` / `checkout` 等改历史的命令。
+- 使用 `agent_team` 发任务时，可设 `require_review: true`。子 Agent 交付后，主 Agent 核对证据并执行 `accept`，下游才能领取任务并收到前置成果摘要。执行 `reopen` 会同步重开依赖任务。
+- 设置 `isolation: "worktree"` 和 `write_paths` 可让子 Agent 独立修改文件。若同一文本文件有未暂存的改动，合并前会在临时索引里尝试三方合并。遇到冲突或目标文件已有暂存改动时，保留独立工作树供复核。
 - **委派卡片**：和本轮的工具列表分开。收起时是标题、状态和当前一句；展开后才是过程、报告和改动。可打开只读子会话。确认弹窗会标明是哪个子 Agent 发起的。
 - 子 Agent 的完整对话不进入主上下文，主 Agent 只看到 `[Agent Result]`。
 
@@ -131,7 +134,9 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 
 在首页选择**打开项目**，为一个目录创建独立会话。**审查改动**展示整个 Git 仓库的修改，包括手动编辑。可引用代码行、按块暂存和取消暂存、确认撤销已跟踪文件中的文本修改，并在本地提交全部暂存内容。**工作树**支持选择起点、复制已跟踪改动、在新会话打开已有工作树、按共同祖先比较本地分支和复制 PR 草稿。使用这些操作时请打开仓库根目录。
 
-Agent 内置 JS/TS 语义查询，也可通过 `ICE_LSP_SERVERS` 接入本机语言服务。审查面板可检查工作区文件并将诊断带入修复请求。多包工程能按变更目录分别发现测试入口。详见[项目工作台](./docs/使用文档.md#项目工作台)。
+在文件预览中点击标识符，按 **F12** 跳转定义，按 **Shift+F12** 查引用、调用方和调用目标。结果较多时可以按文件或符号筛选。使用 **↑ / ↓** 选择，按 **Enter** 跳到对应行列，按 **Esc** 返回源码。
+
+Agent 用 ripgrep 搜索文本，可直接按名称查 JS/TS 符号，也可通过 `ICE_LSP_SERVERS` 接入本机语言服务。审查面板可检查工作区文件并将诊断带入修复请求。详见[项目工作台](./docs/使用文档.md#项目工作台)。
 
 **上下文**展示已保存消息的 token 估算、最近一次可用的压缩记录和记忆来源。每次 Harness 运行固定当次模型的窗口，记忆召回和压缩后补回共用预算。详见[工作台与回滚说明](docs/使用文档.md#项目工作台)。
 
@@ -160,6 +165,8 @@ Agent 内置 JS/TS 语义查询，也可通过 `ICE_LSP_SERVERS` 接入本机语
 - 可导出 ZIP。导入需要自行把 Markdown 放回记忆目录。
 
 ### Agent Skills 与用户规则
+
+目录型技能可把指南和模板放在 `references/`、`examples/` 或 `assets/` 下。使用 `read_skill` 按需读取列出的文本资源，支持两层子目录，最多列出 40 个文件。
 
 可复用的 **Markdown 技能** 在 `data/skills/`（`ICE_SKILLS_DIR`）。
 
@@ -198,10 +205,13 @@ Agent 内置 JS/TS 语义查询，也可通过 `ICE_LSP_SERVERS` 接入本机语
 磁盘 checkpoint 带上任务态和 `runtimeV2`（最近工具、失败、验收状态、后台任务）。写盘在 Harness 里串行，避免文件写坏。
 
 - **硬压缩后**重新注入 TaskState + RepoContext。
+- 恢复快照优先记录中断时的写入目标和最近改动，最多核对 256 个路径。快照不完整或验收输入变化时会要求复验。
 - **F5 / WebSocket 重连**靠 `runningTurn` 和 checkpoint 重放。
 - 没有 `runtimeV2` 的旧 checkpoint 仍能读。
 
 ### 工具（内置 + MCP）
+
+MCP 搜索支持组合参数和指向本地 `$defs`、`definitions` 的引用。检索时只使用参数名、标题、描述和短枚举等提示，不下载外部定义。
 
 默认模式大约 **30** 个内置工具：文件读写与补丁、`glob` / `grep`、Git、`run_command`、搜索与 URL、Office / XMind / notebook 解析、系统文件浏览、`image_read`、`undo_edit`、`env_info`，以及 `task`、`check_agent`、`scheduled_task`。
 
@@ -292,7 +302,7 @@ CLI / Web / WS / 移动端 H5
 | [**使用文档**](./docs/使用文档.md) | **命令大全** — 安装、dev、CLI、测试、Benchmark、命令 |
 | [**Shell 协作（/shell）**](./docs/shell协作模式.md) | SSH / 交互终端：进入方式、安全、与 `run_command` 的区别 |
 | [**使用文档 · 桌面打包**](./docs/使用文档.md#桌面打包electron) | Electron 打包、`node-pty`、VS 2022 / Windows SDK |
-| [**多 Agent 协同**](./docs/requirement/多agent协同.md) | `task` 子 Harness 的设计（含尚未落地的自定义类型与 worktree） |
+| [**多 Agent 协同**](./docs/requirement/多agent协同.md) | `task` 子 Harness 的设计与工作树隔离 |
 | [PROJECT-GUIDE](./docs/PROJECT-GUIDE.md) | 架构与模块（部分段落仍写旧的 `request_analysis`） |
 | [项目介绍](./docs/项目介绍.md) | 中文架构说明（同上，以本 README 和源码为准） |
 | [记忆系统详解](./docs/记忆系统详解.md) | Memory v2 |

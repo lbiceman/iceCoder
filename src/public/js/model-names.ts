@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 模型名称解析（与 src/config/parse-model-names.ts 语义一致）。

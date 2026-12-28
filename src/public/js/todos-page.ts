@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 待办页（#/todos、移动端 mTodos）：短列表、勾选、补记一条。记下时可以附一张图。
@@ -54,7 +53,7 @@ export const TodosPage = (() => {
     el.hidden = !message;
   }
 
-  async function api(method, url, body) {
+  async function api(method, url, body = undefined) {
     const res = await fetch(url, {
       method,
       headers: body ? { 'Content-Type': 'application/json' } : undefined,
@@ -214,8 +213,7 @@ export const TodosPage = (() => {
     saving = true;
     setError('');
     try {
-      const body = { text: trimmed };
-      if (image) body.image = image;
+      const body = { text: trimmed, ...(image ? {image} : {}) };
       await api('POST', '/api/todos', body);
       const input = rootEl && rootEl.querySelector('.todo-compose input[type="text"]');
       if (input) input.value = '';

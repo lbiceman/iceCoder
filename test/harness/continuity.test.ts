@@ -21,10 +21,10 @@ describe('process restart continuity', () => {
   });
   afterEach(async () => fs.rm(dir, { recursive: true, force: true }));
 
-  async function resume(workspace = root) {
+  async function resume(workspace = root, skipCompletionGate = true) {
     let prompt = '';
     const harness = new Harness({
-      context: { systemPrompt: 'test', tools: [] }, memoryDisabled: true, skipCompletionGate: true,
+      context: { systemPrompt: 'test', tools: [] }, memoryDisabled: true, skipCompletionGate,
       loop: { maxRounds: 2 }, sessionId: 'restart', sessionDir: dir, workspaceRoot: workspace,
       workspaceLock: { lockedRoot: workspace, referenceReads: [] },
     }, new ToolExecutor(new ToolRegistry()));
@@ -102,6 +102,89 @@ describe('process restart continuity', () => {
       expect(await fs.readFile(file,'utf8')).toBe('effect\n');
     }
   });
+
+  it('blocks unrelated observations of a missing output and accepts a verified repair after another restart',async()=>{
+    const child = spawnSync(process.execPath, ['--import','tsx','test/harness/continuity-worker.ts',dir,'before'],
+      {encoding:'utf8',timeout:30000,windowsHide:true});
+    expect(child.status).toBe(70);
+    await fs.writeFile(path.join(root,'notes.txt'),'unrelated');
+    async function restore(target: string) {
+      const registry = new ToolRegistry();
+      registry.register({
+        definition:{name:'read_file',description:'Read a file',parameters:{type:'object',properties:{}}},
+        handler: async () => ({success:true,output:await fs.readFile(path.join(root,target),'utf8')}),
+      });
+      const harness = new Harness({
+        context:{systemPrompt:'test',tools:registry.getDefinitions()},memoryDisabled:true,skipPermissionChecks:true,
+        sessionId:'restart',sessionDir:dir,workspaceRoot:root,loop:{maxRounds:5},
+        workspaceLock:{lockedRoot:root,referenceReads:[]},
+      },new ToolExecutor(registry));
+      let sent = false;
+      return harness.run('继续',async () => {
+        const usage = {inputTokens:16,outputTokens:10,totalTokens:26,provider:'local'};
+        if (sent) return {content:'完成',finishReason:'stop',usage};
+        sent = true;
+        return {content:'',finishReason:'tool_calls',usage,
+          toolCalls:[{name:'read_file',id:'read',arguments:{path:target}}]};
+      });
+    }
+    const early = await restore('notes.txt');
+    expect(early.completionStatus).toBe('paused');
+    expect(early.content).toContain('result.txt');
+    await fs.writeFile(path.join(root,'result.txt'),'repaired');
+    const repaired = await restore('result.txt');
+    expect(repaired.completionStatus).toBe('completed');
+    expect(repaired.loopState.currentRound).toBe(2);
+    const saved = await new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'}).load();
+    expect((await inspectContinuity(saved!,[])).interrupted).toEqual([]);
+  },30000);
+
+  it('verifies a recovered engineering target even when the crash preceded mutation bookkeeping',async()=>{
+    await fs.writeFile(path.join(root,'package.json'),JSON.stringify({scripts:{test:'vitest run'}}));
+    const child = spawnSync(process.execPath, ['--import','tsx','test/harness/continuity-worker.ts',dir,'source'],
+      {encoding:'utf8',timeout:30000,windowsHide:true});
+    expect(child.status).toBe(71);
+    const registry = new ToolRegistry();
+    const checks:string[]=[];
+    for (const name of ['read_file','run_command']) registry.register({
+      definition:{name,description:name,parameters:{type:'object',properties:{}}},
+      handler:async args=>{
+        if (name==='read_file') return {success:true,output:await fs.readFile(path.join(root,'module.ts'),'utf8')};
+        checks.push(String(args.command));
+        return {success:true,output:'passed'};
+      },
+    });
+    const harness = new Harness({
+      context:{systemPrompt:'test',tools:registry.getDefinitions()},memoryDisabled:true,skipPermissionChecks:true,
+      sessionId:'restart',sessionDir:dir,workspaceRoot:root,loop:{maxRounds:5},
+      workspaceLock:{lockedRoot:root,referenceReads:[]},
+    },new ToolExecutor(registry));
+    let calls=0;
+    const result = await harness.run('继续',async ()=>{
+      const usage={inputTokens:16,outputTokens:10,totalTokens:26,provider:'local'};
+      if (calls++) return {content:'完成',finishReason:'stop',usage};
+      return {content:'',finishReason:'tool_calls',usage,
+        toolCalls:[{name:'read_file',id:'read',arguments:{path:'module.ts'}}]};
+    });
+    expect(result.completionStatus).toBe('completed');
+    expect(checks).toEqual(['npm test']);
+    const saved = await new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'}).load();
+    expect(saved!.execution.taskState.filesChanged).toEqual([]);
+    expect(saved!.completion.verificationState.lastResult?.status).toBe('passed');
+  },30000);
+
+  it('requires inspection if an absent target appears between two resumptions',async()=>{
+    const child = spawnSync(process.execPath, ['--import','tsx','test/harness/continuity-worker.ts',dir,'before'],
+      {encoding:'utf8',timeout:30000,windowsHide:true});
+    expect(child.status).toBe(70);
+    expect(await resume(root,false)).toContain('Missing at resume');
+    const file=path.join(root,'result.txt');
+    await fs.writeFile(file,'external edit');
+    const next=await resume(root,false);
+    expect(next).toContain('Inspect these workspace paths');
+    expect(next).toContain('result.txt');
+    expect(await fs.readFile(file,'utf8')).toBe('external edit');
+  },45000);
 
   it.each(['before', 'after', 'durable', 'changed', 'other'])('resumes after an abrupt exit (%s)', async phase => {
     const result = spawnSync(process.execPath, ['--import', 'tsx', 'test/harness/continuity-worker.ts', dir, phase], {

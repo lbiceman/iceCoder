@@ -1,4 +1,6 @@
 import type { LLMResponse, ToolDefinition } from '../llm/types.js';
+import { randomUUID } from 'node:crypto';
+import { stagedLookupIds } from '../mcp/read-batch.js';
 import { buildTotalTokenUsageWithContext } from './context-usage-display.js';
 import type { CheckpointDeps } from './harness-checkpoint.js';
 import { recordTelemetrySummary, saveTaskCheckpoint } from './harness-checkpoint.js';
@@ -21,10 +23,10 @@ import {
   resilienceRecordToolCalls,
   resilienceSaveCheckpoint,
 } from './harness-resilience.js';
-import { collectRepeatedFailures, toolCallSignature } from './harness-permission-runtime.js';
+import { collectRepeatedFailures } from './harness-permission-runtime.js';
 import { prepareAssistantContentForHistory } from './text-tool-call-salvage.js';
 import type { HarnessRunState } from './harness-run-state.js';
-import { classifyRunCommandResult } from './run-command-result.js';
+import { editCheckpoint, requestedEditCheck } from './verification-cadence.js';
 import type { RunCommandResultClassification } from './run-command-result.js';
 import type { StopHandlerDeps } from './harness-stop-handler.js';
 import { handleHarnessStop } from './harness-stop-handler.js';
@@ -40,6 +42,7 @@ import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
 import { getToolMetadata } from '../tools/tool-metadata.js';
 import { redactToolCalls } from '../tools/tool-argument-redaction.js';
 import { pendingWriteTargets, stillUninspected } from './interrupted-writes.js';
+import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 import { recordToolOperationOutcomes } from './operation-outcome.js';
 import {
   importAgentVerificationEvidence,
@@ -119,9 +122,31 @@ export async function runHarnessToolRound(
   deps: ToolRoundDeps,
   args: RunHarnessToolRoundArgs,
 ): Promise<RunHarnessToolRoundResult> {
+  const {state, currentTools, response} = args;
+  const previous = state.verificationState?.workspaceMutationVersion;
+  const batch = await runToolBatch(deps, args, response, false);
+  if (batch.action === 'return' || deps.abortSignal?.aborted || deps.loopController.isAborted() ||
+      !currentTools.some(tool => tool.name === 'run_command')) return batch;
+  const receipt = state.operationOutcomes?.getByToolCallId(response.toolCalls?.[0]?.id ?? '');
+  if (receipt?.disposition !== 'executed' || receipt.status !== 'completed') return batch;
+  const check = requestedEditCheck(state.sessionGoalAnchor || args.userMessage,
+    state.verificationPlanResolution, state.verificationState, previous, response.toolCalls ?? []);
+  if (!check) return batch;
+  // A separate, fully checkpointed batch after the write receipt. All normal
+  // policy, sandbox, confirmation, cancellation and command-result checks apply.
+  return runToolBatch(deps, args, {
+    content: '', finishReason:'tool_calls',
+    toolCalls:[{id:'cadence_'+randomUUID(),name:'run_command',
+      arguments:{command:check.command,timeout:check.timeoutMs}}],
+  }, true);
+}
+
+async function runToolBatch(
+  deps: ToolRoundDeps, args: RunHarnessToolRoundArgs,
+  response: Pick<LLMResponse,'content'|'toolCalls'|'finishReason'>, scheduled: boolean,
+): Promise<RunHarnessToolRoundResult> {
   const {
     state,
-    response,
     userMessage,
     currentTools,
     round,
@@ -136,7 +161,7 @@ export async function runHarnessToolRound(
 
   if (state.justCompacted) state.justCompacted = false;
 
-  onStep?.({
+  if (!scheduled) onStep?.({
     type: 'thinking',
     iteration: round,
     content: prepareAssistantContentForHistory(response.content) || undefined,
@@ -173,6 +198,15 @@ export async function runHarnessToolRound(
   deps.missingFileAttempts = state.missingFileAttempts;
   deps.harnessPolicyStats = state.harnessPolicyStats;
 
+  const deferred = stagedLookupIds(executableToolCalls, currentTools, state.sessionGoalAnchor || userMessage);
+  if (deferred.size) {
+    for (const id of deferred) {
+      msgs.push({role:'tool',toolCallId:id,
+        content:'Alternative lookup not executed. Inspect the valid search result in this batch before retrying with complete arguments.'});
+    }
+    executableToolCalls = executableToolCalls.filter(call=>!deferred.has(call.id));
+  }
+
   state.taskState.reconcileOrphanFileDeliverableWriteVersions(deps.workspaceRoot);
 
   // A crash during a mutating batch must leave an explicit uncertainty marker.
@@ -193,19 +227,22 @@ export async function runHarnessToolRound(
   let toolStats;
   try {
     toolStats = await executeToolCallsStreaming(deps, {
-    toolCalls: executableToolCalls,
-    messages: msgs,
-    logger,
-    onStep,
-    harnessAbortSignal: deps.abortSignal,
-    taskState: state.taskState,
-    repoContext: state.repoContext,
-    chatFn,
-    currentTools,
-    completionFacts: CompletionFactsView.fromHarnessRunState(state),
-    verificationOutputBuffer: state.verificationOutputBuffer,
-    shellMandatoryConfirmDenials: state.shellMandatoryConfirmDenials,
-  });
+      editCheckpoint: currentTools.some(t => t.name === 'run_command')
+        ? editCheckpoint(state.sessionGoalAnchor || userMessage, state.verificationPlanResolution, state.verificationState)
+        : undefined,
+      toolCalls: executableToolCalls,
+      messages: msgs,
+      logger,
+      onStep,
+      harnessAbortSignal: deps.abortSignal,
+      taskState: state.taskState,
+      repoContext: state.repoContext,
+      chatFn,
+      currentTools,
+      completionFacts: CompletionFactsView.fromHarnessRunState(state),
+      verificationOutputBuffer: state.verificationOutputBuffer,
+      shellMandatoryConfirmDenials: state.shellMandatoryConfirmDenials,
+    });
   } finally {
     deps.checkpointEngine?.setToolExecutionLock(false);
     deps.checkpointManager?.setPersistBlocked(false);
@@ -226,7 +263,17 @@ export async function runHarnessToolRound(
   // Require a fresh observation in this process. Restored outcomes, coordination
   // messages and failed or denied calls cannot satisfy the recovery check.
   if (state.interruptedTargets?.length) {
+    const before = state.interruptedTargets.length;
     state.interruptedTargets = stillUninspected(deps.workspaceRoot, state.interruptedTargets, executableToolCalls, recordedOutcomes);
+    // Show the next page only after progress. Repeated unrelated reads must not
+    // create an unlimited loop of delivery reminders.
+    if (state.interruptedTargets.length < before) state.deliveryCheckIssued = false;
+    // The model has already read every outstanding output. Asking it to create a
+    // file merely because the interrupted write has no receipt risks replaying it.
+    if (!state.interruptedTargets.length && state.interruptedEffects?.length
+        && state.interruptedEffects.every(isIntentCheckpointWriteTool)) {
+      state.completionSelfCheckIssued = true;
+    }
   }
   if (state.interruptedEffects?.length && recordedOutcomes.some(o =>
     o.disposition === 'executed' && o.status === 'completed' && !o.legacySynthetic &&
@@ -263,12 +310,7 @@ export async function runHarnessToolRound(
   }
   for (const tc of executableToolCalls) {
     if (tc.name !== 'run_command') continue;
-    const sig = toolCallSignature(tc);
-    const success = !toolStats.failedSignatures.includes(sig)
-      && !toolStats.policyBlockedSignatures.includes(sig);
-    const toolMsg = msgs.find(m => m.role === 'tool' && m.toolCallId === tc.id);
-    const rawOutput = typeof toolMsg?.content === 'string' ? toolMsg.content : '';
-    const classified = classifyRunCommandResult(tc.arguments as Record<string, unknown>, rawOutput, success);
+    const classified = toolStats.commandResults?.get(tc.id);
     if (!classified) continue;
     runCommandClassifications.set(tc.id, classified);
 
@@ -288,6 +330,8 @@ export async function runHarnessToolRound(
 
     if (classified.kind === 'background_failed'
       && state.verificationOutputBuffer) {
+      const toolMsg = msgs.slice(beforeBatch).find(m => m.role === 'tool' && m.toolCallId === tc.id);
+      const rawOutput = typeof toolMsg?.content === 'string' ? toolMsg.content : '';
       state.verificationOutputBuffer.recordFailed(classified.command, rawOutput);
     }
   }
@@ -303,7 +347,9 @@ export async function runHarnessToolRound(
   state.taskState.reconcileMissingChangedFiles(deps.workspaceRoot);
   state.repoContext.reconcileMissingChangedFiles(deps.workspaceRoot);
 
-  const repeatedFailures = collectRepeatedFailures(
+  // Running the same check on a NEW workspace version is intentional.
+  // Keep real failures in the ledger and final gate, without retry warnings.
+  const repeatedFailures = scheduled ? [] : collectRepeatedFailures(
     executableToolCalls,
     toolStats.failedSignatures,
     state.failedToolCallSignatures,
@@ -393,7 +439,7 @@ export async function runHarnessToolRound(
         'strong',
       );
       console.log(`[harness] 连续 ${failureCount} 轮工具全部失败，注入强警告`);
-    } else if (
+    } else if (!scheduled &&
       failureCount >= FAILURE_EVIDENCE_THRESHOLD_START
       && failureCount <= FAILURE_EVIDENCE_THRESHOLD_END
     ) {

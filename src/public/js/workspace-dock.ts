@@ -14,7 +14,7 @@ import type { TabHost, TabView, WorkspaceTarget, WorkspaceTool } from './workspa
 interface Tab {
   tool: WorkspaceTool;
   lastUsed: number;
-  pendingLine?: number;
+  pendingLocation?: { line:number; column?:number };
   pendingTarget?: WorkspaceTarget;
   file?: string;
   item: HTMLElement;
@@ -62,7 +62,7 @@ function createDock() {
   const key = scope();
   const session = current();
   const tabs: Tab[] = [];
-  const jumps: {from:Tab; line:number; to:string}[] = [];
+  const jumps: {from:Tab; line:number; column?:number; to:string}[] = [];
   let active: Tab;
   let previousFocus: HTMLElement | null = null;
   let terminalCount = 0;
@@ -203,7 +203,7 @@ function createDock() {
     }
     strip.update(active);
   }
-  function activate(tab: Tab, target?: WorkspaceTarget, line?: number) {
+  function activate(tab: Tab, target?: WorkspaceTarget, line?: number, column?: number) {
     if (tab.tool === 'files' && active?.tool === 'file' && tab.host.page.classList.contains('workspace-explorer') && !panel.hidden) {
       tab.view?.activate?.('files');
       return;
@@ -212,7 +212,7 @@ function createDock() {
     active = tab;
     tab.lastUsed = ++lastUsed;
     if (target && !(target === 'review' && tab.pendingTarget)) tab.pendingTarget = target;
-    if (line) tab.pendingLine = line;
+    if (line) tab.pendingLocation = {line,column};
     for (const item of tabs) {
       const selected = item === tab;
       item.select.tabIndex = selected ? 0 : -1;
@@ -231,15 +231,15 @@ function createDock() {
   function present(tab: Tab) {
     refreshIfStale(tab);
     tab.view?.activate?.(tab.pendingTarget);
-    if (tab.pendingLine) tab.view?.goToLine?.(tab.pendingLine);
-    tab.pendingLine = undefined;
+    if (tab.pendingLocation) tab.view?.goToLine?.(tab.pendingLocation.line, tab.pendingLocation.column);
+    tab.pendingLocation = undefined;
     tab.pendingTarget = undefined;
   }
   function returnToSource() {
     const previous = jumps.at(-1);
     if (!previous || active?.file !== previous.to) return false;
     jumps.pop();
-    activate(previous.from, 'file', previous.line);
+    activate(previous.from, 'file', previous.line, previous.column);
     return true;
   }
   function close(tab: Tab) {
@@ -302,7 +302,7 @@ function createDock() {
     }
   }
 
-  function createTab(tool: WorkspaceTool, target: WorkspaceTarget, file?: string, url?: URL, line?: number, saved?: SavedTab) {
+  function createTab(tool: WorkspaceTool, target: WorkspaceTarget, file?: string, url?: URL, location?: Tab['pendingLocation'], saved?: SavedTab) {
     const id = 'work-tab-' + ++sequence;
     const item = el('div', 'preview-tab');
     const select = el('button', 'preview-select');
@@ -327,13 +327,13 @@ function createDock() {
         remove.ariaLabel = tr('关闭标签页', 'Close tab') + ' ' + text;
         if (item.isConnected && tool === 'preview') strip.update();
       },
-      openFile(path, line) {
+      openFile(path, line, column) {
         if (tab.tool === 'file' && line) {
-          const from = tab.view?.position?.()?.line;
-          if (from) jumps.push({from:tab,line:from,to:path.replace(/\\/g,'/').replace(/^\.\//,'')});
+          const from = tab.view?.position?.();
+          if (from?.line) jumps.push({from:tab,line:from.line,column:from.column,to:path.replace(/\\/g,'/').replace(/^\.\//,'')});
           if (jumps.length > 64) jumps.shift();
         }
-        open('file', path, line);
+        open('file', path, line, column);
       },
       canReturn: () => jumps.at(-1)?.to === file,
       returnToSource,
@@ -376,11 +376,11 @@ function createDock() {
       return;
     }
     if (file) nameFiles();
-    activate(tab, target, line);
+    activate(tab, target, location?.line, location?.column);
     void mount(tab, url);
   }
 
-  function open(target: WorkspaceTarget, value?: string, line?: number) {
+  function open(target: WorkspaceTarget, value?: string, line?: number, column?: number) {
     if (target === 'toggle' && !panel.hidden) return hide();
     if (target === 'file') {
       if (!value) return;
@@ -403,10 +403,10 @@ function createDock() {
       if (match) {
         // Explicit navigation (e.g. from a diff) may follow a change outside a chat turn.
         if (tool === 'file' && match.view) match.stale = true;
-        return activate(match, target, line);
+        return activate(match, target, line, column);
       }
     }
-    createTab(tool, target, tool === 'file' ? value : undefined, url, line);
+    createTab(tool, target, tool === 'file' ? value : undefined, url, line ? {line,column} : undefined);
   }
 
   panel.onkeydown = event => {

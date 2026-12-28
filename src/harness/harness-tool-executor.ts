@@ -205,6 +205,7 @@ function emitHarnessPolicyBlock(
 }
 
 export interface ExecuteToolCallsStreamingArgs {
+  editCheckpoint?: { pending: boolean; commands: string };
   toolCalls: ToolCall[];
   messages: UnifiedMessage[];
   logger: HarnessLogger;
@@ -221,6 +222,7 @@ export interface ExecuteToolCallsStreamingArgs {
 }
 
 export interface ToolExecutionStats {
+  commandResults: Map<string, NonNullable<ReturnType<typeof classifyRunCommandResult>>>;
   /** 真实执行失败（用于熔断 / 重复失败统计） */
   failedCount: number;
   totalCount: number;
@@ -229,7 +231,7 @@ export interface ToolExecutionStats {
   policyBlockedSignatures: string[];
   /** 通过执行前后工作区清单确认产生修改的 run_command 调用。 */
   workspaceMutatedRunCommandIds: string[];
-  /** mutating run_command 的执行前 TaskState mutation version。 */
+  /** 每条实际执行的命令对应的工作区版本，不含本命令及后续工具的写入。 */
   workspaceMutationVersionBeforeRunCommand: Record<string, number>;
 }
 
@@ -308,7 +310,9 @@ export async function executeToolCallsStreaming(
   const directFailedSignatures: string[] = [];
   const policyBlockedSignatures: string[] = [];
   const workspaceMutatedRunCommandIds = new Set<string>();
-  const workspaceMutationVersionBeforeRunCommand: Record<string, number> = {};
+  const workspaceMutationVersionBeforeRunCommand: Record<string, number> = Object.create(null);
+  const commandResults: ToolExecutionStats['commandResults'] = new Map();
+  let needsCheck = args.editCheckpoint?.pending;
   const commandInventoryScope = commandInventoryScopeFor(deps, taskState);
   const checkpointSessionId = deps.checkpointOwner?.sessionId ?? deps.sessionId;
   const checkpointSessionDir = deps.checkpointOwner?.sessionDir ?? deps.sessionDir;
@@ -608,6 +612,17 @@ export async function executeToolCallsStreaming(
       continue;
     }
 
+    if (needsCheck && isIntentCheckpointWriteTool(tc.name)) {
+      emitHarnessPolicyBlock({
+        deps, tc, iteration, messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,
+        baseMessage: 'The user requested a check between edits. Inspect the result before editing again. Required checks: ' +
+          args.editCheckpoint?.commands,
+        errorLabel: 'Intermediate verification required', policyReason: 'incremental_verification',
+      });
+      directTotalCount++;
+      submittedIds.add(tc.id);
+      continue;
+    }
     // Harness preflight：工作区边界 / dist 读取 / missing file / shell sandbox
     const preflight = checkToolPreflight({
       sandboxGrant: access?.grant,
@@ -679,6 +694,7 @@ export async function executeToolCallsStreaming(
       content: toolExecutionUserHint(tc.name),
     });
     withSandboxGrant(access?.grant, () => streamingExecutor.submit(tc));
+    if (args.editCheckpoint && isIntentCheckpointWriteTool(tc.name)) needsCheck = true;
     submittedIds.add(tc.id);
   }
 
@@ -742,6 +758,12 @@ export async function executeToolCallsStreaming(
     const runClassification = tc.name === 'run_command'
       ? classifyRunCommandResult(tc.arguments, output, result.success)
       : null;
+    if (runClassification) {
+      // Bind evidence to the version at this result, before accounting for
+      // the command's own writes or any later writes in the same batch.
+      commandResults.set(tc.id, runClassification);
+      if (taskState) workspaceMutationVersionBeforeRunCommand[tc.id] = taskState.snapshot().workspaceMutationVersion;
+    }
     const taskId = tc.name === 'run_command'
       ? extractRunCommandTaskId(tc.arguments, output)
       : null;
@@ -783,7 +805,7 @@ export async function executeToolCallsStreaming(
       deps.agentScope?.onCommandWorkspaceChange?.(tc, commandInventoryDiff);
       const mutationVersionBefore = taskState?.snapshot().workspaceMutationVersion;
       const touchedPaths = [
-        ...fullDiff.created,
+        ...commandInventoryDiff.created,
         ...fullDiff.changed,
         ...fullDiff.deleted,
       ].filter(touched =>
@@ -792,6 +814,8 @@ export async function executeToolCallsStreaming(
       if (commandInventoryDiff.incomplete) {
         touchedPaths.push('[workspace-inventory-incomplete]');
       }
+      // Bulk output still invalidates receipts, without retaining thousands of generated files.
+      if (commandInventoryDiff.bulkCreatedSkipped) touchedPaths.push('[bulk-output]');
       taskState?.recordCommandWorkspaceMutation(touchedPaths);
       if (tc.name === 'run_command' && touchedPaths.length > 0) {
         workspaceMutatedRunCommandIds.add(tc.id);
@@ -931,7 +955,12 @@ export async function executeToolCallsStreaming(
       });
     }
 
-    const keepMeta = meta.strategy !== 'full' || tc.name === 'read_file' || Boolean(meta.spillPath);
+    if (tc.name === 'remember_project') {
+      meta.memoryWriteSucceeded = result.success && Boolean(result.receipt?.target);
+    }
+    meta.success = result.success;
+    const keepMeta = !result.success || meta.strategy !== 'full' || tc.name === 'read_file' || Boolean(meta.spillPath)
+      || meta.memoryWriteSucceeded !== undefined;
     // 落盘失败时不能只留裁剪版：content 保存原文，注入视图写进封存字段。
     messages.push(spillFailed && shaped.view !== output
       ? {
@@ -974,6 +1003,7 @@ export async function executeToolCallsStreaming(
     failedSignatures,
     policyBlockedSignatures,
     workspaceMutatedRunCommandIds: [...workspaceMutatedRunCommandIds],
+    commandResults,
     workspaceMutationVersionBeforeRunCommand,
   };
 }

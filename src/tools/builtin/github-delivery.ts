@@ -1,4 +1,5 @@
 import { GitWorkspaceError, type GitMessageCode } from './git-review-errors.js';
+import { githubJson, githubResponseLimit } from './github-transport.js';
 import { withStoreClaim } from '../../core/process-claims.js';
 import { beginWorkspaceOperation } from '../../core/workspace-coordinator.js';
 import { execFile } from 'node:child_process';
@@ -16,7 +17,6 @@ const str = (v:unknown) => typeof v === 'string' ? v : '';
 const error = (code: GitMessageCode): never => { throw new GitWorkspaceError(code); };
 const items = (v:unknown) => Array.isArray(v) ? v.map(obj) : error('github_response');
 const same = (a:unknown,b:string) => str(a).toLowerCase() === b.toLowerCase();
-const limit = 4 * 1024 * 1024;
 
 export function githubApi(signal?:AbortSignal):GitHubApi {
   const token = process.env.ICE_GITHUB_TOKEN?.trim();
@@ -26,7 +26,7 @@ export function githubApi(signal?:AbortSignal):GitHubApi {
     if (!token) {
       return new Promise((resolve,reject)=>{
         const cmd = execFile('gh',['api','--hostname','github.com',endpoint,...(body?['--method','POST','--input','-']:[])],
-          {cwd:homedir(),env:{...process.env,GH_PROMPT_DISABLED:'1'},timeout:16000,windowsHide:true,signal,maxBuffer:limit},
+          {cwd:homedir(),env:{...process.env,GH_PROMPT_DISABLED:'1'},timeout:16000,windowsHide:true,signal,maxBuffer:githubResponseLimit},
           (err,stdout)=>{
             if (err) return reject(new GitWorkspaceError(err.code === 'ENOENT' ? 'gh_missing' : 'gh_failed'));
             try { resolve(JSON.parse(stdout)); } catch { reject(new GitWorkspaceError('github_response')); }
@@ -35,26 +35,7 @@ export function githubApi(signal?:AbortSignal):GitHubApi {
         cmd.stdin?.end(body?JSON.stringify(body):undefined);
       });
     }
-    const timeout = AbortSignal.timeout(16000);
-    const response = await fetch('https://api.github.com'+endpoint,{
-      method:body?'POST':'GET',redirect:'error',signal:signal?AbortSignal.any([signal,timeout]):timeout,
-      headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','Content-Type':'application/json'},
-      body:body?JSON.stringify(body):undefined,
-    });
-    if (!response.ok || !response.body) throw new GitWorkspaceError('github_http', { status: response.status });
-    const reader=response.body!.getReader();
-    const parts:Uint8Array[]=[];
-    let bytes=0;
-    try {
-      while (true) {
-        const next=await reader.read();
-        if(next.done)break;
-        bytes+=next.value.length;
-        if(bytes>limit)error('github_limit');
-        parts.push(next.value);
-      }
-    } finally {await reader.cancel().catch(()=>{});}
-    return JSON.parse(Buffer.concat(parts).toString('utf8'));
+    return githubJson(endpoint, token, body, signal);
   };
 }
 
@@ -245,7 +226,8 @@ export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promis
     draft:current.draft===true}:null;
   const version=createHash('sha256').update(JSON.stringify([status.revision,repo,base,baseHead,pushed,number])).digest('hex');
   return {version,repo,head,branch,pushed,base,baseHead,pr,ci,reviews,...feedback,...diagnostics,dirty:latest.files.length>0,
-    matchesHead:head===pushed, verified:head===pushed && !latest.files.length && ci.state==='success'};
+    matchesHead:head===pushed, verified:head===pushed && !latest.files.length && ci.complete && ci.state==='success'
+      && !reviews?.partial && !reviews?.decisions.some(review=>review.state==='changes_requested')};
 }
 
 export async function createDraft(root:string, request:{version:string;title:string;body:string}, api:GitHubApi=githubApi(), sessionId?:string) {
@@ -275,28 +257,23 @@ export async function createDraft(root:string, request:{version:string;title:str
       }
       await fs.writeFile(marker, '', {flag:'wx',mode:0o600});
     });
+    // A transport can return a 2xx response with partial, stale or unrelated
+    // fields. Apply the same identity check to the POST and recovery read.
+    const matchesDraft = (pr:Fields) => pr.draft===true && (pr.state==null || pr.state==='open')
+      && Number.isSafeInteger(pr.number) && Number(pr.number)>0
+      && pr.title===request.title.trim() && (pr.body??'')===request.body
+      && obj(pr.head).sha===view.head && obj(pr.head).ref===view.branch
+      && same(obj(obj(pr.head).repo).full_name,view.repo) && obj(pr.base).ref===view.base
+      && obj(pr.base).sha===view.baseHead && same(obj(obj(pr.base).repo).full_name,view.repo);
     let result:Fields;
     try {
       result=obj(await api('/repos/'+view.repo+'/pulls',{title:request.title.trim(),body:request.body,head:view.branch,base:view.base,draft:true}));
-      const src=obj(result.head), dst=obj(result.base);
-      if (!Number.isSafeInteger(result.number) || Number(result.number)<1 ||
-          src.sha!==view.head || src.ref!==view.branch || !same(obj(src.repo).full_name,view.repo) ||
-          dst.ref!==view.base || (dst.sha!=null && dst.sha!==view.baseHead) ||
-          (dst.repo!=null && !same(obj(dst.repo).full_name,view.repo)) || result.draft===false ||
-          result.state==='closed') throw Error('Incomplete PR receipt');
+      if (!matchesDraft(result)) throw Error('Incomplete PR receipt');
     } catch {
-      // A timeout can arrive after GitHub has accepted the write. Reconcile
-      // with one read, never replay the POST or trust a same-title PR alone.
       const query=new URLSearchParams({head:view.repo.split('/')[0]+':'+view.branch,state:'open',per_page:'100'});
       const matches=await api('/repos/'+view.repo+'/pulls?'+query).then(items).catch(()=>[]);
-      const pr=matches.length===1 ? matches[0] : undefined;
-      if (pr && pr.draft===true && (pr.state==null || pr.state==='open')
-          && Number.isSafeInteger(pr.number) && Number(pr.number)>0 &&
-          pr.title===request.title.trim() && (pr.body??'')===request.body &&
-          obj(pr.head).sha===view.head && obj(pr.head).ref===view.branch &&
-          same(obj(obj(pr.head).repo).full_name,view.repo) && obj(pr.base).ref===view.base &&
-          obj(pr.base).sha===view.baseHead && same(obj(obj(pr.base).repo).full_name,view.repo)) {
-        return {number:Number(pr.number),head:view.head,reconciled:true};
+      if (matches.length===1 && matchesDraft(matches[0])) {
+        return {number:Number(matches[0].number),head:view.head,reconciled:true};
       }
       throw new GitWorkspaceError('unverified_draft');
     }

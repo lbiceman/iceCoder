@@ -36,9 +36,11 @@ function extractToolMemoryPath(args: Record<string, unknown> | undefined): strin
 }
 
 function toolMemoryWriteAttemptSucceeded(toolResult: UnifiedMessage): boolean {
+  const recorded = toolResult.toolResultMeta?.memoryWriteSucceeded;
+  if (recorded !== undefined) return recorded;
   const content = typeof toolResult.content === 'string' ? toolResult.content : '';
   if (!content.trim()) return false;
-  if (/工具执行错误|Tool .* failed|policy_block|\[(?:HostGuard|Sandbox)\s\/\sBlocked\]/i.test(content)) {
+  if (/工具执行错误|工具调用被拒绝|Tool execution error|Tool .* failed|remember_required:|policy_block|\[(?:HostGuard|Sandbox)\s\/\sBlocked\]/i.test(content)) {
     return false;
   }
   if (/(?:\bsuccess|成功)["']?\s*:\s*false/i.test(content)) return false;

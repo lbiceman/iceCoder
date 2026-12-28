@@ -38,6 +38,10 @@ export type ToolResultStrategy = 'full' | 'page' | 'head' | 'head_tail' | 'tail'
 /** 工具结果注入上下文时的记录（随 checkpoint 持久化，用于重读识别与清理占位） */
 export interface ToolResultMeta {
   toolName: string;
+  /** Recorded before clipping. A tool's transport status alone does not attest to verification. */
+  success?: boolean;
+  /** Persisted outcome for memory writes, never inferred from a compressed preview. */
+  memoryWriteSucceeded?: boolean;
   strategy: ToolResultStrategy;
   originalChars: number;
   originalTokens: number;

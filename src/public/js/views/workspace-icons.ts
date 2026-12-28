@@ -1,5 +1,6 @@
 const paths = {
   back: 'M19 12H5m6-6-6 6 6 6',
+  references: 'M3 3h6v6H3zM15 5h6v6h-6zM15 15h6v6h-6zM6 9v9h9M6 13h5V8h4',
   maximize: 'M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6',
   restore: 'M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4',
   tabs: 'M4 5h16M4 11h16M4 17h7m3 0 3 3 4-4',

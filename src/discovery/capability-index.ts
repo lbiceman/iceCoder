@@ -33,7 +33,7 @@ function indexEntry<T>(entry: T, fields: CapabilityFields) {
     writeActions.some(group => named.has(group) || alternate?.has(group) || described.has(group)));
   return {
     entry, name: name.toLowerCase(), desc: desc.toLowerCase(), named, described, aliases, alternate,
-    schema, primary, mutating, terms,
+    schema, primary, mutating, terms, destructive: fields.destructive,
   };
 }
 
@@ -41,10 +41,16 @@ type Document<T> = ReturnType<typeof indexEntry<T>>;
 
 function excluded<T>(doc: Document<T>, intent: SearchIntent) {
   if (intent.inspecting && doc.mutating) return true;
+  // An operation being undone is the object, not another requested side effect.
+  // Only expose inverse actions and observations until a forward action is requested separately.
+  if (doc.mutating && doc.primary && intent.verbs.some(verb=>inverseActions.has(verb[0])) &&
+      (!inverseActions.has(doc.primary[0]) || !intent.verbs.includes(doc.primary))) return true;
+  if (doc.destructive && !intent.verbs.some(verb => writeActions.includes(verb)) &&
+      doc.name !== intent.positive.toLowerCase() && !doc.aliases.includes(intent.positive.toLowerCase())) return true;
   // A noun-only MCP search must not activate deletion as a side effect of
   // matching the resource. Apply the same rule to alternative queries.
-  if (doc.name.startsWith('mcp_') && doc.primary && ['remove', 'purge'].includes(doc.primary[0])
-      && !intent.verbs.some(verb => ['remove', 'purge'].includes(verb[0])) && doc.name !== intent.positive.toLowerCase()
+  if (doc.name.startsWith('mcp_') && doc.primary && destructiveActions.has(doc.primary[0])
+      && !intent.verbs.some(verb => destructiveActions.has(verb[0])) && doc.name !== intent.positive.toLowerCase()
       && !doc.aliases.includes(intent.positive.toLowerCase())) return true;
   for (const term of intent.blockedTerms) {
     if (doc.named.matches(term) || doc.alternate?.matches(term) || doc.described.matches(term)) return true;
@@ -55,6 +61,9 @@ function excluded<T>(doc: Document<T>, intent: SearchIntent) {
   }
   return false;
 }
+
+const destructiveActions = new Set(['remove','purge','erase']);
+const inverseActions = new Set(['rollback','restore','cancel']);
 
 function relevance<T>(doc: Document<T>, intent: SearchIntent, idf: Map<string, number>, meanLength: number) {
   const {positive, verbs, nouns, query} = intent;

@@ -37,6 +37,31 @@ it('seed creation cannot overwrite an existing config even if another instance w
   expect(await fs.readFile(config,'utf8')).toBe(original);
 });
 
+it('publishes a complete configuration before other first-launch readers can observe the name', async () => {
+  const link = fs.link.bind(fs);
+  let ready = false;
+  vi.spyOn(fs,'link').mockImplementation(async (src,dst) => {
+    expect(await fs.readFile(src,'utf8')).toBe(original);
+    await expect(fs.stat(dst)).rejects.toMatchObject({code:'ENOENT'});
+    ready = true;
+    await link(src,dst);
+  });
+  expect(await seedDataFile(config, original)).toBe(true);
+  expect(ready).toBe(true);
+  expect(await fs.readdir(root)).toEqual(['config.json']);
+});
+
+it('retains exclusive creation on volumes without hard links and cleans up on errors', async () => {
+  vi.spyOn(fs,'link').mockRejectedValue(Object.assign(Error('unsupported'),{code:'ENOTSUP'}));
+  const attempts = await Promise.all(Array.from({length:5},(_,i)=>seedDataFile(config,JSON.stringify({i}))));
+  expect(attempts.filter(Boolean)).toHaveLength(1);
+  expect(JSON.parse(await fs.readFile(config,'utf8')).i).toBe(attempts.indexOf(true));
+  expect(await fs.readdir(root)).toEqual(['config.json']);
+  vi.spyOn(fs,'copyFile').mockRejectedValue(Object.assign(Error('denied'),{code:'EACCES'}));
+  await expect(seedDataFile(path.join(root,'mcp.json'),original)).rejects.toMatchObject({code:'EACCES'});
+  expect(await fs.readdir(root)).toEqual(['config.json']);
+});
+
 it('a failed replacement keeps the original and cleans up only its own temporary file', async () => {
   await fs.writeFile(config,original);
   vi.spyOn(fs,'rename').mockRejectedValue(Object.assign(new Error('busy'),{code:'EBUSY'}));
@@ -46,6 +71,27 @@ it('a failed replacement keeps the original and cleans up only its own temporary
 });
 
 describe.runIf(process.platform === 'win32')('Windows user data recovery', () => {
+  it('keeps settings, guides and sessions intact across repeated first starts and upgrades', async () => {
+    const paths = await resolveDataPaths();
+    expect(await ensureDataDir(paths)).toBe(true);
+    const custom = new Map([
+      [config, original],
+      [paths.mcpConfigPath, '{"mcpServers":{"local":{"command":"example"}}}'],
+      [paths.systemPromptPath, '项目约束'],
+      [path.join(paths.skillsDir, 'notes.md'), '我的技能'],
+      [path.join(paths.agentsDir, 'plan.json'), '{"name":"我的计划"}'],
+      [path.join(paths.sessionsDir, 'active.json'), '{"messages":["hello"]}'],
+    ]);
+    for (const [file, value] of custom) await fs.writeFile(file, value);
+    await fs.chmod(paths.mcpConfigPath, 0o444);
+    for (let i = 0; i < 2; i++) {
+      expect(await ensureDataDir(await resolveDataPaths())).toBe(false);
+      for (const [file, value] of custom) expect(await fs.readFile(file, 'utf8')).toBe(value);
+    }
+    await writeFileAtomic(paths.mcpConfigPath, '{"mcpServers":{}}');
+    expect(await fs.readFile(paths.mcpConfigPath, 'utf8')).toBe('{"mcpServers":{}}');
+  });
+
   it('upgrades read-only defaults without changing values or touching unrelated user files', async () => {
     const paths = await resolveDataPaths();
     expect(await ensureDataDir(paths)).toBe(true);
@@ -66,7 +112,7 @@ describe.runIf(process.platform === 'win32')('Windows user data recovery', () =>
 
   it('repairs only the current user on an existing read-only ACL, without touching sibling ACLs', async () => {
     const bin = path.join(process.env.SystemRoot!, 'System32');
-    const sid = execFileSync(path.join(bin, 'whoami.exe'), ['/user','/fo','csv','/nh'],{encoding:'utf8'}).match(/S-1-[\d-]+/)![0];
+    const sid = execFileSync(path.join(bin, 'whoami.exe'), ['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true}).match(/S-1-[\d-]+/)![0];
     const icacls = (file: string, ...args: string[]) => execFileSync(path.join(bin,'icacls.exe'),[file,...args],{windowsHide:true});
     const other = path.join(root, 'other.txt');
     await fs.writeFile(other,'unchanged');
@@ -92,7 +138,7 @@ describe.runIf(process.platform === 'win32')('Windows user data recovery', () =>
 
   it('repairs a restricted cache directory without propagating the grant to unrelated files', async () => {
     const bin = path.join(process.env.SystemRoot!, 'System32');
-    const sid = execFileSync(path.join(bin, 'whoami.exe'), ['/user','/fo','csv','/nh'],{encoding:'utf8'}).match(/S-1-[\d-]+/)![0];
+    const sid = execFileSync(path.join(bin, 'whoami.exe'), ['/user','/fo','csv','/nh'],{encoding:'utf8',windowsHide:true}).match(/S-1-[\d-]+/)![0];
     const icacls = (file: string, ...args: string[]) => execFileSync(path.join(bin,'icacls.exe'),[file,...args],{windowsHide:true});
     const other = path.join(root, 'other.txt');
     await fs.writeFile(other,'unchanged');

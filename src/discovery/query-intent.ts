@@ -1,4 +1,5 @@
 import { actions, features, readActions, subjects, writeActions } from './terms.js';
+import { contextualActions } from './action-context.js';
 
 const negation = /不要|不用|请勿|禁止|避免|切勿|而不是|不许|不得|排除|不含|除了|不能|不允许|不(?:做|进行)?(?=修改|删除|写入|移动|创建|改名|更改|改动|变更|上传|发送)|(?<![识区分性特])别(?!名)|\b(?:do not|don['’]t|never|without|not|instead of|exclude|excluding|except|no)\b/i;
 const changeVerb = /^(?:做|进行)?(?:任何)?(?:修改|更改|改动|更动|变更|写入|碰|动(?!态|画|作|物)|改(?!名|成|为|写|一下))/;
@@ -20,7 +21,7 @@ function splitIntent(raw: string) {
       forbidChanges = true;
       body = body.replace(changeVerb, '修改');
     }
-    const { has, tokens } = features(normalizeIntent(body));
+    const { has, tokens } = features(normalizeIntent(contextualActions(body).normalized));
     const excluded = actions.filter(has);
     const objects = subjects.filter(has);
     if (!excluded.length && !objects.length) {
@@ -30,8 +31,11 @@ function splitIntent(raw: string) {
       if (!terms.length && !/^[\p{Script=Han}]{2,32}$/u.test(body)) return clause;
       for (const term of terms.length ? terms : [body]) blockedTerms.add(term.toLowerCase());
     }
-    for (const group of excluded.length ? excluded : objects) blocked.add(group);
-    if (excluded.length) for (const group of objects) inherited.add(group);
+    // Negating a generic lookup with an object excludes the resource. A
+    // specific operation such as downloading must leave its object searchable.
+    const lookupOnly = objects.length && excluded.every(g => ['search','get','read','browse'].includes(g[0]));
+    for (const group of excluded.length && !lookupOnly ? excluded : objects) blocked.add(group);
+    if (excluded.length && !lookupOnly) for (const group of objects) inherited.add(group);
     return clause.slice(0, match.index);
   }).join(' ').trim();
   return { positive, blocked, inherited, blockedTerms, forbidChanges };
@@ -44,8 +48,6 @@ function normalizeIntent(text: string) {
     .replace(/((?:PR|MR)(?![a-z])|拉取请求|合并请求)(.{0,40}?)(?:目标|源|基准)分支/gi, '$1$2')
     .replace(/(?:退回|退到|退回到|恢复到|回到|切回|撤回)(?:到|至)?\s*(?=(?:上|前)一?个?(?:稳定)?版|旧版|稳定版)/g, '回滚 ')
     .replace(/截(?:取|一?[张幅个]|一下|下)?(?=[^，。！？\n]{1,24}(?:网页|页面|浏览器|窗口|屏幕|全屏)[^，。！？\n]{0,8}图)/g, '截图 ')
-    // Past actions describe items, e.g. “找出已删除的邮件”. They are not new commands.
-    .replace(/(?:已|曾经|刚刚|之前)(?:经)?(?:删除|发送|发出|移除|上传)(?:过|了)?的/g, '的')
     .replace(/(?:找出|找下|找一找|搜出|搜一?下|检索|翻翻|翻一翻|查找一下)/g, '搜索 ')
     .replace(/(?:只|仅)(?:允许|需要|想要|想|可|能|做|给我|帮我)?(?:查看|查询|看一看|看一下|看下|看看|查一下|查查|浏览|读取|列出|列一下|显示|获取|检索)/g, s => '只读 ' + s)
     .replace(/(?:不做任何修改|不做修改|不作更改)/g, '只读')
@@ -88,8 +90,11 @@ function normalizeIntent(text: string) {
 }
 
 export function parseQuery(raw: string) {
-  const { positive, blocked, blockedTerms, inherited, forbidChanges } = splitIntent(raw.normalize('NFKC'));
-  let normalized = normalizeIntent(positive);
+  // A-not-A questions express a request, not a negative constraint on the rest of the clause.
+  const request = raw.normalize('NFKC').replace(/能不能|可不可以|能否|可否|是否可以/g, ' ');
+  const { positive, blocked, blockedTerms, inherited, forbidChanges } = splitIntent(request);
+  const contextual = contextualActions(positive);
+  let normalized = normalizeIntent(contextual.normalized);
   if (/日程|日历|会议|例会|周会|晨会|站会|行事历/.test(normalized)) {
     normalized = normalized.replace(/(?:挪|移|推迟|提前|顺延|延后|改)(?:到|至)|改期|改时间/g, '修改');
   }
@@ -98,14 +103,21 @@ export function parseQuery(raw: string) {
   const list = query.matches('list');
   const verbs = actions.filter(g => query.has(g) && !(g[0] === 'get' && list));
   const nouns = subjects.filter(query.has);
+  // "Pull request" already contains the generic noun "request". Counting
+  // both would favour the parent object over its more specific children.
+  if (nouns.some(group => group[0] === 'pull request')) {
+    const generic = nouns.findIndex(group=>group[0] === 'request');
+    if (generic >= 0) nouns.splice(generic,1);
+  }
   if (!nouns.length && verbs.length) nouns.push(...inherited);
   const readOnly = forbidChanges || /[只仅](?:读|看|查|列出|显示|获取|浏览|检索)|\bread[ -]?only\b/i.test(normalized)
     || /\b(?:no|without)\s+(?:any\s+)?(?:changes?|writes?|modifications?)\b/i.test(raw);
   const question = /^(?:what|which|when|where|how (?:many|long|much)|who)\b/i.test(positive)
     || /^(?:请|帮我|麻烦|想)?(?:查|看看|列一下|看一?下)|有哪些|多少|有几|是谁|谁(?:在|值|当|负责)|想知道|给我看|怎么[看查]/.test(positive);
-  const inspecting = readOnly || ((question || verbs.some(g => readActions.includes(g))) &&
+  const inspecting = readOnly || ((question || contextual.historical ||
+    verbs.some(g => readActions.includes(g))) &&
     !verbs.some(g => writeActions.includes(g)));
-  return { positive, blocked, blockedTerms, verbs, nouns, query, inspecting };
+  return { positive, blocked, blockedTerms, verbs, nouns, query, inspecting, readOnly };
 }
 
 export type SearchIntent = ReturnType<typeof parseQuery>;

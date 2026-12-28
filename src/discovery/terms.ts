@@ -32,6 +32,7 @@ const topics = [
   'calendar|日历|日程|行事历', 'event|events|日程|活动|事件|会议|例会|周会|晨会|站会', 'meeting|meetings|会议|例会|周会|晨会|站会',
   'repository|repositories|repo|仓库', 'branch|branches|分支', 'commit|commits|提交',
   'pipeline|pipelines|ci|流水线|持续集成', 'test|tests|testing|测试',
+  'deployment|deployments|部署|上线记录',
   'review|reviews|审查|评审',
   'document|documents|docs|文档', 'database|databases|db|数据库', 'email|emails|mail|inbox|邮件|邮箱|收件箱|信箱',
   'invoice|invoices|发票', 'message|messages|消息', 'file|files|文件|档案',
