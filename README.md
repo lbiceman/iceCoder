@@ -213,9 +213,13 @@ Disk checkpoints bundle **task state and runtimeV2** (recent tools, failures, ve
 
 MCP search follows composed parameter schemas and local references to `$defs` and `definitions`. Only selected field metadata and short enum values enter the local search index. No external schema downloads are needed.
 
+Search combines the original request with optional paraphrases and checks the user's exclusions before adding candidates. For optional local multilingual ranking, run `npm run mcp:semantic:install` from the source checkout and restart iceCoder. The [installation and fallback guide](./docs/harness/agent-continuity.md#跨语言搜索) covers disk usage, caching and disabling the component. Search works without the download.
+
 Default mode ships about **30** built-in tools: file read/write/patch, `glob` / `grep`, Git, `run_command`, search and URL fetch, Office / XMind / notebook parse, system filesystem browser, `image_read`, `undo_edit`, `env_info`, plus `task`, `check_agent`, and `scheduled_task`.
 
-Shell-collaboration sessions add `interactive_shell`, `shell_exec`, `shell_wait`, and `shell_send_keys`. **MCP** registers external server tools into the same `ToolRegistry`. MCP tools that require multi-round `input_required` are rejected with an unsupported-MRTR result.
+Shell-collaboration sessions add `interactive_shell`, `shell_exec`, `shell_wait`, and `shell_send_keys`. **MCP** registers external server tools into the same `ToolRegistry`.
+
+For modern MCP tool calls, iceCoder supports up to three rounds of [form confirmation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation). Each round can ask the user to send one Boolean value of `true`. Declining stops the call. Unattended runs, URL requests, text entry, and other unsupported forms stop without sending a follow-up. An approval applies only to the current request on the same connection.
 
 - **Shell dual-track**: long `run_command` jobs go background, short ones stay foreground; a soft timeout can escalate.
 - **Diff viewer** embeds Git-style diffs for edit tools.

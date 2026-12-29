@@ -2,8 +2,13 @@ import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { withStoreClaim } from '../../core/process-claims.js';
 import { resolveGitExecutable } from '../../tools/builtin/git-tool.js';
 import type { AgentFileChange } from './agent-result.js';
+
+export class WorktreeConflict extends Error {
+  constructor(message: string, readonly files: string[]) { super(message); }
+}
 
 export interface AgentWorktree {
   parent: string;
@@ -57,7 +62,7 @@ export async function createAgentWorktree(parent: string, paths: string[], conte
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ice-agent-'));
   let ready=false;
   try {
-    await git(parent, ['worktree', 'add', '--detach', root, base]);
+    await serializeRepositoryChange(parent, () => git(parent, ['worktree', 'add', '--detach', root, base]));
     ready=true;
     if(patch){
       if(patch.length)await git(root,['apply','--index','--whitespace=nowarn','-'],patch);
@@ -74,11 +79,17 @@ export async function createAgentWorktree(parent: string, paths: string[], conte
 
 const merges = new Map<string, Promise<void>>();
 
-/** Only the final check + apply is serialized. Child commands never share the parent index. */
-async function serializeMerge<T>(parent: string, apply: () => Promise<T>): Promise<T> {
+/** Git enumerates sibling registrations on add/remove. Protect incomplete
+ * worktree metadata and final parent edits, while child commands run in parallel. */
+async function serializeRepositoryChange<T>(parent: string, apply: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   const key = await fs.realpath(parent);
   const prior = merges.get(key) ?? Promise.resolve();
-  const current = prior.then(apply);
+  // Queue siblings locally and protect the final check/apply across app
+  // processes. The shared claim lives outside the checkout.
+  // A merge holds the claim across several Git processes and two parent
+  // checks. Give it the same wait budget as a Git command, without ever
+  // revoking a live owner's claim or applying a cancelled merge.
+  const current = prior.then(() => withStoreClaim(path.join(key, '.git'), apply, {timeoutMs:60_000, signal}));
   const done = current.then(() => {}, () => {});
   merges.set(key, done);
   try { return await current; }
@@ -131,7 +142,7 @@ export async function mergeAgentWorktree(
   if (names.some(file => !paths.includes(file))) throw new Error('Tracked changes outside write_paths');
   async function recheckContext(){
     if(tree.context && !(await contextPatch(parent,base,tree.context.paths)).equals(tree.context.patch)){
-      throw new Error('Parent context changed. Recheck the dependent files before merging.');
+      throw new WorktreeConflict('Parent context changed. Recheck the dependent files before merging.',tree.context.paths);
     }
   }
   if (names.length === 0) { await recheckContext(); return []; }
@@ -146,13 +157,13 @@ export async function mergeAgentWorktree(
       created: status === 'A', deleted: status === 'D' };
   });
   const patch = await git(root, [...diff, '--binary', '--full-index', '--src-prefix=a/', '--dst-prefix=b/']);
-  return serializeMerge(parent, async () => {
+  return serializeRepositoryChange(parent, async () => {
     signal?.throwIfAborted();
     await beforeApply(changes);
     async function checkParent() {
       if ((await git(parent, ['rev-parse', 'HEAD'])).toString().trim() !== base) throw new Error('Parent HEAD changed');
       const staged = splitZero(await git(parent, ['diff','--cached','--no-renames','--name-only','-z',base,'--',...names]));
-      if (staged.length) throw new Error('Concurrent staged changes: ' + staged.join(', '));
+      if (staged.length) throw new WorktreeConflict('Concurrent staged changes: ' + staged.join(', '),staged);
     }
     await checkParent();
     const parentDiff = () => git(parent, ['diff',...patchOptions,base,'--',...names]);
@@ -161,29 +172,29 @@ export async function mergeAgentWorktree(
     let applied = changes;
     if (local.length) {
       const concurrent = splitZero(await git(parent, ['diff','--no-renames','--name-only','-z',base,'--',...names]));
-      const conflict = 'Concurrent parent edits: ' + concurrent.join(', ') + '. Review the retained worktree.';
+      const conflict = new WorktreeConflict('Concurrent parent edits: ' + concurrent.join(', ') + '. Review the retained worktree.',concurrent);
       const unsafe = /^(?:deleted file mode|new file mode|old mode|new mode|GIT binary patch|Binary files )/m;
-      if (unsafe.test(local.toString()) || unsafe.test(patch.toString())) throw new Error(conflict);
+      if (unsafe.test(local.toString()) || unsafe.test(patch.toString())) throw conflict;
       const attrs = splitZero(await git(parent, ['check-attr','-z','merge','--',...names]));
-      if (attrs.some((v,i) => i % 3 === 2 && !['unspecified','set','text'].includes(v))) throw new Error(conflict);
-      const merged = await mergeTextEdits(parent,base,names,local,patch).catch(() => { throw new Error(conflict); });
+      if (attrs.some((v,i) => i % 3 === 2 && !['unspecified','set','text'].includes(v))) throw conflict;
+      const merged = await mergeTextEdits(parent,base,names,local,patch).catch(() => { throw conflict; });
       finalPatch = merged.patch;
       applied = merged.stats.map(line => {
         const [added,removed,file] = line.split('\t');
-        if (!names.includes(file) || added === '-') throw new Error(conflict);
+        if (!names.includes(file) || added === '-') throw conflict;
         return { path:file, additions:Number(added), deletions:Number(removed), created:false, deleted:false };
       });
-      await checkParent();
-      if (!(await parentDiff()).equals(local)) throw new Error(conflict);
     }
     if (finalPatch.length) await git(parent, ['apply', '--check', '--whitespace=nowarn', '-'], finalPatch);
     await recheckContext();
+    await checkParent();
+    if (!(await parentDiff()).equals(local)) throw new WorktreeConflict('Parent edits changed during merge.',names);
     signal?.throwIfAborted();
     if (finalPatch.length) await git(parent, ['apply', '--whitespace=nowarn', '-'], finalPatch);
     return applied;
-  });
+  }, signal);
 }
 
 export async function removeAgentWorktree(tree: AgentWorktree): Promise<void> {
-  await git(tree.parent, ['worktree', 'remove', '--force', tree.root]);
+  await serializeRepositoryChange(tree.parent, () => git(tree.parent, ['worktree', 'remove', '--force', tree.root]));
 }

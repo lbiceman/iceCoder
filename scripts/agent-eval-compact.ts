@@ -82,6 +82,7 @@ try {
   const selected = (await loadConfig(config)).find(p => p.id === provider);
   if (!selected?.apiKey) throw new Error('No configured evaluation provider');
   const adapter = initializeLLMAdapter([{...selected, modelName:model, activeModelName:model, isDefault:true}]);
+  let input = 0, output = 0;
   let tokens = 0, calls = 0, passed = 0, attempted = 0, completedWithFailures = 0, cached = 0;
   let stop = '';
   for (const fixture of cases) {
@@ -103,14 +104,16 @@ try {
       }
       const deadline = AbortSignal.timeout(45000);
       const response = await adapter.chat(view, {
-        ...options, tools, maxTokens: 512, skipRetry:true, requestTimeoutMs:45000,
+        ...options, tools, maxTokens: Math.min(options.maxTokens ?? 512, 512), skipRetry:true, requestTimeoutMs:45000,
         signal:options.signal ? AbortSignal.any([options.signal,deadline]) : deadline,
       }).catch((error: unknown) => {
         stop = 'provider ' + (String(error).match(/\b[45]\d\d\b/)?.[0] ?? 'unavailable');
         throw Error(stop);
       });
       calls++;
-      tokens += response.usage.inputTokens + response.usage.outputTokens;
+      input += response.usage.inputTokens;
+      output += response.usage.outputTokens;
+      tokens = input + output;
       cached += response.usage.cacheReadTokens ?? 0;
       if (!response.usage.totalTokens) stop = 'missing usage';
       for (const call of response.toolCalls ?? []) {
@@ -130,7 +133,10 @@ try {
       }
       return response;
     };
-    const result = await runAgentEvalCase(fixture, {chatFn});
+    const result = await runAgentEvalCase(fixture, {
+      chatFn, tokenBudget: Math.min(limit - before, caseLimit),
+      modelTools: tools => smallTools(tools, commands, !!fixture.subAgents),
+    });
     const snapshot = createHash('sha256').update(JSON.stringify(fixture)).digest('hex').slice(0,16);
     attempted++;
     const accepted = result.passed && !caseBudgetHit && !stop;
@@ -142,6 +148,6 @@ try {
       failures, stats:result.stats, tokens:tokens-before, caseBudgetHit }));
   }
   console.log('[summary]', JSON.stringify({model, selected:cases.length, attempted, passed, completedWithFailures,
-    calls, tokens, cached, stop:stop || (attempted < cases.length ? 'token threshold' : '')}));
+    calls, tokens, input, output, cached, stop:stop || (attempted < cases.length ? 'token threshold' : '')}));
   if (passed !== cases.length) process.exitCode = 1;
 } finally { await rm(scratch,{recursive:true,force:true,maxRetries:5}); }

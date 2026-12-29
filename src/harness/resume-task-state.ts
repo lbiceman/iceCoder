@@ -1,7 +1,7 @@
 import type { UnifiedMessage } from '../llm/types.js';
 import { RepoContext } from './repo-context.js';
 import { inferIntent, TaskState } from './task-state.js';
-import { isResumeContinuationMessage } from './resume-goal.js';
+import { requestsTaskContinuation } from './resume-goal.js';
 import { isPoisonedGoal, resolveSessionGoalAnchor } from './session-goal-anchor.js';
 import { bigramJaccard } from './harness-message-utils.js';
 import { shouldApplyCasualHarness } from './casual-mode.js';
@@ -32,7 +32,7 @@ export function isSoftHarnessDiagnostic(diag: string): boolean {
 export function isFreshQueryMessage(userMessage: string, oldGoal: string): boolean {
   const t = userMessage.trim();
   if (!t) return false;
-  if (isResumeContinuationMessage(t)) return false;
+  if (requestsTaskContinuation(t)) return false;
 
   const oldGoalTrim = (oldGoal ?? '').trim();
   if (!oldGoalTrim || isPoisonedGoal(oldGoalTrim)) {
@@ -77,7 +77,7 @@ export function syncHydratedTaskState(
     return freshGoal;
   }
 
-  if (isResumeContinuationMessage(userMessage)) {
+  if (requestsTaskContinuation(userMessage)) {
     if (!isPoisonedGoal(anchor)) {
       taskState.rebindGoal(anchor);
     }

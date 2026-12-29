@@ -9,7 +9,7 @@ const independent = /分别|逐个|并行|各自|对比|比较|每个|逐一|分
 export function isLookup(tool: ToolDefinition | undefined): boolean {
   if (!tool?.name.startsWith('mcp_')) return false;
   const fields = catalogFields(tool);
-  if (fields.destructive) return false;
+  if (fields.destructive || fields.mayWrite) return false;
   const action = leadingAction(fields.operation ?? '', fields.description ?? '')?.[0];
   return action === 'search' || action === 'list' || action === 'get' || action === 'read';
 }

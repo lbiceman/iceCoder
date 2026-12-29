@@ -3,10 +3,29 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
 import { bashCandidates } from '../../src/tools/shell-spawn-env.js';
-import { launchWorkspaceShell } from '../../src/tools/workspace-terminal-shell.js';
+import { configureIsolatedTerminal, launchWorkspaceShell } from '../../src/tools/workspace-terminal-shell.js';
+import { sandboxEnvironment } from '../../src/tools/sandbox/launch.js';
 import { resolveGitExecutable } from '../../src/tools/builtin/git-tool.js';
 
 afterEach(() => vi.unstubAllEnvs());
+
+it('only bootstraps isolated interactive Bash, without inheriting host startup commands', () => {
+  const env = sandboxEnvironment({TERM:'dumb', PROMPT_COMMAND:'host-command', BASH_ENV:'host-profile'});
+  const launch = {file:'launcher',args:['--noprofile','--norc','-i'],cwd:'/example',env};
+  configureIsolatedTerminal(launch,'cmd.exe');
+  expect(env.PROMPT_COMMAND).toBeUndefined();
+  expect(env.BASH_ENV).toBeUndefined();
+  configureIsolatedTerminal(launch,'/bin/sh');
+  expect(env.PROMPT_COMMAND).toBeUndefined();
+  for (const bash of ['D:\\Custom Git\\bin\\bash.exe','/bin/bash']) {
+    const shell = {...launch,env:{...env}};
+    configureIsolatedTerminal(shell,bash);
+    expect(shell.env).toMatchObject({TERM:'xterm-256color',COLORTERM:'truecolor'});
+    expect(shell.env.PROMPT_COMMAND).toMatch(/^unset PROMPT_COMMAND\n/);
+    expect(shell.env.PROMPT_COMMAND).not.toMatch(/host-command|host-profile|\$HOME|\.bashrc|\/example/);
+    expect(shell.args).toEqual(['--noprofile','--norc','-i']);
+  }
+});
 
 it('uses the Git installation before PATH and excludes WSL launchers and relative paths', () => {
   const search = String.raw`C:\Windows\System32;.;C:\Users\test\AppData\Local\Microsoft\WindowsApps;"E:\alternate tools"`;

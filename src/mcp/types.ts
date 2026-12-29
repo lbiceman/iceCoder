@@ -104,8 +104,10 @@ export interface JsonRpcNotification {
  */
 export interface MCPToolDefinition {
   name: string;
+  outputSchema?: Record<string, unknown>;
+  title?: string;
   description?: string;
-  annotations?: { destructiveHint?: boolean; readOnlyHint?: boolean };
+  annotations?: { title?: string; destructiveHint?: boolean; readOnlyHint?: boolean };
   inputSchema: {
     type: 'object';
     properties?: Record<string, any>;

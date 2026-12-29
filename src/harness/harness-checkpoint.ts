@@ -1,3 +1,4 @@
+import { MAX_RECOVERY_FILES } from './interrupted-writes.js';
 import type { UnifiedMessage } from '../llm/types.js';
 import type { CheckpointSaveTrigger } from '../types/runtime-checkpoint.js';
 import type { TaskCheckpointManager, TaskCheckpointStatus, TaskCheckpointUpdate } from './checkpoint.js';
@@ -69,7 +70,7 @@ export async function saveTaskCheckpoint(
         ],
         pendingEffects: status === 'completed' ? [] : [...new Set([
           ...(pendingEffects ?? []), ...(runtimeState.interruptedEffects ?? []),
-        ])].slice(0, 20),
+        ])],
         userGoal,
         taskState: runtimeState.taskState.snapshot(),
         repoContext: runtimeState.repoContext.snapshot(),
@@ -98,6 +99,11 @@ export async function saveTaskCheckpoint(
           failedToolCallSignatures: Object.fromEntries(runtimeState.failedToolCallSignatures),
         },
       };
+      // Refuse before dispatch rather than silently dropping the last page.
+      if ((checkpointSave.pendingEffects?.length ?? 0) > MAX_RECOVERY_FILES ||
+          new Set(checkpointSave.pendingTargets).size > MAX_RECOVERY_FILES) {
+        throw new Error('Too many unresolved effects for a safe checkpoint');
+      }
       await deps.checkpointManager!.save(
         checkpointSave,
         resilienceInput

@@ -63,6 +63,8 @@ export function shortcutGroups(k = keys): ShortcutGroup[] {
       [tr('循环切换推理强度', 'Cycle reasoning effort'), 'Enter', space],
     ]},
     { title: tr('工作区与预览', 'Workspace & preview'), items: [
+      [tr('查找工作区已打开的标签页', 'Find an open workspace tab'), k.tabs],
+      [tr('标签搜索为空时返回上一个标签页', 'Return to previous tab when search is empty'), 'Enter'],
       [tr('聚焦标签时切换相邻标签', 'Switch between focused tabs'), '←', '→'],
       [tr('切换到首个或末个标签', 'Go to first or last tab'), 'Home', 'End'],
       [tr('关闭聚焦的标签', 'Close focused tab'), 'Delete'],

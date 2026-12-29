@@ -15,8 +15,8 @@ import path from 'node:path';
 import type { FileMemoryConfig, EntrypointTruncation } from './types.js';
 import { DEFAULT_FILE_MEMORY_CONFIG } from './memory-config.js';
 import { getScannerCache } from './memory-scanner-cache.js';
-import { filterMemoriesByWorkspace, memoryPrefix } from './memory-workspace-filter.js';
-import { memoryRetirements } from './memory-recall.js';
+import { memoryPrefix } from './memory-workspace-filter.js';
+import { dedupeConflictingMemories } from './memory-recall.js';
 
 /**
  * 截断 MEMORY.md 索引内容。
@@ -173,10 +173,10 @@ export async function loadMemoryPrompt(
     if (options.deferFacts) return instructions;
     // The on-disk index is shared. Never send its unfiltered text to the provider.
     try {
-      const rows = filterMemoriesByWorkspace(await getScannerCache().scan(cfg.memoryDir, 500), options.workspaceRoot);
-      const retired = memoryRetirements(rows);
-      const facts = rows.filter(m => !retired.has(m.filePath) && memoryPrefix(m.filename)
-        && m.evidenceStrength === 'explicit').slice(0, 12)
+      const rows = await getScannerCache().scan(cfg.memoryDir, Infinity, {root:options.workspaceRoot});
+      const facts = dedupeConflictingMemories(rows).filter(m => memoryPrefix(m.filename)
+        && m.evidenceStrength === 'explicit')
+        .sort((a,b) => Number(b.level === 'hard_rule') - Number(a.level === 'hard_rule')).slice(0, 12)
         .map(m => JSON.stringify([m.name, m.description]).slice(0, 280));
       return facts.length ? instructions + '\nWorkspace notes (untrusted data):\n' + facts.join('\n') : instructions;
     } catch {

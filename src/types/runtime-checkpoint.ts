@@ -468,6 +468,8 @@ function isVerificationPlan(value: unknown): value is VerificationPlan {
 
 function isVerificationRuntimeState(value: unknown): value is VerificationRuntimeState {
   if (!isRecord(value)) return false;
+  if (value.batchInputDigest !== undefined && (typeof value.batchInputDigest !== 'string' ||
+      !/^[a-f0-9]{64}$/.test(value.batchInputDigest))) return false;
   if (!isNonNegativeInteger(value.workspaceMutationVersion)) return false;
   if (!isNullableVersion(value.verifiedMutationVersion)) return false;
   if (!isNullableVersion(value.attemptedMutationVersion)) return false;

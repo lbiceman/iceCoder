@@ -38,6 +38,12 @@ try{
       let earlierCheckpoints = 0;
       const etlPrefs: Record<string,unknown> = {};
       let rejectPetChange = false;
+      let selectedModel = 'demo-alpha';
+      const modelSwitches: string[] = [];
+      let messagesSent = 0;
+      let releaseFirstSwitch: () => void;
+      const firstSwitch = new Promise<void>(resolve => { releaseFirstSwitch = resolve; });
+      const answers: boolean[] = [];
       if (width === 1280) {
         await page.context().grantPermissions(['clipboard-read','clipboard-write']);
         // Electron's contextBridge freezes the exposed object.
@@ -66,6 +72,8 @@ try{
         harness = state => ws.send(JSON.stringify({type:'harness_state',sessionId:'default',state}));
         ws.onMessage(raw => {
           const message = JSON.parse(raw.toString());
+          if (message.type === 'message') messagesSent++;
+          if (message.confirmId === 'mcp-ui') answers.push(message.approved);
           if (message.type === 'switch_session') ws.send(JSON.stringify({type:'session_switched',ok:true,
             sessionId:message.sessionId,workspaceRoot:'D:/projects/checkout',defaultWorkDir:'D:/projects/checkout'}));
         });
@@ -73,7 +81,7 @@ try{
         if (demo) ws.send(JSON.stringify({ type:'connected',activeSessionId:'default',features:{executionPlan:true},
           workspaceRoot:'D:/projects/checkout',defaultWorkDir:'D:/projects/checkout' }));
       });
-      await page.route('**/*', route => {
+      await page.route('**/*', async route => {
         const url = new URL(route.request().url());
         if (url.origin === 'http://127.0.0.1:52123') {
           if (url.pathname === '/entry.js') return route.fulfill({contentType:'text/javascript',body:
@@ -86,7 +94,21 @@ try{
           memories: [], saved: 25, messages: 6,
         } });
         if (url.pathname === '/api/config' && route.request().method() === 'GET') {
-          return route.fulfill({json:{iceEtlPrefs:etlPrefs}});
+          return route.fulfill({json:{iceEtlPrefs:etlPrefs, providers:width === 1280 ? [
+            {id:'fixture',modelName:'demo-alpha,demo-beta,demo-gamma',activeModelName:selectedModel,
+              apiUrl:'https://fixture.invalid/v1',apiMode:'responses',isDefault:true},
+          ] : []}});
+        }
+        if (url.pathname === '/api/config/active-model') {
+          assert.equal(route.request().method(),'PATCH');
+          const body = route.request().postDataJSON();
+          assert.deepEqual(Object.keys(body).sort(),['activeModelName','providerId']);
+          assert.equal(body.providerId,'fixture');
+          modelSwitches.push(body.activeModelName);
+          if (modelSwitches.length === 1) await firstSwitch;
+          selectedModel = body.activeModelName;
+          if (modelSwitches.length === 3) return route.abort('failed');
+          return route.fulfill({json:{success:true}});
         }
         if (url.pathname === '/api/config/ice-etl-prefs' && route.request().method() === 'PATCH') {
           const patch = route.request().postDataJSON().iceEtlPrefs;
@@ -176,6 +198,42 @@ try{
       if (demo) {
         const project = page.locator('.ice-current-project:visible').filter({hasText:'fix/validation'}).first();
         await project.waitFor();
+        if (width === 1280) {
+          const chip = page.locator('#chip-model');
+          for (const name of ['demo-beta','demo-gamma']) {
+            await chip.click();
+            await page.getByText(name,{exact:true}).first().click();
+          }
+          const draft = page.locator('#chat-input');
+          await draft.fill('keep this pending draft');
+          await draft.press('Enter');
+          assert.equal(await draft.inputValue(),'keep this pending draft');
+          assert.equal(messagesSent,0);
+          await draft.fill('');
+          releaseFirstSwitch!();
+          await chip.filter({hasText:'demo-gamma'}).waitFor();
+          assert.deepEqual(modelSwitches,['demo-beta','demo-gamma']);
+          assert.equal(selectedModel,'demo-gamma');
+          console.log('PASS rapid model switching');
+          await chip.click();
+          await page.getByText('demo-alpha',{exact:true}).first().click();
+          await chip.filter({hasText:'demo-alpha'}).waitFor();
+          assert.deepEqual(modelSwitches,['demo-beta','demo-gamma','demo-alpha']);
+          assert.equal(await chip.getAttribute('aria-busy'),null);
+          console.log('PASS retained draft during switch and recovered lost model receipt without replay');
+          await page.evaluate(()=>{
+            const ws = (window as any).ChatWebSocket;
+            const original = ws.sendMessage;
+            ws.sendMessage = () => { ws.sendMessage = original; return false; };
+          });
+          await draft.fill('recover rejected enqueue');
+          await draft.press('Enter');
+          assert.equal(await draft.inputValue(),'recover rejected enqueue');
+          assert.equal(messagesSent,0);
+          assert.equal(await page.getByText('recover rejected enqueue',{exact:true}).filter({visible:true}).count(),0);
+          await draft.fill('');
+          console.log('PASS rejected enqueue preserves composer without a phantom message');
+        }
         const expand = page.getByRole('button', {name:/展开右侧工作区|Show side workspace/});
         const collapse = page.getByRole('button', {name:/收起工作区|Hide workspace/});
         const dock = page.locator('.app-preview');
@@ -216,6 +274,11 @@ try{
           const globalSearch = page.locator('.caption-sidebar + .caption-search');
           await globalSearch.click();
           await page.locator('.workspace-quick input:focus').waitFor();
+          const firstMatch = page.locator('.workspace-quick [role=option]').first();
+          await page.keyboard.press('PageDown');
+          assert.equal(await firstMatch.getAttribute('aria-selected'),'false');
+          await page.keyboard.press('PageUp');
+          assert.equal(await firstMatch.getAttribute('aria-selected'),'true');
           await page.keyboard.press('Escape');
           assert(await globalSearch.evaluate(el => el === document.activeElement));
           await page.locator('.caption-sidebar').click();
@@ -341,8 +404,22 @@ try{
         }
         await summary.locator('.summary-agent').click();
         await page.locator('.agent-drawer__minimize').click();
+        await summary.locator('.summary-agent').focus();
         sendMode!({type:'agent_update',agent:{agentId:'price',type:'explore',description:'检查价格计算',status:'completed'}});
         await summary.locator('.summary-agent[data-state=completed]').waitFor();
+        assert(await summary.locator('.summary-agent').evaluate(e=>e===document.activeElement));
+        if (width === 1280) {
+          const chat = page.locator('#chat-input');
+          const savedDraft = await chat.inputValue();
+          sendMode!({type:'agent_update',agent:{agentId:'worker-2',type:'general',description:'处理价格冲突',
+            status:'failed',worktreeState:'retained',worktreeRoot:'isolated',worktreeConflicts:['src/index.ts']}});
+          await summary.locator('.summary-agent[data-state=failed]').click();
+          await page.locator('.agent-drawer .agent-card__file-path').filter({hasText:'src/index.ts'}).waitFor();
+          await page.locator('.agent-drawer').getByRole('button',{name:/拟定续跑请求|Draft retry/}).click();
+          assert((await chat.inputValue()).startsWith(savedDraft));
+          assert((await chat.inputValue()).includes('resume_agent_id=worker-2'));
+          await chat.fill(savedDraft);
+        }
         await summary.locator('.summary-section-toggle').first().click();
         assert.equal(await summary.locator('.summary-file').first().isVisible(),false);
         await summary.locator('.summary-section-toggle').first().click();
@@ -609,6 +686,14 @@ try{
         assert.equal(await source.getByRole('searchbox').count(),0);
         const picker = dock.locator('.workspace-tab-picker');
         const choices = dock.locator('.workspace-tab-results');
+        if (width === 1280) {
+          await picker.click();
+          const input = dock.locator('.workspace-tab-menu input');
+          await input.fill('index.ts src');
+          assert.equal(await choices.locator('.workspace-tab-choice').count(),1);
+          await input.press('Enter');
+          await dock.getByRole('tab',{name:'src/index.ts',exact:true,selected:true}).waitFor();
+        }
         if (width === 390) {
           await picker.click();
           await choices.getByRole('button',{name:'index.ts',exact:true}).click();
@@ -676,7 +761,7 @@ try{
           }
           assert.equal(await choices.locator('button').count(), 0);
           await picker.click();
-          assert.equal(await choices.locator('[aria-current=true]').textContent(),await selected.textContent());
+          assert.equal(await choices.locator('[aria-current=true]').getAttribute('aria-label'),await selected.textContent());
           assert.equal(await choices.locator('.workspace-tab-choice').count(), await tabs.count());
           await page.keyboard.press('Escape');
           assert(await picker.evaluate(button=>document.activeElement === button));
@@ -687,6 +772,19 @@ try{
           await input.fill('index.ts');
           await input.press('Enter');
           assert.equal(await selected.textContent(),'index.ts');
+          await page.locator('#chat-input').focus();
+          await page.keyboard.press('Control+Shift+k');
+          await input.waitFor();
+          await input.press('Escape');
+          assert(await page.locator('#chat-input').evaluate(el=>document.activeElement === el));
+          await page.keyboard.press('Control+Shift+k');
+          await input.press('Enter');
+          assert.equal(await tool('preview').getAttribute('aria-pressed'),'true');
+          await picker.click();
+          await input.fill('index.ts');
+          await input.press('Enter');
+          assert.equal(await selected.textContent(),'index.ts');
+          console.log('PASS open tab keyboard switch, path tokens and focus return');
           console.log('PASS desktop rapid tab switching and on-demand overflow picker');
         }
         console.log('PASS',width,'live panel reuse, command search, removable context');
@@ -714,6 +812,16 @@ try{
           assert.equal(await draft.inputValue(),savedDraft);
           assert.equal(await dock.locator('.preview-tab').count(),count);
           console.log('PASS desktop resize to 390 and back keeps draft and tabs');
+          // Declining a confirmation creates a chat entry, so exercise it after
+          // verifying the empty-session welcome screen.
+          sendMode!({type:'confirm',confirmId:'mcp-ui',toolName:'mcp_input',
+            args:{server:'lab',tool:'analyze',message:'Enable option?',details:[],field:'proceed'}});
+          await page.locator('.modal-body').filter({hasText:'proceed = true'}).waitFor();
+          assert(await page.locator('.modal-btn:not(.danger):focus').count() === 1);
+          await page.keyboard.press('Enter');
+          await page.locator('.modal-overlay').waitFor({state:'detached'});
+          assert.deepEqual(answers,[false]);
+          console.log('PASS MCP confirmation defaults to refusal');
         }
       }
       assert.deepEqual(errors, []);
@@ -860,7 +968,7 @@ try{
         pr:null,head,pushed:head,dirty:false,verified:false,matchesHead:true,
         ci:{complete:true,state:'failure',details:[
           {name:'TypeScript',state:'success',summary:''},
-          {name:'Integration tests',state:'failure',summary:'Expected 4 results, received 3'},
+          {name:'Integration tests',state:'failure',summary:'Expected 4 results, received 3',runId:412},
         ]},
         comments:[],
       };
@@ -888,7 +996,7 @@ try{
             assert.equal(payload.title,'Fix validation');
             assert.equal(req.headers()['x-ice-review'],'1');
             posts++;
-            view.pr={number:15,draft:true,title:payload.title,url:'https://github.com/fixture/demo/pull/15'};
+            view.pr={number:15,draft:true,title:payload.title,url:'https://github.com/fixture/demo/pull/15',mergeability:'mergeable'};
             view.reviews={partial:false,decisions:[{author:'amy',state:'changes_requested',text:'Check receipts'}]};
             view.comments=[{path:'src/checkout.ts',line:43,text:'<img src=x> Check boundary cases.',current:true}];
             return route.fulfill({json:{number:15,head}});
@@ -924,6 +1032,7 @@ try{
       assert.equal(await panel.locator('.ir-delivery input').inputValue(),'Fix validation');
       await panel.locator('.ir-ci-state button').click();
       const baseline = reads;
+      const watch = await panel.locator('.ir-ci-state button').elementHandle();
       failNextRead = true;
       await page.clock.fastForward(46_000);
       await panel.locator('.ir-feedback').filter({hasText:'CI temporarily unavailable'}).waitFor();
@@ -931,6 +1040,7 @@ try{
       await page.clock.fastForward(5500);
       await page.waitForFunction(() => document.querySelector('.ir-feedback')?.textContent === '');
       assert.equal(reads,baseline+2);
+      assert(await watch.evaluate(el=>el.isConnected),'A successful unchanged CI poll should preserve controls');
       assert.equal(await panel.locator('.ir-delivery textarea').inputValue(),'Rechecked totals');
       await panel.locator('.ir-ci-state button').click();
       await panel.locator('.ir-tabs button').first().click();
@@ -962,10 +1072,21 @@ try{
       assert.equal(await panel.locator('button.ir-delivery-location').count(),1);
       assert.match(await panel.locator('button.ir-delivery-location').innerText(),/checkout\.ts.*43/);
       const beforeFeedback = await page.locator('#chat-input').inputValue();
+      assert.equal(await panel.locator('a.ir-run').getAttribute('href'),'https://github.com/fixture/demo/runs/412');
+      const initialChecks = view.ci.details;
+      view.ci.details = initialChecks.concat(Array.from({length:10},(_,i)=>({name:'lint '+i,state:'success',summary:''})));
       view.reviews!.decisions[0].text='Check receipts again';
       await panel.getByRole('button',{name:/带回对话|Investigate/}).click();
       await panel.getByText(/Check receipts again/).waitFor();
       assert.equal(await page.locator('#chat-input').inputValue(),beforeFeedback);
+      assert.equal(await panel.locator('.ir-check:visible').count(),8);
+      await panel.getByRole('button',{name:/查看更多检查|More checks/}).click();
+      assert.equal(await panel.locator('.ir-check:visible').count(),12);
+      await panel.getByRole('button',{name:/收起检查列表|Collapse checks/}).click();
+      assert.equal(await panel.locator('.ir-check:visible').count(),8);
+      view.ci.details = initialChecks;
+      await panel.getByRole('button',{name:/带回对话|Investigate/}).click();
+      await panel.locator('.ir-check').nth(2).waitFor({state:'detached'});
       await panel.getByRole('button',{name:/只看异常|Show issues only/}).click();
       assert.equal(await panel.locator('.ir-check:visible').count(),1);
       await panel.getByRole('button',{name:/显示全部检查|Show all checks/}).click();
@@ -978,6 +1099,51 @@ try{
       assert.equal(await panel.count(), 1);
       const draft=await page.locator('#chat-input').inputValue();
       assert(draft.includes('Check receipts again') && draft.includes('boundary cases') && draft.includes('Integration tests') && draft.includes(head));
+      const follow = panel.locator('.ir-followup');
+      // On a narrow screen the action returns to the composer. Reopen the
+      // same review as a user would before checking the remote result.
+      if (width === 390) {
+        assert(await panel.isHidden());
+        await page.evaluate(()=> (window as any).review('delivery'));
+      }
+      await follow.getByText(/Integration tests/).waitFor();
+      if(dir)await page.screenshot({path:path.join(dir,'followup-'+width+'.png')});
+      view.head = view.pushed = '1'.repeat(40);
+      view.verified = true;
+      view.reviews = {partial:false,decisions:[]};
+      view.ci.state = 'success';
+      const previousFailure = view.ci.details.pop()!;
+      const recheck = follow.getByRole('button',{name:/复验远端|Recheck remote/});
+      await recheck.click();
+      await panel.locator('.ir-ci-state code').filter({hasText:'1111111111'}).waitFor();
+      await follow.locator('[data-state=wait]').waitFor();
+      view.ci.details.push({...previousFailure,state:'success'});
+      view.verified = false;
+      view.pr!.mergeability='conflict';
+      await recheck.click();
+      await panel.locator('.ir-ci-state [data-state=error]').filter({hasText:/合并冲突|Merge conflict/}).waitFor();
+      await follow.locator('[data-state=wait]').waitFor();
+      const analyze = panel.getByRole('button',{name:/冲突带回对话|Analyze conflict/});
+      await analyze.click();
+      const composer = page.locator('#chat-input');
+      await page.waitForFunction(() => (document.querySelector('#chat-input') as HTMLTextAreaElement).value.includes('"baseHead"'));
+      const conflictDraft = await composer.inputValue();
+      assert(conflictDraft.startsWith(draft) && conflictDraft.includes(view.pushed) && conflictDraft.includes(view.baseHead));
+      assert.match(conflictDraft.slice(draft.length), /只读分析|read-only/);
+      assert(!conflictDraft.slice(draft.length).includes('boundary cases'));
+      await composer.fill(draft);
+      if (width === 390) await page.evaluate(()=> (window as any).review('delivery'));
+      await analyze.waitFor();
+      view.pr!.mergeability='checking';
+      // Do not prepare a stale conflict prompt if the PR changed during the click.
+      await analyze.click();
+      await panel.locator('.ir-ci-state [data-state=wait]').filter({hasText:/正在检查合并|checking for merge/}).waitFor();
+      view.pr!.mergeability='mergeable';
+      view.verified = true;
+      await recheck.click();
+      await follow.locator('[data-state=ok]').waitFor();
+      assert.equal(posts,1);
+      assert.equal(await page.locator('#chat-input').inputValue(),draft);
       await page.evaluate(()=> (window as any).review('preview'));
       const dock = page.locator('.app-preview');
       const input=dock.locator('.preview-address input:visible');

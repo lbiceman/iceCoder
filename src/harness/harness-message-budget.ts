@@ -15,6 +15,19 @@ const SUBAGENT_SEAL_LEGACY_MARKER = '...[旧子代理';
  * 压缩过旧子代理 tool 结果正文；保留 `summary:\\n` 前头部，对摘要段单独限长。
  */
 export function truncateOldSubAgentResult(content: string): string {
+  // Keep actual command/file receipts and the end of the report (often
+  // limitations). Only successful work is eligible for the shorter view.
+  if (content.startsWith('[Agent Result]')) {
+    const separator = '\n--- report ---\n';
+    const at = content.indexOf(separator);
+    if (at < 0 || !/^\[Agent Result\][^\n]* status=completed\n/.test(content)) return content;
+    const head = content.slice(0, at + separator.length);
+    const body = content.slice(head.length);
+    if (body.length <= 3 * OLD_SUBAGENT_SUMMARY_CHARS) return content;
+    return head + body.slice(0, OLD_SUBAGENT_SUMMARY_CHARS)
+      + '\n[Older worker report shortened. Check the original for omitted details.]\n'
+      + body.slice(-OLD_SUBAGENT_SUMMARY_CHARS);
+  }
   const marker = '\nsummary:\n';
   const markerIndex = content.indexOf(marker);
   if (markerIndex < 0) {
@@ -68,13 +81,23 @@ export function releaseLegacyToolBudgetSeals(messages: UnifiedMessage[]): number
  * `apiSealedContent` + `apiSealedBy: 'subAgent'`。
  */
 export function sealSubAgentResultsForApi(messages: UnifiedMessage[]): void {
-  let subAgentResultCount = 0;
-  for (let i = messages.length - 1; i >= 0; i--) {
+  // Current task receipts use [Agent Result]. Never identify them from
+  // content alone: a file or command can print the same prefix.
+  const results: number[] = [];
+  let calls: UnifiedMessage['toolCalls'];
+  for (let i = 0; i < messages.length; i++) {
     const msg = messages[i];
-    if (!isSubAgentToolResult(msg)) continue;
-
-    subAgentResultCount++;
-    if (subAgentResultCount <= SUBAGENT_RESULT_KEEP_RECENT) continue;
+    if (msg.role !== 'tool') {
+      calls = msg.role === 'assistant' ? msg.toolCalls : undefined;
+      continue;
+    }
+    if (typeof msg.content !== 'string' || msg.preserveOnCompaction) continue;
+    if (isSubAgentToolResult(msg) || (msg.content.startsWith('[Agent Result]') &&
+      calls?.some(c => c.id === msg.toolCallId && (c.name === 'task' || c.name === 'check_agent')))) results.push(i);
+  }
+  for (const i of results.slice(0, -SUBAGENT_RESULT_KEEP_RECENT)) {
+    const msg = messages[i];
+    if (typeof msg.content !== 'string') continue;
 
     if (msg.apiSealedBy || isSubAgentSealed(msg) || isToolBudgetSealed(msg)) continue;
 

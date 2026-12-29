@@ -1,4 +1,5 @@
 import type { ChatFunction, StreamFunction } from './types.js';
+import type { TokenBudgetTracker } from './token-budget.js';
 
 function combine(a?: AbortSignal, b?: AbortSignal): AbortSignal | undefined {
   return !a ? b : !b || a === b ? a : AbortSignal.any([a, b]);
@@ -31,22 +32,24 @@ export async function awaitApproval(signal: AbortSignal | undefined, ask: () => 
   }
 }
 
-export function bindRunRequests(run: AbortSignal | undefined, chat: ChatFunction, stream?: StreamFunction): {
+export function bindRunRequests(run: AbortSignal | undefined, chat: ChatFunction, stream?: StreamFunction, budget?: TokenBudgetTracker): {
   chat: ChatFunction;
   stream?: StreamFunction;
 } {
   return {
     chat: (messages, options) => {
       const signal = combine(run, options.signal ?? undefined);
-      return request(signal, () => chat(messages, { ...options, signal }));
+      const send = (maxTokens = options.maxTokens) => request(signal, () => chat(messages, { ...options, signal, maxTokens }));
+      return budget ? budget.request(messages,options,send) : send();
     },
     stream: stream && (async (messages, callback, options) => {
       const signal = combine(run, options.signal ?? undefined);
       let active = true;
       try {
-        return await request(signal, () => stream(messages, (chunk, done) => {
+        const send = (maxTokens = options.maxTokens) => request(signal, () => stream(messages, (chunk, done) => {
           if (active && !signal?.aborted) callback(chunk, done);
-        }, { ...options, signal }));
+        }, { ...options, signal, maxTokens }));
+        return await (budget ? budget.request(messages,options,send) : send());
       } finally {
         active = false;
       }

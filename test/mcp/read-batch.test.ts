@@ -22,6 +22,10 @@ it('stages only single-intent overlapping searches, without merging pages, IDs o
   expect([...stagedLookupIds(pair.slice().reverse(),[lookup],goal)]).toEqual(['a']);
   expect(stagedLookupIds(pair,[lookup],'分别查一下风扇支架和支架').size).toBe(0);
   expect(stagedLookupIds(pair,[definition('search_records',true)],goal).size).toBe(0);
+  const tracked = registeredDefinition('atlas', {command:'offline'}, {name:'search_records',
+    annotations:{readOnlyHint:false}, inputSchema:{type:'object'}}, 'Search records and log the query');
+  expect(stagedLookupIds(pair,[tracked],goal).size).toBe(0);
+  expect(scopeMcpCatalog([tracked], '只读查看记录')).toEqual([]);
   expect(stagedLookupIds([pair[0],call('风扇','c')],[lookup],goal).size).toBe(0);
   expect(stagedLookupIds([pair[0],{...pair[1],arguments:{query:'风扇支架',page:2}}],[lookup],goal).size).toBe(0);
   expect(stagedLookupIds(pair,[lookup],'请修改风扇支架').size).toBe(0);

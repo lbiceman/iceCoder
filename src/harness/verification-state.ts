@@ -32,6 +32,8 @@ export interface VerificationRuntimeState extends VerificationFreshness {
   continuedFailureKey: string | null;
   lastResult: VerificationLastResult | null;
   commandProgress: VerificationCommandProgress[];
+  /** Input identity of the current automatic checks, separate from a final pass. */
+  batchInputDigest?: string;
 }
 
 export interface VerificationCommandProgress {
@@ -47,6 +49,8 @@ export interface VerificationCommandProgress {
 
 export interface RecordVerificationCommandResultOptions {
   plan: VerificationPlan;
+  /** Stop verification publishes a pass only after its final workspace check. */
+  deferPass?: boolean;
   result: RunCommandResultClassification;
   evidenceRef?: string;
   /** 命令自身造成 mutation 时，证据只覆盖执行前版本。 */
@@ -109,6 +113,7 @@ function clearVerificationIdentities(state: VerificationRuntimeState): void {
   state.attemptedMutationVersion = null;
   state.attemptedPlanFingerprint = null;
   state.commandProgress = [];
+  delete state.batchInputDigest;
 }
 
 export function isVerificationFresh(
@@ -181,6 +186,8 @@ export function sanitizeVerificationRuntimeState(value: unknown): VerificationRu
     continuedFailureKey: nonEmptyString(record.continuedFailureKey),
     lastResult: sanitizeLastResult(record.lastResult),
     commandProgress: sanitizeCommandProgress(record.commandProgress),
+    ...(typeof record.batchInputDigest === 'string' && /^[a-f0-9]{64}$/.test(record.batchInputDigest)
+      ? { batchInputDigest: record.batchInputDigest } : {}),
   };
 }
 
@@ -258,7 +265,7 @@ export function recordVerificationCommandResult(
       && progress.status === 'passed',
     ),
   );
-  if (allRequiredPassed) {
+  if (allRequiredPassed && !options.deferPass) {
     const lastIndex = matchedIndexes.at(-1)!;
     markVerificationPassed(state, {
       planFingerprint: plan.fingerprint,
@@ -395,7 +402,7 @@ function terminalCommandResult(
 ): { status: 'passed' | 'failed'; exitCode?: number } {
   if (result.kind === 'foreground') {
     return {
-      status: result.foregroundSuccess ? 'passed' : 'failed',
+      status: result.foregroundSuccess && (result.exitCode === undefined || result.exitCode === 0) ? 'passed' : 'failed',
       ...(result.exitCode !== undefined ? { exitCode: result.exitCode } : {}),
     };
   }

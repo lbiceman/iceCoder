@@ -166,6 +166,43 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
   const configFile = resolveConfigPath(options?.configPath);
   const router = Router();
 
+  // Read the latest provider list under the file claim. A model selection is
+  // not a replacement of the provider configuration from another open tab.
+  router.patch('/active-model', async (req, res): Promise<void> => {
+    const {providerId, activeModelName} = req.body ?? {};
+    if (typeof providerId !== 'string' || !providerId.trim() ||
+        typeof activeModelName !== 'string' || !activeModelName.trim()) {
+      res.status(400).json({error:'请选择有效的提供者和模型。'});
+      return;
+    }
+    try {
+      let ready = false;
+      const saved = await updateMainConfig(configFile, config => {
+        const providers = config.providers.map(sanitizeProvider);
+        const index = providers.findIndex(p => p.id === providerId);
+        if (index < 0 || providers.some((p,i) => i !== index && p.id === providerId) ||
+            !parseModelNames(providers[index].modelName).includes(activeModelName)) return false;
+        const invalid = validateProvider({...providers[index], activeModelName});
+        if (invalid) {
+          res.status(400).json({error:invalid});
+          return false;
+        }
+        config.providers.forEach((p,i) => { p.isDefault = i === index; });
+        config.providers[index].activeModelName = activeModelName;
+        ready = isAppConfigReady(config);
+      });
+      if (!saved) {
+        if (!res.headersSent) res.status(409).json({error:'模型配置已变更，请刷新后重新选择。'});
+        return;
+      }
+      options?.setSetupRequired?.(!ready);
+      try { options?.onConfigSaved?.(ready); } catch { /* configuration was saved */ }
+      res.json({success:true, providerId, activeModelName});
+    } catch (error) {
+      res.status(500).json({error:accessDenied(error) ? '配置无法保存，请修复数据目录权限。' : '切换模型失败，请重试。'});
+    }
+  });
+
   /**
    * POST /api/config - 保存提供者配置。
    * 如果前端发来的 apiKey 是脱敏值（包含 *），保留原文件中的真实 key。

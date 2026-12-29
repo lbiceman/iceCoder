@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { reviewOrigin, reviewStatus } from './git-review.js';
+import { deliveryStatus, reviewOrigin } from './git-review.js';
 import type { Delivery } from '../../types/github-delivery.js';
 
 export type GitHubApi = (endpoint:string, payload?:Record<string,unknown>)=>Promise<unknown>;
@@ -81,12 +81,17 @@ export function summarizeChecks(runs:unknown, statuses:unknown, head:string) {
   const checks=obj(runs), legacy=obj(statuses);
   const list=items(checks.check_runs);
   const contexts=items(legacy.statuses);
+  const runIds = list.flatMap(r => r.id == null ? [] : [String(r.id)]);
   const complete=checks.total_count===list.length && legacy.total_count===contexts.length
-    && legacy.sha===head && list.every(r=>r.head_sha===head);
+    && new Set(runIds).size===runIds.length
+    && new Set(contexts.map(r=>str(r.context).trim().toLowerCase())).size===contexts.length
+    && legacy.sha===head && list.every(r=>r.head_sha===head)
+    && contexts.every(r=>str(r.context).trim() && (r.sha == null || r.sha === head));
   const details=[
-    ...list.map(r=>({name:str(r.name),state:r.status==='completed' ? str(r.conclusion)||'unknown':'pending',
+    ...list.map(r=>({name:str(r.name),source:'check:'+str(obj(r.app).slug),state:r.status==='completed' ? str(r.conclusion)||'unknown':'pending',
+      ...(Number.isSafeInteger(r.id) && Number(r.id)>0 && r.head_sha===head ? {runId:Number(r.id)} : {}),
       summary:str(obj(r.output).title).slice(0,220)})),
-    ...contexts.map(r=>({name:str(r.context),state:str(r.state),summary:str(r.description).slice(0,220)})),
+    ...contexts.map(r=>({name:str(r.context),source:'status',state:str(r.state),summary:str(r.description).slice(0,220)})),
   ];
   const failed=legacy.state==='failure' || legacy.state==='error'
     || details.some(row=>['failure','error','cancelled','timed_out','action_required','startup_failure','stale'].includes(row.state));
@@ -106,10 +111,14 @@ async function reviewPages(api: GitHubApi, url: string, head: string) {
   const seen = new Set<string>();
   const comments: Delivery['comments'] = [];
   let commentsPartial = false;
+  const load = async (page:number) => items(await api(url + '?sort=created&direction=desc&per_page=100&page=' + page));
+  let firstPage: string | undefined;
+  const signature = (rows:Fields[]) => JSON.stringify(rows.map(r=>[r.id,r.updated_at,r.commit_id,r.line]));
   for (let page = 1; page <= 5; page++) {
     let batch: Fields[];
     try {
-      batch = items(await api(url + '?sort=created&direction=desc&per_page=100&page=' + page));
+      batch = await load(page);
+      if (page === 1 && batch.length === 100) firstPage = signature(batch);
     } catch {
       commentsPartial = true;
       break;
@@ -123,6 +132,11 @@ async function reviewPages(api: GitHubApi, url: string, head: string) {
     }
     if (batch.length < 100) break;
     if (page === 5) commentsPartial = true;
+  }
+  // New comments can shift page boundaries even without a duplicate ID.
+  if (firstPage && !commentsPartial) {
+    const latest = await load(1).then(signature).catch(()=>undefined);
+    if (latest !== firstPage) commentsPartial = true;
   }
   return { comments, commentsPartial };
 }
@@ -141,9 +155,15 @@ export async function readReviewDecisions(api: GitHubApi, url: string, head: str
       const author = str(obj(review.user).login);
       if (!author || !Number.isSafeInteger(id) || id <= 0 || seen.has(id)) { partial = true; continue; }
       seen.add(id);
-      if (review.commit_id !== head) continue;
       const key = author.toLowerCase();
       const state = str(review.state).toLowerCase();
+      if (!['approved','dismissed','changes_requested','commented','pending'].includes(state)) {
+        partial = true;
+        continue;
+      }
+      // A push alone is not evidence that a reviewer withdrew a change request.
+      // Older approvals, on the other hand, do not approve the new revision.
+      if (review.commit_id !== head && state !== 'changes_requested' && state !== 'dismissed') continue;
       if (state === 'dismissed') byAuthor.delete(key);
       if (state === 'approved' || state === 'changes_requested') {
         byAuthor.set(key,{author,state,text:str(review.body).slice(0,600)});
@@ -181,7 +201,7 @@ async function failedAnnotations(api: GitHubApi, repoPath: string, runs: unknown
 }
 
 export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promise<Delivery> {
-  const status=await reviewStatus(root);
+  const status=await deliveryStatus(root);
   const {branch,head}=status;
   if (!head || branch==='HEAD') error('detached');
   const repo=await reviewOrigin(root);
@@ -189,8 +209,13 @@ export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promis
   const branchInfo=async (name:string)=>obj(await api(path+'/branches/'+encodeURIComponent(name)));
   const find=async()=>{
     const query=new URLSearchParams({head:repo.split('/')[0]+':'+branch,state:'open',per_page:'100'});
-    return items(await api(path+'/pulls?'+query)).filter(pr=>{
+    const rows = items(await api(path+'/pulls?'+query));
+    // A full page or a missing head identity cannot establish absence.
+    // Do not enable another POST on ambiguous list responses.
+    if (rows.length >= 100) error('updating_pr');
+    return rows.filter(pr=>{
       const src=obj(pr.head);
+      if (!str(src.ref) || !str(obj(src.repo).full_name)) error('updating_pr');
       return src.ref===branch && same(obj(src.repo).full_name,repo);
     });
   };
@@ -200,34 +225,64 @@ export async function readDelivery(root:string,api:GitHubApi=githubApi()):Promis
   const current=open[0];
   const base=current?str(obj(current.base).ref):str(obj(info).default_branch);
   if(!base || base===branch) error('feature_branch');
-  const baseHead=str(obj((await branchInfo(base)).commit).sha);
+  const baseInfo=await branchInfo(base);
+  if (baseInfo.name !== base) error('remote_changed');
+  const baseHead=str(obj(baseInfo.commit).sha);
   const pushed=str(obj(remote.commit).sha);
   if (![baseHead,pushed].every(value=>/^[a-f0-9]{40,64}$/.test(value))) error('unknown_remote_commit');
   const number=current?.number;
-  if(current && (!Number.isSafeInteger(number) || Number(number)<1 || obj(current.head).sha!==pushed)) {
+  // Optional PR fields can be absent from lightweight transports. When
+  // supplied they must agree with the branch snapshot used for the checks.
+  const stalePr = (pr:Fields) => {
+    const target = obj(pr.base);
+    return (pr.state != null && pr.state !== 'open') || obj(pr.head).sha !== pushed ||
+      target.ref !== base || (target.sha != null && target.sha !== baseHead) ||
+      (target.repo != null && !same(obj(target.repo).full_name,repo));
+  };
+  if(current && (!Number.isSafeInteger(number) || Number(number)<1 || stalePr(current))) {
     error('updating_pr');
   }
-  const [runs,statuses,feedback,reviews] = await Promise.all([
-    checkPages(api,path+'/commits/'+pushed+'/check-runs?per_page=100','check_runs',pushed),
-    checkPages(api,path+'/commits/'+pushed+'/status?per_page=100','statuses',pushed),
-    current ? reviewPages(api, path+'/pulls/'+number+'/comments', pushed) : { comments: [] },
+  // The list API omits mergeability. Read the individual PR in parallel with
+  // checks. A missing or pending answer must not hide the rest of the review.
+  const [runs,statuses,feedback,reviews,detail] = await Promise.all([
+    // A missing Checks permission should not hide the PR or remaining
+    // status contexts. A negative total can never certify this snapshot.
+    checkPages(api,path+'/commits/'+pushed+'/check-runs?per_page=100','check_runs',pushed)
+      .catch(()=>({total_count:-1, check_runs:[]})),
+    checkPages(api,path+'/commits/'+pushed+'/status?per_page=100','statuses',pushed)
+      .catch(()=>({total_count:-1, statuses:[]})),
+    current ? reviewPages(api, path+'/pulls/'+number+'/comments', pushed) : { comments: [], commentsPartial:false },
     current ? readReviewDecisions(api, path+'/pulls/'+number+'/reviews', pushed) : undefined,
+    current ? api(path+'/pulls/'+number).then(obj).catch(() => undefined) : undefined,
   ]);
+  if (detail && (detail.number!==number || stalePr(detail) ||
+      obj(detail.head).ref!==branch || !same(obj(obj(detail.head).repo).full_name,repo))) error('updating_pr');
+  const mergeability: NonNullable<Delivery['pr']>['mergeability'] =
+    !detail || detail.state !== 'open' || obj(detail.base).sha !== baseHead ||
+    !same(obj(obj(detail.base).repo).full_name,repo) ? 'unknown'
+    : detail.mergeable === false ? 'conflict'
+    : detail.draft === true || current?.draft === true || detail.mergeable_state === 'draft' ? 'draft'
+    : detail.mergeable_state === 'behind' ? 'behind'
+    : ['blocked','unstable','dirty'].includes(str(detail.mergeable_state)) ? 'blocked'
+    : detail.mergeable_state != null && detail.mergeable_state !== 'clean' ? 'unknown'
+    : detail.mergeable === true ? 'mergeable'
+    : detail.mergeable === null ? 'checking' : 'unknown';
   const ci=summarizeChecks(runs,statuses,pushed);
   const diagnostics = ci.state === 'failure' ? await failedAnnotations(api, path, runs, pushed) : {};
-  const [latest,origin,tip,baseTip,latestPr] = await Promise.all([reviewStatus(root),reviewOrigin(root),branchInfo(branch),branchInfo(base),find()]);
+  const [latest,origin,tip,baseTip,latestPr] = await Promise.all([deliveryStatus(root),reviewOrigin(root),branchInfo(branch),branchInfo(base),find()]);
   if (latestPr.length !== open.length || (current && (latestPr[0].number !== number ||
-      obj(latestPr[0].head).sha !== pushed || obj(latestPr[0].base).ref !== base ||
-      latestPr[0].draft !== current.draft))) error('updating_pr');
-  if (latest.revision!==status.revision || origin!==repo || obj(tip.commit).sha!==pushed || obj(baseTip.commit).sha!==baseHead) {
+      stalePr(latestPr[0]) || latestPr[0].title !== current.title || latestPr[0].draft !== current.draft))) error('updating_pr');
+  if (latest.revision!==status.revision || origin!==repo || tip.name!==branch || baseTip.name!==base ||
+      obj(tip.commit).sha!==pushed || obj(baseTip.commit).sha!==baseHead) {
     error('branch_changed');
   }
   const pr=current?{number:Number(number),title:str(current.title),url:'https://github.com/'+repo+'/pull/'+number,
-    draft:current.draft===true}:null;
+    draft:current.draft===true,mergeability}:null;
   const version=createHash('sha256').update(JSON.stringify([status.revision,repo,base,baseHead,pushed,number])).digest('hex');
-  return {version,repo,head,branch,pushed,base,baseHead,pr,ci,reviews,...feedback,...diagnostics,dirty:latest.files.length>0,
-    matchesHead:head===pushed, verified:head===pushed && !latest.files.length && ci.complete && ci.state==='success'
-      && !reviews?.partial && !reviews?.decisions.some(review=>review.state==='changes_requested')};
+  return {version,repo,head,branch,pushed,base,baseHead,pr,ci,reviews,...feedback,...diagnostics,dirty:latest.changed>0,
+    matchesHead:head===pushed, verified:head===pushed && !latest.changed && ci.complete && ci.state==='success'
+      && (!pr || pr.mergeability === 'mergeable')
+      && !feedback.commentsPartial && !reviews?.partial && !reviews?.decisions.some(review=>review.state==='changes_requested')};
 }
 
 export async function createDraft(root:string, request:{version:string;title:string;body:string}, api:GitHubApi=githubApi(), sessionId?:string) {
@@ -239,6 +294,10 @@ export async function createDraft(root:string, request:{version:string;title:str
     if (view.version!==request.version || view.pr || !view.matchesHead || view.dirty || view.head===view.baseHead) {
       error('review_draft');
     }
+    // The default target can change while checks run, with both branch
+    // names and tips still valid. Recheck only on submission, not every poll.
+    const current = obj(await api('/repos/' + view.repo));
+    if (!same(current.full_name,view.repo) || current.default_branch !== view.base) error('review_draft');
     // Survive a lost receipt or service restart. Never store PR text, credentials
     // or the repository path. All worktrees targeting this same PR share a key.
     const key = createHash('sha256').update(JSON.stringify([homedir(),view.repo.toLowerCase(),

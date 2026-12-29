@@ -8,6 +8,7 @@ export interface SavedTab {
   file?: string;
   address?: string;
   position?: ViewPosition;
+  lastUsed?: number;
 }
 
 interface SavedDock { visible: boolean; tabs: SavedTab[]; selected: number }

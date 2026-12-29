@@ -96,6 +96,7 @@ export const Modal = (() => {
 
       // 入场动画（下一帧添加 visible）
       requestAnimationFrame(() => {
+        if (settled) return;
         overlay.classList.add('visible');
       });
 
@@ -107,6 +108,7 @@ export const Modal = (() => {
         settled = true;
         document.removeEventListener('keydown', onKeydown);
         if (activeDismiss === dismissRef) activeDismiss = null;
+        box.removeAttribute('aria-modal');
         overlay.classList.remove('visible');
         setTimeout(() => {
           if (overlay.parentNode) overlay.remove();
@@ -267,6 +269,7 @@ export const Modal = (() => {
         return;
       }
       closed = true;
+      box.removeAttribute('aria-modal');
       overlay.classList.remove('visible');
       if (opts.returnFocus?.isConnected && overlay.contains(document.activeElement)) {
         opts.returnFocus.focus({ preventScroll: true });

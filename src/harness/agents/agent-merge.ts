@@ -23,6 +23,8 @@ export interface AgentTaskOutcome {
   filesChanged: AgentFileChange[];
   /** 已按新鲜度过滤：命令之后没有任何子 Agent 再写工作区 */
   freshEvidence: AgentEvidenceRecord[];
+  /** An interrupted worker left changes in the shared workspace. */
+  requiresInspection?: boolean;
 }
 
 function syntheticFileCall(parentToolCallId: string, index: number, change: AgentFileChange): ToolCall {
@@ -36,8 +38,15 @@ function syntheticFileCall(parentToolCallId: string, index: number, change: Agen
 export function mergeAgentFileChanges(
   parentToolCallId: string,
   outcome: AgentTaskOutcome,
-  target: { taskState: TaskState; repoContext: RepoContext },
+  target: { taskState: TaskState; repoContext: RepoContext; interruptedTargets?: string[] },
 ): void {
+  if (outcome.requiresInspection) {
+    // Reuse the durable recovery gate. The caller applies this after ordinary
+    // read receipts, so a simultaneous parent read cannot clear a worker edit.
+    const paths = outcome.filesChanged.filter(change=>!change.deleted).map(change=>change.path);
+    target.interruptedTargets = [...new Set([...(target.interruptedTargets ?? []), ...paths])];
+    target.taskState.noteVerificationPaths(paths);
+  }
   outcome.filesChanged.forEach((change, index) => {
     const call = syntheticFileCall(parentToolCallId, index, change);
     const result = { success: true, output: `[sub-agent ${outcome.agentId}] ${change.path}` };

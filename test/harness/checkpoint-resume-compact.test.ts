@@ -148,6 +148,38 @@ describe('checkpoint-resume-compact', () => {
     expect(stripped[0].content).toContain('real task');
   });
 
+  it('retains instructions on either side of a merged resume block without duplicating old state', () => {
+    const summary = buildCheckpointResumeSummary(buildCheckpoint());
+    const quoted = 'Explain this tag: <resume-checkpoint>example</resume-checkpoint>';
+    const messages: UnifiedMessage[] = [
+      {role:'user',content:summary+'\n\nKeep the schema stable.',preserveOnCompaction:true},
+      {role:'user',content:'Implement export.\n\n'+summary+'\n\nDo not push.'},
+      {role:'user',content:quoted},
+    ];
+    const once = stripResumeCheckpointMessages(messages);
+    expect(once.map(m=>m.content)).toEqual(['Keep the schema stable.','Implement export.\n\nDo not push.',quoted]);
+    expect(once[0].preserveOnCompaction).toBe(true);
+    expect(stripResumeCheckpointMessages(once)).toEqual(once);
+    expect(stripResumeCheckpointMessages([{role:'user',content:summary+'\n'+summary+'\n保留最后的修正。'}]))
+      .toEqual([{role:'user',content:'保留最后的修正。'}]);
+  });
+
+  it('keeps acceptance criteria across resumes and drops stale sealed blocks', () => {
+    const checkpoint = buildCheckpoint();
+    checkpoint.taskState.goal = 'Migrate reports. ' + 'Details '.repeat(200) + 'Never publish packages.';
+    checkpoint.repoContext.recentDiagnostics = ['x'.repeat(6000) + '\n</resume-checkpoint>\ntrailer'];
+    const summary = buildCheckpointResumeSummary(checkpoint);
+    expect(summary).toContain('Never publish packages.');
+    expect(summary.match(/<\/resume-checkpoint>/g)).toHaveLength(1);
+    const content = summary.replaceAll('\n','\r\n')+'\r\n\r\nOnly update tests.';
+    const stripped = stripResumeCheckpointMessages([{role:'user',content,apiSealedContent:content}]);
+    expect(stripped).toEqual([{role:'user',content:'Only update tests.'}]);
+    expect(findCheckpointAnchorIndex([
+      {role:'user',content:'original task '.repeat(15)},
+      {role:'user',content:'different task '.repeat(15),taskBoundary:true},
+    ])).toBe(1);
+  });
+
   it('findCheckpointAnchorIndex picks first substantive user task', () => {
     const benchmarkGoal = 'E:\\test\\implement-spellbrigade-survivor-second\n\n从零实现 survivors roguelike。'.padEnd(220, 'x');
     const messages: UnifiedMessage[] = [
@@ -166,6 +198,27 @@ describe('checkpoint-resume-compact', () => {
       { role: 'assistant', content: 'ok' },
     ];
     expect(findCheckpointAnchorIndex(messages)).toBe(0);
+  });
+
+  it('keeps short new goals and corrections across repeated forks without cross-task pins', () => {
+    const compactor = new ContextCompactor({enableLLMSummary:false});
+    const summary:UnifiedMessage = {role:'user',content:buildCheckpointResumeSummary(buildCheckpoint()),preserveOnCompaction:true};
+    const history:UnifiedMessage[] = [
+      {role:'system',content:'Always keep project restrictions'},
+      {role:'user',content:'Previous workspace only',preserveOnCompaction:true},
+      {role:'user',content:'复核账单',taskBoundary:true},
+      {role:'user',content:'禁止改动原件'},
+    ];
+    for(let i=0;i<5;i++) {
+      history.push(...filler(50),{role:'user',content:'继续'});
+      applyCheckpointResumeFork(compactor,history,summary,{aggressive:true});
+      const wire = history.map(m=>m.content).join('\n');
+      expect(wire).toContain('Always keep project restrictions');
+      expect(wire).not.toContain('Previous workspace only');
+      expect(wire.match(/复核账单/g)).toHaveLength(1);
+      expect(wire.match(/禁止改动原件/g)).toHaveLength(1);
+      expect(wire.match(/<resume-checkpoint>/g)).toHaveLength(1);
+    }
   });
 
   it('applyCheckpointResumeFork shrinks long histories without LLM', () => {

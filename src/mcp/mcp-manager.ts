@@ -10,6 +10,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { warmMcpIndex } from './semantic-search.js';
 import { MCPClient } from './mcp-client.js';
 import { McpAccessError } from './mcp-streamable-http.js';
 import { registeredDefinition, selectServerTools, validateToolPolicy } from './tool-catalog.js';
@@ -75,9 +76,14 @@ export class MCPManager {
   }
 
   private notifyCatalogChanged(): void {
+    this.warmSearch();
     for (const listener of this.listeners) {
       try { listener(); } catch (err) { console.warn('[mcp] Catalog listener failed', err); }
     }
+  }
+
+  private warmSearch() {
+    if (warmMcpIndex) void warmMcpIndex(this.getRegisteredTools().map(t => t.definition));
   }
 
   constructor(options?: MCPManagerOptions) {
@@ -132,6 +138,7 @@ export class MCPManager {
     }
 
     await Promise.allSettled(startPromises);
+    this.warmSearch();
 
     const readyCount = Array.from(this.servers.values()).filter((s) => s.status === 'ready').length;
     const totalTools = Array.from(this.servers.values()).reduce((sum, s) => sum + s.tools.length, 0);
@@ -318,7 +325,8 @@ export class MCPManager {
         return { success: false, output: '', error: 'MCP tool was removed. Refresh the available tools.' };
       }
       try {
-        const result = await record.client.callTool(toolName, args, signal);
+        const client = record.client;
+        const result = await client.callTool(toolName, args, signal, () => client === record.client && available());
         if (signal?.aborted) return cancelled;
         const formatted = await formatMcpToolResult(result);
         if (signal?.aborted) return cancelled;

@@ -9,8 +9,9 @@ export interface Delivery {
   dirty:boolean;
   matchesHead:boolean;
   verified:boolean;
-  pr:{number:number; title:string; url:string; draft:boolean}|null;
-  ci:{state:string; complete:boolean; details:{name:string;state:string;summary:string}[]};
+  pr:{number:number; title:string; url:string; draft:boolean;
+    mergeability?:'mergeable'|'conflict'|'checking'|'draft'|'behind'|'blocked'|'unknown'}|null;
+  ci:{state:string; complete:boolean; details:{name:string;state:string;summary:string;source?:string;runId?:number}[]};
   annotations?: {check:string; path:string; line:number|null; message:string}[];
   annotationsPartial?: boolean;
   commentsPartial?: boolean;

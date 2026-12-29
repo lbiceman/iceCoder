@@ -94,10 +94,14 @@ export async function scanMemoryFiles(
         && !isExcludedFromActiveMemoryScan(f),
     );
 
-    const headerResults = await Promise.allSettled(
-      mdFiles.map(async (relativePath): Promise<MemoryHeader> => {
+    // Avoid opening an entire multi-workspace library at once. One missing
+    // or unreadable file does not invalidate the rest of the snapshot.
+    const headers: MemoryHeader[] = [];
+    for (let i = 0; i < mdFiles.length; i += 16) {
+      const batch = await Promise.allSettled(mdFiles.slice(i,i+16).map(async (relativePath): Promise<MemoryHeader> => {
         const filePath = path.join(memoryDir, relativePath as string);
-        const stat = await fs.stat(filePath);
+        const stat = await fs.lstat(filePath);
+        if (!stat.isFile()) throw new Error('Not a regular memory file');
         const content = await fs.readFile(filePath, 'utf-8');
 
         // 只读取前 N 行用于解析 frontmatter
@@ -143,13 +147,11 @@ export async function scanMemoryFiles(
           ...(Number.isFinite(expires) ? {expiresAtMs:expires} : {}),
           ...(supersedes.length ? {supersedes} : {}),
         };
-      }),
-    );
-
-    return headerResults
-      .filter((r): r is PromiseFulfilledResult<MemoryHeader> => r.status === 'fulfilled')
-      .map(r => r.value)
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
+      }));
+      for (const result of batch) if (result.status === 'fulfilled') headers.push(result.value);
+    }
+    return headers
+      .sort((a, b) => b.mtimeMs - a.mtimeMs || a.filename.localeCompare(b.filename))
       .slice(0, maxFiles);
   } catch {
     return [];

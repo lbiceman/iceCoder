@@ -75,6 +75,9 @@ html.ice-window-chrome dialog.ice-review {
 .ir-delivery .ir-delivery-location:is(:hover,:focus-visible) { text-decoration: underline; }
 .ir-delivery .ir-ci-state { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin: 22px 0 14px; padding: 13px 16px; background: var(--bg-card); border: 1px solid var(--border-color); border-radius: var(--radius-lg); }
 .ir-ci-state button { margin-left: auto; }
+.ir-followup { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-block: 8px; }
+.ir-followup :is(span,small) { width: 100%; overflow-wrap: anywhere; }
+.ir-followup small { color: var(--text-secondary); }
 .ir-delivery [data-state="ok"] { color: var(--success); }
 .ir-delivery [data-state="error"] { color: var(--danger); }
 .ir-delivery [data-state="wait"] { color: var(--text-secondary); }

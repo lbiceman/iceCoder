@@ -13,6 +13,43 @@ function installedBash() {
   return bashCandidates(resolveGitExecutable(), process.env.PATH ?? '', process.platform === 'win32');
 }
 
+// The isolated interactive shell skips all profiles. Bootstrap once before
+// readline accepts input, without sending commands through the user's PTY.
+// MSYS resolves / relative to the running Git installation. Only source
+// bundled scripts, never a workspace, HOME or PATH-provided startup file.
+const gitBranch = '`__git_ps1`'; // Same prompt substitution as Git for Windows.
+const isolatedBashStartup = String.raw`
+unset PROMPT_COMMAND
+for _ice_dir in /mingw*/share/git/completion /clang*/share/git/completion /usr/share/git/completion /usr/share/git-core/contrib/completion; do
+  [[ -r "$_ice_dir/git-completion.bash" ]] || continue
+  . "$_ice_dir/git-completion.bash"
+  [[ ! -r "$_ice_dir/git-prompt.sh" ]] || . "$_ice_dir/git-prompt.sh"
+  break
+done
+unset _ice_dir
+if ! complete -p git &>/dev/null && [[ -r /usr/share/bash-completion/completions/git ]]; then
+  . /usr/share/bash-completion/completions/git
+fi
+if ! declare -F __git_ps1 >/dev/null && [[ -r /usr/lib/git-core/git-sh-prompt ]]; then
+  . /usr/lib/git-core/git-sh-prompt
+fi
+PROMPT_DIRTRIM=3
+PS1='\[\e[32m\]\u@\h \[\e[33m\]\w'
+if declare -F __git_ps1 >/dev/null; then
+  PS1+='\[\e[36m\]${gitBranch}'
+fi
+PS1+='\[\e[0m\]\n$ '
+case "$OSTYPE" in msys*|cygwin*|linux*) alias ls='ls --color=auto' ;; esac
+`.trim();
+
+export function configureIsolatedTerminal(launch: ShellLaunch, shell: string) {
+  launch.env.TERM = 'xterm-256color';
+  launch.env.COLORTERM = 'truecolor';
+  if (/(?:^|[\\/])bash(?:\.exe)?$/i.test(shell)) {
+    launch.env.PROMPT_COMMAND = isolatedBashStartup;
+  }
+}
+
 // Git Bash may exist and still fail during MSYS initialization in an
 // AppContainer. Never probe on the host or give the container extra access.
 export async function windowsSandboxBash(root: string): Promise<string | undefined> {

@@ -343,7 +343,8 @@ function createDock() {
       close: () => close(tab),
       toChat: () => { if (panel.classList.contains('is-full')) hide(); },
     };
-    const tab: Tab = { tool, file, item, select, host, lastUsed: 0 };
+    const tab: Tab = { tool, file, item, select, host, lastUsed: saved?.lastUsed ?? 0 };
+    lastUsed = Math.max(lastUsed,tab.lastUsed);
     mark(select, tool === 'preview' ? 'browser' : tool, labels[tool]);
     select.append(name);
     if (tool === 'terminal') host.label(labels.terminal + ' ' + ++terminalCount);
@@ -447,7 +448,7 @@ function createDock() {
         selected = saved.length;
       }
       const position = !tab.host.page.hidden && !panel.hidden ? tab.view?.position?.() : tab.parked || tab.view?.position?.();
-      saved.push(tab.lazy || { tool: tab.tool, file: tab.file, position,
+      saved.push(tab.lazy || { tool: tab.tool, file: tab.file, position, lastUsed:tab.lastUsed,
         address: tab.tool === 'preview' ? restorableAddress(tab.view?.url) : undefined });
     }
     rememberDock(key, !panel.hidden, saved, selected);

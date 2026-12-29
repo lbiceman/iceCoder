@@ -35,13 +35,11 @@ import { executeToolCallsStreaming } from './harness-tool-executor.js';
 import type { HarnessLogger } from './logger.js';
 import type { LoopController } from './loop-controller.js';
 import type { HarnessMemoryIntegration } from './harness-memory.js';
-import type { TokenBudgetTracker } from './token-budget.js';
 import { emitLightweightSnapshotBoundary } from './checkpoint-snapshot.js';
 import { classifyToolRoundProgress } from './tool-round-progress.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
-import { getToolMetadata } from '../tools/tool-metadata.js';
 import { redactToolCalls } from '../tools/tool-argument-redaction.js';
-import { pendingWriteTargets, stillUninspected } from './interrupted-writes.js';
+import { pendingEffectNames, pendingWriteTargets, stillUninspected, outstandingEffects, repeatsPendingWrite } from './interrupted-writes.js';
 import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 import { recordToolOperationOutcomes } from './operation-outcome.js';
 import {
@@ -55,6 +53,7 @@ import {
   syncVerificationWorkspaceMutation,
 } from './verification-state.js';
 import {
+  isBrokenArgumentEnvelope,
   planTruncatedWriteToolRecovery,
   shouldPlanTruncatedWriteToolRecovery,
 } from './harness-tool-truncation-recovery.js';
@@ -74,7 +73,6 @@ export interface ToolRoundDeps
   workspaceRoot: string;
   loopController: LoopController;
   memoryIntegration: HarnessMemoryIntegration;
-  tokenBudgetTracker?: TokenBudgetTracker;
   /** 单次 LLM max_tokens 上限（与 adapter 对齐，供 write 截断检测）。 */
   agentMaxOutputTokens?: number;
   abortSignal?: AbortSignal;
@@ -173,14 +171,22 @@ async function runToolBatch(
   });
 
   const beforeBatch = msgs.length;
+  const batch = response.toolCalls ?? [];
+  const broken = new Set(batch.filter(call=>isBrokenArgumentEnvelope(call,currentTools)));
   msgs.push({
     role: 'assistant',
     content: prepareAssistantContentForHistory(response.content || ''),
     // 工具仍以 response 中的原始参数执行；历史/checkpoint 只保存脱敏副本。
-    toolCalls: redactToolCalls(response.toolCalls),
+    toolCalls: redactToolCalls(broken.size
+      ? batch.map(call=>broken.has(call) ? {...call,arguments:{}} : call)
+      : batch),
   });
-
-  let executableToolCalls = response.toolCalls ?? [];
+  for (const call of broken) {
+    msgs.push({role:'tool', toolCallId:call.id, content:
+      '[Tool skipped] Incomplete JSON. This call was not executed. Review other results first. Retry only if still needed, with concise, complete arguments. Do not repeat successful calls.'});
+  }
+  let executableToolCalls = broken.size ? batch.filter(call=>!broken.has(call)) : batch;
+  if (!executableToolCalls.length) return {action:'continue'};
   if (shouldPlanTruncatedWriteToolRecovery({
     toolCalls: executableToolCalls,
     finishReason: response.finishReason,
@@ -198,6 +204,15 @@ async function runToolBatch(
   deps.missingFileAttempts = state.missingFileAttempts;
   deps.harnessPolicyStats = state.harnessPolicyStats;
 
+  if (state.interruptedEffects?.length) {
+    executableToolCalls = executableToolCalls.filter(call => {
+      if (!repeatsPendingWrite(call, currentTools, state.interruptedEffects)) return true;
+      msgs.push({role:'tool',toolCallId:call.id,
+        content:'Not executed. This operation may have already succeeded. Inspect the same resource with a read-only tool before retrying.'});
+      return false;
+    });
+    if (!executableToolCalls.length) return { action: 'continue' };
+  }
   const deferred = stagedLookupIds(executableToolCalls, currentTools, state.sessionGoalAnchor || userMessage);
   if (deferred.size) {
     for (const id of deferred) {
@@ -211,8 +226,7 @@ async function runToolBatch(
 
   // A crash during a mutating batch must leave an explicit uncertainty marker.
   // Exclude the unpaired assistant call, raw arguments and generated command text.
-  const pendingEffects = executableToolCalls.filter(t => !getToolMetadata(t.name).isReadOnly)
-    .map(t => t.name.slice(0, 100));
+  const pendingEffects = pendingEffectNames(executableToolCalls,currentTools);
   if (pendingEffects.length) {
     const marker = await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage),
       msgs.slice(0, beforeBatch), state, undefined, undefined, pendingEffects,
@@ -262,6 +276,7 @@ async function runToolBatch(
   );
   // Require a fresh observation in this process. Restored outcomes, coordination
   // messages and failed or denied calls cannot satisfy the recovery check.
+  const hadTargets = !!state.interruptedTargets?.length;
   if (state.interruptedTargets?.length) {
     const before = state.interruptedTargets.length;
     state.interruptedTargets = stillUninspected(deps.workspaceRoot, state.interruptedTargets, executableToolCalls, recordedOutcomes);
@@ -275,11 +290,16 @@ async function runToolBatch(
       state.completionSelfCheckIssued = true;
     }
   }
-  if (state.interruptedEffects?.length && recordedOutcomes.some(o =>
-    o.disposition === 'executed' && o.status === 'completed' && !o.legacySynthetic &&
-    !['agent_team', 'search_skills', 'search_mcp_tools', 'read_skill'].includes(o.toolName) &&
-    (o.effect === 'observe' || (o.toolName === 'run_command' && !workspaceMutatedRunCommandIds.has(o.toolCallId))))) {
-    state.observedAfterInterruption = true;
+  const checkedAgents = new Map(executableToolCalls.filter(tc => tc.name === CHECK_AGENT_TOOL_NAME)
+    .map(tc => [tc.id, deps.agentSpawner?.takeCheckedOutcomes(tc.id) ?? []] as const));
+  if (state.interruptedEffects?.length) {
+    // Listing workers or polling a running worker does not inspect a report.
+    const observations = recordedOutcomes.filter(o =>
+      o.toolName !== CHECK_AGENT_TOOL_NAME || checkedAgents.get(o.toolCallId)?.length);
+    const remaining = outstandingEffects(state.interruptedEffects, currentTools, observations,
+      workspaceMutatedRunCommandIds, hadTargets && !state.interruptedTargets?.length, executableToolCalls);
+    if (remaining.length < state.interruptedEffects.length) state.deliveryCheckIssued = false;
+    state.interruptedEffects = remaining;
   }
   for (const outcome of recordedOutcomes) {
     if (!workspaceMutatedRunCommandIds.has(outcome.toolCallId)) continue;
@@ -291,7 +311,7 @@ async function runToolBatch(
   const agentOutcomes: AgentTaskOutcome[] = [];
   for (const tc of executableToolCalls) {
     if (tc.name === CHECK_AGENT_TOOL_NAME) {
-      for (const outcome of deps.agentSpawner?.takeCheckedOutcomes(tc.id) ?? []) {
+      for (const outcome of checkedAgents.get(tc.id) ?? []) {
         mergeAgentFileChanges(tc.id, outcome, state);
       }
     }

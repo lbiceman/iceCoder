@@ -59,6 +59,13 @@ export class OperationOutcomeLedger {
 
   record(outcome: OperationOutcome): void {
     const copy = cloneOperationOutcome(outcome);
+    // Reading the target of a failed write does not repair that write.
+    // Background status calls with an operation ID still settle their job.
+    const current = this.outcomesByScope.get(copy.scope);
+    if (copy.effect === 'observe' && copy.scope.startsWith('target:') &&
+        current?.status === 'failed' && current.effect !== 'observe') {
+      copy.scope = 'observation:' + copy.scope;
+    }
     const previous = this.outcomesById.get(copy.toolCallId);
     if (previous && previous.scope !== copy.scope) {
       this.outcomesByScope.delete(previous.scope);
@@ -146,10 +153,16 @@ export function collectToolOperationOutcomes(
   const policyBlocked = new Set(options.policyBlockedSignatures ?? []);
   const outcomes: OperationOutcome[] = [];
 
+  const remaining = new Set(options.toolCalls.map(call => call.id));
+  const results = new Map<string,UnifiedMessage>();
+  for (let i = options.messages.length - 1; i >= 0 && remaining.size; i--) {
+    const message = options.messages[i];
+    if (message.role === 'tool' && message.toolCallId && remaining.delete(message.toolCallId)) {
+      results.set(message.toolCallId, message);
+    }
+  }
   for (const toolCall of options.toolCalls) {
-    const toolMessage = [...options.messages].reverse().find(
-      message => message.role === 'tool' && message.toolCallId === toolCall.id,
-    );
+    const toolMessage = results.get(toolCall.id);
     if (!toolMessage || typeof toolMessage.content !== 'string') continue;
 
     const output = toolMessage.content;
@@ -354,6 +367,10 @@ function inferScope(
   if (operationId) return `operation:${operationId}`;
 
   const target = receipt?.target ?? extractTarget(toolCall.arguments);
+  if (target && getToolMetadata(toolCall.name).tags.some(tag => tag === 'file_write' || tag === 'file_read')) {
+    const file = target.replace(/\\/g,'/').replace(/^(?:\.\/)+/,'');
+    return 'target:' + (process.platform === 'win32' ? file.toLowerCase() : file);
+  }
   if (target) return `target:${target.toLowerCase()}`;
 
   return `${toolCall.name}:${stableArgs(toolCall.arguments ?? {})}`;

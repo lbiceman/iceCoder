@@ -177,68 +177,21 @@ export const ChatPage = (() => {
     return provider && provider.modelName ? provider.modelName : '';
   }
 
-  // 拉取一次即可覆盖两件事：
-  //   1) Token 用量（maxContextTokens / modelName → 冰豆）
-  //   2) 底部 #chip-model-label 显示当前默认 provider 的 modelName
-  // 失败时也要回填 chip，避免一直停在"加载中…"
+  // Use the same in-flight request and selection revision for the model label,
+  // reasoning controls, context meter and welcome screen.
   function loadModelConfig() {
-    fetch('/api/config')
-      .then((res) =>  res.json())
-      .then((data) => {
-        const providers = data.providers || [];
-        const defaultProvider = providers.find((p) =>  p.isDefault) || providers[0];
-        if (defaultProvider) {
-          maxContextTokens = defaultProvider.maxContextTokens || 0;
-          modelName = resolveActiveModelName(defaultProvider);
-          updatePetTokenUsage();
-        }
-        if (window.ChatModelPicker && window.ChatModelPicker.setProviders) {
-          window.ChatModelPicker.setProviders(providers);
-        }
-        updateChipModelLabel(providers);
-        syncWelcomeState();
-      })
-      .catch(() => {
-        if (window.ChatModelPicker && window.ChatModelPicker.setProviders) {
-          window.ChatModelPicker.setProviders([]);
-        }
-        updateChipModelLabel(null);
-      });
+    return window.ChatModelPicker?.refreshFromServer();
   }
 
-  // 没有 provider 或请求失败时回退到"未配置"
-  // DOM 还没渲染好时（chat 页面异步插入 chip-model-label）轮询重试，避免卡在"加载中…"
-  function updateChipModelLabel(providers) {
-    function apply() {
-      const el = document.getElementById('chip-model-label');
-      if (!el) return false;
-      if (!providers || !providers.length) {
-        el.textContent = t('chat.unconfigured');
-        return true;
-      }
-      const def = providers.find((p) =>  p.isDefault) || providers[0];
-      const label = def ? resolveActiveModelName(def) : '';
-      el.textContent = label || t('chat.unconfigured');
-      return true;
-    }
-    if (apply()) return;
-    let tries = 0;
-    const timer = setInterval(() => {
-      tries++;
-      if (apply() || tries >= 10) clearInterval(timer);
-    }, 50);
+  function onModelConfigChanged(provider) {
+    maxContextTokens = provider?.maxContextTokens || 0;
+    modelName = resolveActiveModelName(provider);
+    updatePetTokenUsage();
+    syncWelcomeState();
   }
 
-  // 从 WS 初始连接 payload 同步 chip（避免再走一次 fetch）
-  // 兼容两种结构：data.providers (数组) 或 data.modelName (单值)
   function syncChipModelLabelFromWs(data) {
-    let providers = null;
-    if (data && data.providers && data.providers.length) {
-      providers = data.providers;
-    } else if (data && data.modelName) {
-      providers = [{ isDefault: true, modelName: data.modelName }];
-    }
-    updateChipModelLabel(providers);
+    if (data?.providers || data?.modelName) window.ChatModelPicker?.syncInitialLabel?.(data);
   }
 
   function fetchSupportedFormats() {
@@ -398,6 +351,17 @@ export const ChatPage = (() => {
     return noteMsg;
   }
 
+  function enqueueMessage(text, options) {
+    try {
+      if (WS?.sendMessage?.(text, options)) return true;
+    } catch (error) {
+      console.error('[ChatPage] sendMessage failed', error);
+    }
+    notifyUser(t('chat.sendRetry'), 'warning', { duration: 4000 });
+    WS?.connect?.(remoteToken);
+    return false;
+  }
+
   function handleAlsoCommand(body) {
     body = (body || '').trim();
     if (!body.startsWith('/also')) return false;
@@ -410,8 +374,8 @@ export const ChatPage = (() => {
       return true;
     }
     const noteId = createAlsoNoteId();
+    if (!enqueueMessage(`/also ${noteText}`, { messageId: noteId })) return 'unsent';
     appendAlsoNoteBubble(noteText, noteId);
-    WS.sendMessage(`/also ${noteText}`, { messageId: noteId });
     return true;
   }
 
@@ -449,13 +413,13 @@ export const ChatPage = (() => {
 
     if (isOpenComposerCommand(text)) {
       Cmd.hide();
+      if (!enqueueMessage(
+        '/open\n\n' +
+        '【目录浏览】若用户只给出文件名（没有文件夹路径），请与最近一次列表中标记为 `[当前路径]` 的目录拼成完整绝对路径，再按需调用 parse_document、parse_pptx_deep 或 open_file。',
+      )) return 'unsent';
       Pet.showThinking(false);
       UI.clearLiveToolRoundDom();
       UI.setLiveToolRoundActive(true);
-      WS.sendMessage(
-        '/open\n\n' +
-        '【目录浏览】若用户只给出文件名（没有文件夹路径），请与最近一次列表中标记为 `[当前路径]` 的目录拼成完整绝对路径，再按需调用 parse_document、parse_pptx_deep 或 open_file。',
-      );
       return true;
     }
 
@@ -539,13 +503,9 @@ export const ChatPage = (() => {
       notifyUser(t('delivery.full'), 'warning', { duration: 5000 });
       return;
     }
-    if (handleAlsoCommand(composerBody)) {
-      clearComposerInput();
-      syncComposerActionState();
-      return;
-    }
-
-    if (executeLocalCommand(composerBody)) {
+    const command = handleAlsoCommand(composerBody) || executeLocalCommand(composerBody);
+    if (command) {
+      if (command === 'unsent') return;
       clearComposerInput();
       syncComposerActionState();
       return;
@@ -563,6 +523,10 @@ export const ChatPage = (() => {
       return;
     }
 
+    if (window.ChatModelPicker?.isSwitching?.() && !isActiveSessionShellCollab()) {
+      notifyUser(t('chat.waitForModel'), 'info');
+      return;
+    }
     if (File && File.hasPendingUploads && File.hasPendingUploads()) return;
     if (File && File.hasPendingImageLoads && File.hasPendingImageLoads()) {
       if (handleSend._waitingImages) return;
@@ -613,13 +577,26 @@ export const ChatPage = (() => {
     }
     const msgImages = pendingImages.map((p) =>  p.dataUrl);
 
+    // The outbox owns the payload before we discard the draft, attachments
+    // or queue position, or add a pending message to the visible history.
+    const showMessage = appendUserMessageNow && (displayParts.length > 0 || msgImages.length > 0 ||
+      selectedSkillFilenames.length > 0 || referencePaths.length > 0);
+    const userMessageId = showMessage ? newClientMessageId() : undefined;
+    const msgText = [outboundText, ...uploadedFiles.map(file => '[file:' + file.fileId + '] ' + file.filename)]
+      .filter(Boolean).join('\n');
+    const insertIndex = window.ChatTaskQueue?.getEditingInsertIndex?.();
+    if (!enqueueMessage(msgText, {
+      messageId: userMessageId, referencePaths, skills: selectedSkillFilenames.slice(),
+      images: msgImages, queueInsertIndex: insertIndex,
+    })) return;
+    if (typeof insertIndex === 'number') window.ChatTaskQueue.clearEditingInsertIndex();
+
     let didAppendUserMessage = false;
     let newTurnMeta = null;
-    if (appendUserMessageNow && (displayParts.length > 0 || msgImages.length > 0 || selectedSkillFilenames.length > 0 || referencePaths.length > 0)) {
+    if (showMessage) {
       if (startNewTurnUi) {
         UI.finalizeBeforeUserMessage(Session.getMessages(), Session.stripStatusTag);
       }
-      const userMessageId = newClientMessageId();
       const userMsg = {
         role: 'user',
         id: userMessageId,
@@ -682,12 +659,6 @@ export const ChatPage = (() => {
     clearComposerInput();
     if (Cmd && typeof Cmd.hide === 'function') Cmd.hide();
 
-    let msgText = outboundText || '';
-    for (let fj = 0; fj < uploadedFiles.length; fj++) {
-      const uf = uploadedFiles[fj];
-      msgText = (msgText ? `${msgText}
-` : '') + '[file:' + uf.fileId + '] ' + uf.filename;
-    }
     if (File && typeof File.clearUploadedFiles === 'function') File.clearUploadedFiles();
 
     try {
@@ -724,49 +695,13 @@ export const ChatPage = (() => {
       }
     }
 
-    const outboundMessageId = didAppendUserMessage && Session.getLastMessage()
-      ? Session.getLastMessage().id
-      : undefined;
-    const sendOpts = { referencePaths };
-    if (selectedSkillFilenames.length > 0) sendOpts.skills = selectedSkillFilenames.slice();
-    if (outboundMessageId) sendOpts.messageId = outboundMessageId;
-    if (msgImages.length > 0) sendOpts.images = msgImages;
-    if (window.ChatTaskQueue && typeof window.ChatTaskQueue.getEditingInsertIndex === 'function') {
-      const insertIndex = window.ChatTaskQueue.getEditingInsertIndex();
-      if (typeof insertIndex === 'number') {
-        sendOpts.queueInsertIndex = insertIndex;
-        window.ChatTaskQueue.clearEditingInsertIndex();
-      }
-    }
-    let sent = false;
-    let optimisticId = null;
-    const queueLabel = msgText || (msgImages.length > 0 ? t('common.image') : taskBody) || t('chat.queueTask');
-    if (busyAtSend && window.ChatTaskQueue && typeof window.ChatTaskQueue.addOptimistic === 'function') {
-      optimisticId = window.ChatTaskQueue.addOptimistic({ text: queueLabel, images: msgImages });
-    }
-    try {
-      if (!WS || typeof WS.sendMessage !== 'function') {
-        sent = false;
-      } else {
-        sent = WS.sendMessage(msgText, sendOpts);
-      }
-    } catch (sendErr) {
-      if (typeof console !== 'undefined' && console.error) {
-        console.error('[ChatPage] sendMessage failed', sendErr);
-      }
-    }
     if (File && typeof File.clearPendingImages === 'function') File.clearPendingImages();
-
-    if (!sent) {
-      if (optimisticId && window.ChatTaskQueue && typeof window.ChatTaskQueue.removeById === 'function') {
-        window.ChatTaskQueue.removeById(optimisticId);
+    if (busyAtSend && window.ChatTaskQueue) {
+      const text = msgText || (msgImages.length > 0 ? t('common.image') : taskBody) || t('chat.queueTask');
+      window.ChatTaskQueue.addOptimistic?.({ text, images: msgImages });
+      if (typeof window.ChatTaskQueue.refresh === 'function') {
+        setTimeout(() => window.ChatTaskQueue.refresh(), 400);
       }
-      if (WS && typeof WS.connect === 'function') WS.connect(remoteToken);
-      notifyUser(t('chat.sendRetry'), 'warning', { duration: 4000 });
-    } else if (busyAtSend && window.ChatTaskQueue && typeof window.ChatTaskQueue.refresh === 'function') {
-      setTimeout(() => {
-        window.ChatTaskQueue.refresh();
-      }, 400);
     }
 
     if (didAppendUserMessage && UI && typeof UI.enableAutoScroll === 'function') {
@@ -1316,16 +1251,24 @@ export const ChatPage = (() => {
     if (!notice || !state) return;
     clearTimeout(deliveryNoticeTimer);
     notice.hidden = false;
-    notice.textContent = state.uncertain ? t('delivery.uncertain')
+    notice.textContent = state.uncertain ? t(state.receiptOnly ? 'delivery.receiptOnly' : 'delivery.uncertain')
       : state.count ? t(state.awaiting ? 'delivery.waiting' : 'delivery.queued') + ' · ' + state.count
       : state.elsewhere ? t('delivery.other') + ' · ' + state.elsewhere
       : state.accepted ? t('delivery.accepted') : '';
     notice.hidden = !notice.textContent;
     if (state.uncertain) {
+      if (state.canRecheck) {
+        const probe = document.createElement('button');
+        probe.type = 'button';
+        probe.textContent = t('delivery.recheck');
+        probe.onclick = () => WS.recheckDelivery();
+        notice.appendChild(probe);
+      }
       const back = document.createElement('button');
       back.type = 'button';
-      back.textContent = t('delivery.restore');
+      back.textContent = t(state.receiptOnly ? 'delivery.dismiss' : 'delivery.restore');
       back.onclick = () => {
+        if (state.receiptOnly) return WS.recoverUncertain(true);
         if (composerHasDraft()) return notifyUser(t('delivery.draft'), 'warning');
         const item = WS.recoverUncertain();
         if (!item) return;
@@ -2466,7 +2409,7 @@ export const ChatPage = (() => {
     }
 
     // 初始化底部"模型名"下拉：点击 chip 弹出与命令面板同款下拉，
-    // 选中后走 config-page 相同的 POST /api/config 设为默认逻辑。
+    // 模型选择只更新当前提供者和模型。
     if (window.ChatReasoningStepper && typeof window.ChatReasoningStepper.init === 'function') {
       window.ChatReasoningStepper.init(container.querySelector('#reasoning-stepper'));
     }
@@ -2475,6 +2418,7 @@ export const ChatPage = (() => {
       window.ChatModelPicker.init({
         chipEl: container.querySelector('#chip-model'),
         labelEl: container.querySelector('#chip-model-label'),
+        onChange: onModelConfigChanged,
       });
       window.ChatModelPicker.refreshFromServer();
     }

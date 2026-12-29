@@ -12,6 +12,7 @@
  */
 
 import { McpReferenceTools } from './mcp-reference-tools.js';
+import { canPromptMcp, confirmMcpInput } from './tool-input.js';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { resolveMcpServerLaunch } from './resolve-mcp-command.js';
 import { StreamableHttpSession } from './mcp-streamable-http.js';
@@ -336,28 +337,29 @@ export class MCPClient {
    * 部分 MCP Server（如 Puppeteer）会把工具执行失败当作 JSON-RPC error 返回，
    * 而非 result.isError；此处转为 MCPToolResult，避免 Manager 误判为服务器故障。
    */
-  async callTool(toolName: string, args: Record<string, any>, signal?: AbortSignal): Promise<MCPToolResult> {
+  async callTool(toolName: string, args: Record<string, any>, signal?: AbortSignal,
+    stillAvailable?: () => boolean): Promise<MCPToolResult> {
     try {
       const reference = this.references.get(toolName);
       if (reference) return await reference(args, signal);
-      const result = await this.sendRequest('tools/call', {
-        name: toolName,
-        arguments: args,
-      }, REQUEST_TIMEOUT, undefined, signal);
-
-      if (this.protocolMode === 'modern') {
+      const transport = this.http ?? this.process;
+      const original = { name: toolName, arguments: structuredClone(args) };
+      let params: Record<string, unknown> = original;
+      for (let round = 0; ; round++) {
+        const result = await this.sendRequest('tools/call', params, REQUEST_TIMEOUT, undefined, signal);
+        if (this.protocolMode !== 'modern') return result as MCPToolResult;
         this.assertModernResultType('tools/call', result, ['complete', 'input_required']);
+        if (result.resultType === 'complete') return result as MCPToolResult;
+        const reply = round < 3 && await confirmMcpInput(this.serverName, toolName, result, signal);
+        signal?.throwIfAborted();
+        if (!reply || transport !== (this.http ?? this.process) || stillAvailable?.() === false) {
+          const text = round >= 3 ? 'MCP 输入请求超过 3 轮，已停止。'
+            : reply === undefined ? '当前会话尚未支持 MRTR 的此类输入请求 (input_required)。'
+            : 'MCP 输入未获确认或连接已更换，已停止。';
+          return { content: [{ type: 'text', text }], isError: true };
+        }
+        params = { ...original, ...reply };
       }
-      if (this.protocolMode === 'modern' && result?.resultType === 'input_required') {
-        return {
-          content: [{
-            type: 'text',
-            text: '该 MCP 工具要求 Multi Round-Trip Request (input_required)，当前 iceCoder 尚未支持 MRTR。',
-          }],
-          isError: true,
-        };
-      }
-      return result as MCPToolResult;
     } catch (err) {
       // 协议版本失配属于连接级兼容故障，不能伪装成普通工具执行错误。
       if (err instanceof MCPRequestError && err.code === -32022) {
@@ -505,7 +507,8 @@ export class MCPClient {
         ...existingMeta,
         'io.modelcontextprotocol/protocolVersion': version,
         'io.modelcontextprotocol/clientInfo': CLIENT_INFO,
-        'io.modelcontextprotocol/clientCapabilities': {},
+        'io.modelcontextprotocol/clientCapabilities': params.arguments && canPromptMcp()
+          ? { elicitation: { form: {} } } : {},
       },
     };
   }

@@ -55,6 +55,8 @@ export interface CompletionHardStateDecision extends CompletionTerminalDecision 
 export interface CompletionHardStateOptions {
   /** 早于此时刻的失败 / 拒绝来自旧 run（checkpoint 恢复），不再拦本 run 收尾。 */
   since?: number;
+  goal?: string;
+  answer?: string;
 }
 
 /**
@@ -62,7 +64,7 @@ export interface CompletionHardStateOptions {
  * 验收计划与模型是否已给出正文由 no-tool 主路径另行处理。
  *
  * 失败类状态只看「未解决」项：同 scope 后续成功会在账本里覆盖它；
- * 之后又有一次成功的改动，说明模型已绕开或放弃该操作，也不再拦截。
+ * 低风险本地操作可由后续改动取代，拒绝、外部写入和高风险失败则必须单独处理。
  */
 export function evaluateCompletionHardState(
   ledger: OperationOutcomeLedger | undefined,
@@ -76,9 +78,29 @@ export function evaluateCompletionHardState(
     Number.NEGATIVE_INFINITY,
   );
   const since = options.since ?? Number.NEGATIVE_INFINITY;
-  const unresolved = all.filter(outcome =>
+  // A model can correct a mistaken path or use an alternative implementation.
+  // Require an actual later file change identified in the request or answer.
+  // Never substitute another file for an explicitly requested deliverable.
+  const normalize = (s = '') => s.replaceAll('\\', '/').toLowerCase();
+  const goal = normalize(options.goal);
+  const answer = normalize(options.answer);
+  const alternative = all.reduce((last, o, i) => {
+    const path = normalize(o.receipt?.target);
+    return isSuccessfulMutation(o) && o.effect === 'local_change' && !o.legacySynthetic &&
+      o.scope.startsWith('target:') && path && (goal.includes(path) || answer.includes(path)) ? i : last;
+  }, -1);
+  const requiredTarget = (o: OperationOutcome, i: number) => {
+    if (o.effect !== 'local_change' || !o.receipt?.target || !o.scope.startsWith('target:')) return false;
+    const path = normalize(o.receipt.target);
+    return i >= alternative || !goal || goal.includes(path.split('/').pop() || path);
+  };
+  const unresolved = all.filter((outcome, i) =>
     outcome.at >= since
-    && (outcome.status !== 'failed' || outcome.at >= lastProgressAt),
+    && (outcome.status !== 'failed' || outcome.at >= lastProgressAt
+      // Work on another target cannot prove approval or an external change.
+      || outcome.disposition === 'user_denied' || outcome.disposition === 'policy_block'
+      || outcome.effect === 'external_change' || outcome.risk === 'high'
+      || requiredTarget(outcome, i)),
   );
   const latestOf = (
     outcomes: OperationOutcome[],

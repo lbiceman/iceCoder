@@ -33,6 +33,10 @@ function promptYesNo(question: string, signal?: AbortSignal): Promise<boolean> {
 export function createCliOnConfirm(spinner?: CliConfirmSpinner) {
   return async (toolName: string, toolArgs: Record<string, unknown>, signal?: AbortSignal): Promise<boolean> => queuedConfirm(async () => {
     spinner?.stop();
+    if (toolName === 'mcp_input') {
+      console.log('MCP 服务请求确认', JSON.stringify(toolArgs, null, 2));
+      return promptYesNo('仅本次向该服务发送该字段为 true 并继续？(y/N) ', signal);
+    }
     if (toolName === 'sandbox_access') {
       console.log('跨目录访问请求', JSON.stringify(toolArgs,null,2));
       return promptYesNo('仅允许本次访问？(y/N) ', signal);

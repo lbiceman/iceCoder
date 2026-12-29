@@ -75,6 +75,7 @@ export interface AgentView {
   background?: boolean;
   worktreeState?: 'isolated' | 'merged' | 'retained';
   worktreeRoot?: string;
+  worktreeConflicts?: string[];
 }
 
 export const AGENT_REPORT_MAX_CHARS = 12_000;

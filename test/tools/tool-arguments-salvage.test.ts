@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import { salvageTruncatedToolJson } from '../../src/tools/tool-arguments-salvage.js';
-import { planTruncatedWriteToolRecovery, shouldPlanTruncatedWriteToolRecovery, writeToolMissingRequiredPath } from '../../src/harness/harness-tool-truncation-recovery.js';
+import { isBrokenArgumentEnvelope, planTruncatedWriteToolRecovery, shouldPlanTruncatedWriteToolRecovery, writeToolMissingRequiredPath } from '../../src/harness/harness-tool-truncation-recovery.js';
+
+it('leaves declared raw payloads alone, even when their content resembles partial JSON',()=>{
+  const call={id:'c',name:'inspect',arguments:{raw:'{"fragment":'}};
+  const tool={name:call.name,description:'inspect',parameters:{type:'object' as const,properties:{}}};
+  expect(isBrokenArgumentEnvelope(call,[tool])).toBe(true);
+  expect(isBrokenArgumentEnvelope(call,[{...tool,parameters:{...tool.parameters,properties:{raw:{type:'string'}}}}])).toBe(false);
+  expect(isBrokenArgumentEnvelope({...call,arguments:{raw:'{"item":1}'}},[tool])).toBe(false);
+  expect(isBrokenArgumentEnvelope({...call,arguments:{raw:'{"a":',key:'line'}},[tool])).toBe(false);
+});
 
 describe('salvageTruncatedToolJson', () => {
   it('extracts path and partial content from truncated JSON', () => {

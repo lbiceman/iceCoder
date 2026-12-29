@@ -18,7 +18,7 @@ import { runWithParentLeases } from './parent-write.js';
 import type { ToolCall, UnifiedMessage } from '../../llm/types.js';
 import { ToolExecutor } from '../../tools/tool-executor.js';
 import type { ToolResult } from '../../tools/types.js';
-import { createAgentWorktree, mergeAgentWorktree, removeAgentWorktree, type AgentWorktree } from './agent-worktree.js';
+import { createAgentWorktree, mergeAgentWorktree, removeAgentWorktree, WorktreeConflict, type AgentWorktree } from './agent-worktree.js';
 import { resolveToolPermission } from '../harness-permission-runtime.js';
 import { capturePreTurnWriteSnapshot } from '../intent-checkpoint-turn-snapshot.js';
 import { touchSessionTouchedPaths } from '../intent-checkpoint-store.js';
@@ -52,6 +52,7 @@ import {
 } from './agent-result.js';
 import {
   agentMessagesPath,
+  agentHandoff,
   loadAgentMeta,
   toAgentView,
   agentsDirFor,
@@ -140,6 +141,7 @@ export interface AgentSpawnerOptions {
 
 export interface AgentParentContext {
   config: HarnessConfig;
+  sharedBudget?: HarnessConfig['loop']['sharedBudget'];
   /** 主会话的原始 ToolExecutor（子 Agent 共用同一套工具实现） */
   toolExecutor: ToolExecutor;
   workspaceRoot: string;
@@ -168,7 +170,7 @@ const FORWARDED_EVENT_TYPES = new Set<HarnessStepEvent['type']>([
 
 interface AgentRun extends TrackedAgent {
   board: TeamBoard;
-  exploration?: { key: string; executor: ToolExecutor; signal?: AbortSignal; result?: Promise<ToolResult> };
+  exploration?: { key: string; executor: ToolExecutor; config: HarnessConfig; signal?: AbortSignal; result?: Promise<ToolResult> };
   resumedFrom?: string;
   handoff?: string;
   undelivered?: TeamNote[];
@@ -192,6 +194,7 @@ interface AgentRun extends TrackedAgent {
 }
 
 interface PendingOutcome {
+  requiresInspection?: boolean;
   agentId: string;
   filesChanged: AgentFileChange[];
   evidence: Array<AgentEvidenceRecord & { writeSeq: number }>;
@@ -298,15 +301,16 @@ export class AgentSpawner {
   }
 
   /** Recover reports only. Old verification results cannot attest to the current files. */
-  async restoreBackgroundResults(workspaceRoot: string): Promise<void> {
+  async restoreBackgroundResults(workspaceRoot: string, recoverForeground = false): Promise<void> {
     await this.reports.restore(workspaceRoot, id => this.runs.has(id) || this.parentAbort.signal.aborted, (meta, pending) => {
       if (!this.finishedViews.has(meta.agentId)) this.finishedViews.set(meta.agentId, toAgentView(meta));
       if (pending && !this.outcomes.has('bg:' + meta.agentId)) {
         this.outcomes.set('bg:' + meta.agentId, {
           agentId: meta.agentId, filesChanged: meta.fileChangeDetails ?? [], evidence: [],
+          requiresInspection: meta.status !== 'completed' || meta.commandRecords?.some(c=>c.pending),
         });
       }
-    });
+    }, recoverForeground);
   }
 
   isLive(agentId: string): boolean {
@@ -355,8 +359,13 @@ export class AgentSpawner {
     this.backgroundHub.clearSession(this.options.parentSessionId);
   }
 
-  nextBackgroundBatch(): DrainedBackgroundResult[] {
-    return this.reports.nextBatch();
+  backgroundIds(): ReadonlySet<string> {
+    return new Set(this.backgroundHub.list(this.parentSessionId)
+      .filter(item => this.reports.visible(item.agentId)).map(item=>item.agentId));
+  }
+
+  nextBackgroundBatch(delivered?: ReadonlySet<string>): DrainedBackgroundResult[] {
+    return this.reports.nextBatch(delivered);
   }
 
   pendingBackgroundResults(): DrainedBackgroundResult[] {
@@ -427,18 +436,17 @@ export class AgentSpawner {
     }
     // 已结束：优先给终态报告全文（若已生成且尚未被自动注入取走）。
     const pending = this.pendingBackgroundResults().find(item => item.agentId === agentId);
-    if (pending) {
-      const outcome = this.takeOutcome('bg:' + pending.agentId);
-      if (outcome) {
-        const checked = this.checkedOutcomes.get(toolCall.id) ?? [];
-        checked.push({ ...outcome, freshEvidence: [] });
-        this.checkedOutcomes.set(toolCall.id, checked);
-      }
-      await this.acknowledgeBackgroundResults([pending]);
-    }
+    const outcome = pending && this.takeOutcome('bg:' + pending.agentId);
+    if (pending) await this.acknowledgeBackgroundResults([pending]);
     const saved = !pending && this.options.persist !== false
       ? await loadAgentMeta(this.options.sessionsDir, this.parentSessionId, agentId) : null;
     if (!this.reports.visible(agentId)) return { success: false, output: '', error: 'Agent outside active workspace' };
+    // Distinguish an explicit terminal observation from a list or a still-running
+    // status. Re-reading a receipt never re-imports edits or verification.
+    const checked = this.checkedOutcomes.get(toolCall.id) ?? [];
+    checked.push({agentId, filesChanged:outcome?.filesChanged ?? [], freshEvidence:[],
+      ...(outcome?.requiresInspection && {requiresInspection:true})});
+    this.checkedOutcomes.set(toolCall.id,checked);
     const full = pending?.output ?? (saved?.report && saved.parentSessionId === this.parentSessionId
       && saved.agentId === agentId ? `[Agent ${agentId}] status=${view.status}\n${saved.report.slice(0, 12000)}` : undefined);
     return {
@@ -469,6 +477,7 @@ export class AgentSpawner {
     return {
       agentId: pending.agentId,
       filesChanged: pending.filesChanged,
+      ...(pending.requiresInspection && {requiresInspection:true}),
       freshEvidence: pending.evidence
         .filter(e => e.writeSeq === this.tracking.revision)
         .map(({ toolCallId, classification }) => ({ toolCallId, classification })),
@@ -499,20 +508,24 @@ export class AgentSpawner {
         || !['completed','failed','cancelled','timeout','max_rounds'].includes(prior.status)) {
         return {success:false,output:'',error:'Expected a stopped agent of the same type, session and workspace without an active successor.'};
       }
-      handoff = JSON.stringify({agent:prior.agentId,status:prior.status,previousGoal:prior.prompt?.slice(0,1800),
-        report:prior.report?.slice(-2400),files:prior.filesChanged?.slice(0,24),retainedWorktree:prior.worktreeRoot,
-        unread:prior.undelivered?.slice(0,4)}).slice(0,10000);
+      handoff = agentHandoff(prior, parsed.input.prompt);
+    }
+    // Session disposal may have raced with loading a handoff. A new listener
+    // on an already aborted lifetime signal will never fire.
+    if (this.parentAbort.signal.aborted || parent.signal?.aborted) {
+      return {success:false, output:'', error:'Task cancelled before launch'};
     }
     // Share only concurrent, identical exploration in the same parent turn.
     // Reviews may intentionally seek independent opinions. Never cache a completed report.
     const exploration: AgentRun['exploration'] = type.name === 'explore' && !resumedFrom ? {
       key: JSON.stringify([this.parentTurn, this.tracking.revision, parent.workspaceRoot, parent.lockedWorkspaceRoot,
-        parent.referenceReads, parsed.input.runInBackground, parsed.input.prompt]),
-      executor: parent.toolExecutor, signal: parent.signal,
+        parent.referenceReads, parent.deadline, parsed.input.runInBackground, parsed.input.prompt]),
+      executor: parent.toolExecutor, config:parent.config, signal: parent.signal,
     } : undefined;
     if (exploration) {
       const active = [...this.runs.values()].find(run => run.exploration?.key === exploration.key
         && run.options === this.options && run.exploration.executor === exploration.executor
+        && run.exploration.config === exploration.config
         && run.exploration.signal === exploration.signal && !run.controller.signal.aborted);
       if (active) {
         const shared = await active.exploration?.result;
@@ -608,11 +621,18 @@ export class AgentSpawner {
 
     const settle = async (): Promise<ToolResult> => {
       let acquired = false;
+      // The child Harness timer starts only after the queue and worktree
+      // setup. Enforce the foreground parent's deadline during those too.
+      const remaining = taskParent.deadline == null ? Infinity : taskParent.deadline - this.now();
+      if (remaining <= 0) this.abortRun(run, 'timeout');
+      const deadlineTimer = remaining > 0 && remaining <= 2_147_483_647
+        ? setTimeout(() => this.abortRun(run, 'timeout'), remaining) : undefined;
       try {
         acquired = await this.scheduler.acquire(run.controller.signal);
-        if (!acquired) {
+        if (taskParent.deadline != null && this.now() >= taskParent.deadline) this.abortRun(run, 'timeout');
+        if (!acquired || run.controller.signal.aborted) {
           return await this.finish(run, taskParent, {
-            status: 'cancelled',
+            status: run.abortReason ?? 'cancelled',
             report: '',
             rounds: 0,
             toolCalls: 0,
@@ -644,10 +664,11 @@ export class AgentSpawner {
         return await this.execute(run, taskParent);
       } catch (error) {
         return await this.finish(run, taskParent, {
-          status: 'failed', error: String(error), report: run.streamTail,
+          status: run.abortReason ?? 'failed', error: String(error), report: run.streamTail,
           rounds: run.view.rounds, toolCalls: run.view.toolCalls, tokens: run.view.tokens, messages: [],
         });
       } finally {
+        clearTimeout(deadlineTimer);
         if (acquired) this.scheduler.release();
         stopSignal.removeEventListener('abort', onStop);
         this.parentAbort.signal.removeEventListener('abort', onLifetimeAbort);
@@ -791,6 +812,9 @@ export class AgentSpawner {
       loop: {
         maxRounds: limits.maxRounds,
         tokenBudget: limits.tokenBudget,
+        sharedBudget: parent.sharedBudget,
+        maxContextTokens: pc.loop.maxContextTokens,
+        compactionCap: pc.loop.compactionCap,
         timeout: limits.timeoutMs,
         signal,
         ...(pc.loop.maxOutputTokens ? { maxOutputTokens: pc.loop.maxOutputTokens } : {}),
@@ -1003,6 +1027,13 @@ export class AgentSpawner {
     run.board.detach(run.agentId);
     const commands = collectCommandRecords(run);
     let report = data.report.trim();
+    // A normal model stop is not proof of successful delivery.
+    if (data.status === 'completed' && data.completionStatus && data.completionStatus !== 'completed') {
+      // A worker may finish without its own verification plan. Report
+      // that distinction, while retaining concrete command evidence.
+      if (data.completionStatus !== 'completed_unverified') data.status = 'failed';
+      data.statusReason ??= data.completionStatus;
+    }
     if (run.undelivered.length) {
       report = 'Unprocessed team messages: ' + run.undelivered.length + '. Review or resume before accepting.\n' + report;
       if (data.status === 'completed') data.status = 'failed';
@@ -1021,6 +1052,7 @@ export class AgentSpawner {
         });
       } catch (error) {
         run.view.worktreeState = 'retained';
+        if (error instanceof WorktreeConflict) run.view.worktreeConflicts = error.files;
         if (data.status === 'completed') data.status = 'failed';
         data.error = `Worktree not merged. Inspect ${run.workspaceRoot}. ${String(error)}`;
         report = `${data.error}\n${report}`;
@@ -1047,7 +1079,11 @@ export class AgentSpawner {
     this.outcomes.set(run.background ? 'bg:' + run.agentId : run.parentToolCallId, {
       agentId: run.agentId,
       filesChanged,
-      evidence: run.worktree ? [] : [...run.commands.values()]
+      requiresInspection: data.status !== 'completed' || commands.some(c=>c.pending),
+      // Preserve the actual file changes on interruption, never let a
+      // partial worker's earlier check satisfy parent verification.
+      evidence: run.worktree || data.status !== 'completed' || commands.some(c => c.pending)
+        ? [] : [...run.commands.values()]
         .filter(c => isTerminalClassification(c.classification))
         .map(c => ({ toolCallId: c.toolCallId, classification: c.classification!, writeSeq: c.writeSeq })),
     });
@@ -1086,7 +1122,7 @@ export class AgentSpawner {
       ]);
     }
     run.board.leave(run.agentId, data.status === 'completed' && data.completionStatus === 'completed'
-      && !commands.some(c => c.pending));
+      && !commands.some(c => c.pending),run.view.worktreeState === 'retained' ? 'retained' : 'incomplete');
     this.finishedViews.set(run.agentId, { ...run.view });
     if (run.background) this.backgroundHub.finish(run.agentId, data.status, output);
     this.emitUpdate(run, parent, true);

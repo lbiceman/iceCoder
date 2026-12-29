@@ -42,7 +42,7 @@ import {
   STALE_THRESHOLD_DAYS,
   EXPIRED_THRESHOLD_DAYS,
 } from './memory-config.js';
-import { filterMemoriesByWorkspace, memoryPrefix } from './memory-workspace-filter.js';
+import { memoryPrefix } from './memory-workspace-filter.js';
 
 /** 时间范围加权倍数 */
 const TIME_RANGE_BOOST = 1.5;
@@ -170,10 +170,12 @@ export function dedupeConflictingMemories(candidates: MemoryHeader[]): MemoryHea
   }
 
   const suppressed = new Set<string>();
-  for (const group of groups.values()) {
+  for (const [key, group] of groups) {
     if (group.length <= 1) continue;
     const winner = [...group].sort(compareMemoryPriority)[0];
     for (const memory of group) {
+      // Sharing a tool does not make two explicit decisions mutually exclusive.
+      if (key.includes(':tool:') && memory.evidenceStrength === 'explicit') continue;
       if (memory.filePath !== winner.filePath) suppressed.add(memory.filePath);
     }
   }
@@ -246,12 +248,11 @@ export async function scanRecallSources(memoryDir: string, workspaceRoot?: strin
   const includeUser = !memoryDir.includes('__test') && !memoryDir.includes('nonexistent')
     && path.resolve(memoryDir) !== userDir;
   const [local, global] = await Promise.all([
-    scanner.scan(memoryDir, 500),
-    includeUser ? scanner.scan(userDir, 50).catch(() => []) : [],
+    scanner.scan(memoryDir, Infinity, {root:workspaceRoot}),
+    includeUser ? scanner.scan(userDir, Infinity, {root:workspaceRoot}).catch(() => []) : [],
   ]);
-  const scoped = filterMemoriesByWorkspace(local, workspaceRoot).slice(0, 200);
-  const names = new Set(scoped.map(m => m.filename));
-  return [...scoped, ...filterMemoriesByWorkspace(global, workspaceRoot).filter(m => !names.has(m.filename))];
+  const names = new Set(local.map(m => m.filename));
+  return [...local, ...global.filter(m => !names.has(m.filename))];
 }
 
 /**

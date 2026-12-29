@@ -30,7 +30,7 @@ export interface StructuredMemoryItem {
   age: string;
   freshness: 'fresh' | 'stale' | 'expired';
   confidence: number;
-  recallCount: number;
+  recallCount?: number;
   tags?: string[];
   /** 完整内容（文件粒度回退时使用） */
   content?: string;

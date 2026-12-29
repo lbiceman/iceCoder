@@ -15,7 +15,7 @@ import { listAgentMetas } from '../src/harness/agents/agent-store.js';
 import type { ChatFunction, HarnessConfig, HarnessResult, HarnessStepEvent } from '../src/harness/types.js';
 import { runtimeTelemetryFile, type RuntimeTelemetryEvent } from '../src/harness/runtime-telemetry.js';
 import { initializeToolSystem } from '../src/tools/index.js';
-import type { LLMResponse } from '../src/llm/types.js';
+import type { LLMResponse, ToolDefinition } from '../src/llm/types.js';
 import type { AgentEvalCase, AgentEvalScriptedTurn } from './agent-eval-cases.js';
 import { createEvalUsageMeter, type EvalUsage } from './agent-eval-usage.js';
 
@@ -91,6 +91,9 @@ export interface CaseResult {
 export interface RunAgentEvalCaseOptions {
   chatFn?: ChatFunction;
   keepWorkspace?: boolean;
+  /** Use the same wire definitions and cost ceiling for scheduling as for the provider. */
+  modelTools?: (tools: ToolDefinition[]) => ToolDefinition[];
+  tokenBudget?: number;
 }
 
 interface JudgeCommandResult {
@@ -158,7 +161,7 @@ export async function runAgentEvalCase(
     const harnessConfig: HarnessConfig = {
       context: {
         systemPrompt: CASE_SYSTEM_PROMPT,
-        tools: toolDefs,
+        tools: options.modelTools?.(toolDefs) ?? toolDefs,
         memoryPrompt: buildMemoryPrompt(testCase),
         environment: {
           workingDirectory: workspace,
@@ -169,7 +172,7 @@ export async function runAgentEvalCase(
       loop: {
         maxRounds: testCase.maxRounds ?? 8,
         timeout: testCase.timeoutMs ?? 120_000,
-        tokenBudget: 250_000,
+        tokenBudget: options.tokenBudget ?? 250_000,
       },
       permissions: testCase.permissions ?? [],
       skipPermissionChecks: true,

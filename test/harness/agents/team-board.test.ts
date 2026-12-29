@@ -1,6 +1,124 @@
 import { expect, it } from 'vitest';
 import { TeamBoard } from '../../../src/harness/agents/team-board.js';
 
+it('cannot replay an old parent claim after reopening and reclaiming the same branch', () => {
+  const board = new TeamBoard();
+  const call = (id:string,action:string) => board.handle('parent',
+    {id,name:'agent_team',arguments:{action,job:'design',text:'deliver'}});
+  for (const action of ['post','claim','finish','reopen']) expect(call(action,action).success).toBe(true);
+  expect(call('replacement','claim').success).toBe(true);
+  expect(call('claim','claim').error).toContain('Stale');
+  expect(call('replacement','claim').success).toBe(true);
+});
+
+it('resumes a three-worker dependency chain after partial failure without redoing the other branches', () => {
+  let board = new TeamBoard(), seq = 0;
+  const call = (sender:string,action:string,job:string,extra={}) =>
+    board.handle(sender,{id:String(++seq),name:'agent_team',arguments:{action,job,text:'receipt-'+job,...extra}});
+  const jobs=['styles','content','layout'];
+  for (const id of jobs) {
+    call('parent','post',id);
+    board.join(id,id);
+    call(id,'claim',id);
+    call(id,'finish',id);
+  }
+  call('parent','post','assemble',{depends_on:jobs});
+  board.leave('styles',true);
+  board.leave('layout',true);
+  const saved = board.snapshot();
+  board = new TeamBoard();
+  board.begin(saved,true);
+  expect(board.ready()).toEqual(['content']);
+  expect(board.guidance()).toContain('inspect before retry=content');
+  expect(board.guidance()).toContain('blocked=1');
+  const list = (jobs?:string[])=> call('parent','list','',{jobs});
+  expect(JSON.parse(list(['content']).output).jobs).toEqual([expect.objectContaining({
+    id:'content',retry:{agent:'content',reason:'interrupted'}
+  })]);
+  expect(list(['unknown']).success).toBe(false);
+  expect(list(['content']).output).not.toContain('receipt-styles');
+  board.join('replacement','retry reviewed');
+  expect(call('replacement','claim','content').success).toBe(true);
+  call('replacement','finish','content',{text:'updated'});
+  board.leave('replacement',true);
+  expect(board.ready()).toEqual(['assemble']);
+  const handoff = JSON.parse(call('parent','claim','assemble').output).handoff;
+  expect(handoff.map((j:{summary:string})=>j.summary)).toEqual(['receipt-styles','updated','receipt-layout']);
+  call('parent','finish','assemble');
+  expect(board.guidance()).toBeUndefined();
+});
+
+it('rejects withdrawn delivery receipts and isolates a replacement worker mailbox', () => {
+  const board = new TeamBoard();
+  const run = (id:string, action:string, text='result') =>
+    board.handle(action === 'post' || action === 'send' ? 'parent' : 'worker',
+      {id,name:'agent_team',arguments:{action,job:'delivery',target:'worker',text}});
+  board.join('worker','initial');
+  const stale = board.mailbox('worker');
+  run('post','post');
+  run('claim','claim');
+  expect(run('first','finish').success).toBe(true);
+  expect(run('next','finish','revised').success).toBe(true);
+  expect(run('first','finish').error).toContain('Stale');
+  run('release','release');
+  expect(run('next','finish','revised').error).toContain('Stale');
+  board.leave('worker');
+  board.join('worker','replacement');
+  run('msg','send','new task');
+  expect(stale.pending()).toBe(false);
+  expect(stale.batch()).toBeUndefined();
+  expect(board.mailbox('worker').batch()?.content).toContain('new task');
+});
+
+it('invalidates stale review receipts across a reopened dependency chain', () => {
+  const board = new TeamBoard();
+  const call = (id:string,action:string,job:string,fields={}) =>
+    board.handle('parent',{id,name:'agent_team',arguments:{action,job,text:'evidence',...fields}});
+  call('1','post','design');
+  call('2','post','implement',{depends_on:['design']});
+  call('3','claim','design');
+  call('4','finish','design');
+  board.requireReview();
+  expect(JSON.parse(call('5','list','design').output).jobs[1].blockedBy).toEqual(['design']);
+  expect(call('6','accept','design').success).toBe(true);
+  expect(call('6','accept','design').success).toBe(true);
+  expect(call('7','reopen','design').success).toBe(true);
+  call('8','claim','design');
+  call('9','finish','design');
+  board.requireReview();
+  expect(call('6','accept','design').error).toContain('Stale');
+  expect(call('4','finish','design').error).toContain('Stale');
+  expect(board.ready()).toEqual([]);
+  expect(call('10','accept','design').success).toBe(true);
+  expect(board.ready()).toEqual(['implement']);
+});
+
+it('preserves failed handoffs and validates every selected review before releasing jobs', () => {
+  let board = new TeamBoard(), n = 0;
+  const run = (action:string, job?:string, fields = {}, who = 'parent') =>
+    board.handle(who,{id:String(++n),name:'agent_team',arguments:{action,job,text:'report',...fields}});
+  for (const id of ['a','b']) run('post', id, {require_review:true});
+  run('post','ship',{depends_on:['a','b']});
+  board.join('worker','one');
+  run('claim','a',{},'worker');
+  run('finish','a',{},'worker');
+  board.leave('worker',false,'retained');
+  const snapshot = board.snapshot();
+  board = new TeamBoard();
+  board.begin(snapshot,true);
+  board.join('next','two');
+  expect(JSON.parse(run('claim','a',{},'next').output).retry).toEqual({agent:'worker',reason:'retained'});
+  run('claim','b',{},'next');
+  run('finish','a',{},'next');
+  run('finish','b',{},'next');
+  board.leave('next',true);
+  expect(run('accept',undefined,{jobs:['a','missing']}).success).toBe(false);
+  expect(JSON.parse(run('list').output).reviews).toEqual(['a','b']);
+  expect(board.ready()).toEqual([]);
+  expect(run('accept',undefined,{jobs:['a','b']}).success).toBe(true);
+  expect(board.ready()).toEqual(['ship']);
+});
+
 it('persists independent review and hands off only accepted prerequisite results', () => {
   let board = new TeamBoard(), n = 0;
   function run(sender:string, action:string, job:string, fields = {}, id = String(++n)) {
@@ -11,7 +129,7 @@ it('persists independent review and hands off only accepted prerequisite results
   expect(run('parent','claim','build').success).toBe(false);
   board.join('a','build');
   run('a','claim','build');
-  run('a','finish','build',{text:'module.ts '+ 'x'.repeat(750)});
+  run('a','finish','build',{text:'module.ts '+ 'x'.repeat(750)+' check migrations'});
   board.leave('a',true);
   const saved = board.snapshot();
   board = new TeamBoard();
@@ -23,7 +141,7 @@ it('persists independent review and hands off only accepted prerequisite results
   expect(run('parent','accept','build').success).toBe(true);
   const result = run('b','claim_next','',{},'claim-id');
   const {handoff} = JSON.parse(result.output);
-  expect(handoff).toEqual([{job:'build',summary:expect.stringMatching(/^module.ts .*…$/)}]);
+  expect(handoff).toEqual([{job:'build',summary:expect.stringMatching(/^module\.ts x+…x+ check migrations$/)}]);
   expect(handoff[0].summary.length).toBe(400);
   run('b','release','test');
   expect(run('b','claim','test').success).toBe(true);

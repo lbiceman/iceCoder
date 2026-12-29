@@ -122,6 +122,9 @@ body > .etl-panel { box-shadow: none; }
   background: var(--danger); border-color: transparent;
 }
 .summary-agent .summary-name, .summary-checkpoint .summary-name { flex: 1; }
+.summary-agent:is([data-state=failed],[data-state=timeout],[data-state=max_rounds]) small { color: var(--danger); }
+.workspace-summary .summary-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.summary-checkpoint .summary-row[aria-current=step] { color: var(--accent); font-weight: 500; }
 .summary-checkpoint { position: relative; gap: 0; }
 .summary-checkpoint:has(+ .summary-checkpoint)::before {
   content: '';
@@ -146,6 +149,8 @@ body > .etl-panel { box-shadow: none; }
 .summary-stats b { text-align: right; font-weight: 500; color: var(--text-primary); }
 .summary-meter { grid-column: 1/-1; height: 3px; border-radius: 2px; background: var(--border-color); overflow: hidden; }
 .summary-meter > span { display: block; height: 100%; background: var(--success); }
+.summary-context[data-pressure=medium] .summary-meter > span { background: var(--warning); }
+.summary-context[data-pressure=high] .summary-meter > span { background: var(--danger); }
 .summary-metric { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .summary-metric:last-child { justify-content: flex-end; }
 @media (max-width: 959px) {

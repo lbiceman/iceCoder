@@ -1,9 +1,10 @@
 import { withSandboxGrant } from '../tools/sandbox/policy.js';
+import { allowedMcpChoices } from '../mcp/tool-catalog.js';
 import { planSandboxAccess } from './sandbox-access.js';
 import { awaitApproval } from './run-deadline.js';
 import type { UnifiedMessage, ToolCall, ToolDefinition } from '../llm/types.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
-import { getToolMetadata } from '../tools/tool-metadata.js';
+import { getToolMetadata, isReusableLocalRead } from '../tools/tool-metadata.js';
 import { estimateStringTokens, resolveCompactionUsage } from '../llm/token-estimator.js';
 import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import {
@@ -318,8 +319,8 @@ export async function executeToolCallsStreaming(
   const checkpointSessionDir = deps.checkpointOwner?.sessionDir ?? deps.sessionDir;
   const harnessOwnedDirs = [deps.sessionDir, checkpointSessionDir]
     .filter((dir): dir is string => typeof dir === 'string' && dir.length > 0);
-  const currentToolNames = currentTools
-    ? new Set(currentTools.map(tool => tool.name))
+  const offered = currentTools
+    ? new Map(currentTools.map(tool => [tool.name, tool]))
     : undefined;
 
   await waitForIntentCheckpointCapture(checkpointSessionId);
@@ -335,14 +336,16 @@ export async function executeToolCallsStreaming(
 
     // LLM 输出、checkpoint salvage 或外部恢复数据都不得调用本轮未暴露的工具。
     // 此校验必须位于底层 ToolExecutor 之前。
-    if (currentToolNames && !currentToolNames.has(tc.name)) {
+    const definition = offered?.get(tc.name);
+    if (offered && (!definition || !allowedMcpChoices(definition, tc.arguments))) {
       emitHarnessPolicyBlock({
         deps,
         tc,
         iteration,
-        baseMessage: `[Harness / Tool Policy] Tool "${tc.name}" is not available in this turn.`,
-        errorLabel: 'Tool not available in current turn',
-        policyReason: 'tool_not_available_this_turn',
+        baseMessage: definition ? '[Harness / Tool Policy] Choose an operation permitted by the current tool schema.'
+          : `[Harness / Tool Policy] Tool "${tc.name}" is not available in this turn.`,
+        errorLabel: definition ? 'Operation outside allowed choices' : 'Tool not available in current turn',
+        policyReason: definition ? 'mcp_operation_not_allowed' : 'tool_not_available_this_turn',
         messages,
         onStep,
         logger,
@@ -960,7 +963,7 @@ export async function executeToolCallsStreaming(
     }
     meta.success = result.success;
     const keepMeta = !result.success || meta.strategy !== 'full' || tc.name === 'read_file' || Boolean(meta.spillPath)
-      || meta.memoryWriteSucceeded !== undefined;
+      || meta.memoryWriteSucceeded !== undefined || isReusableLocalRead(tc.name,meta.originalChars);
     // 落盘失败时不能只留裁剪版：content 保存原文，注入视图写进封存字段。
     messages.push(spillFailed && shaped.view !== output
       ? {

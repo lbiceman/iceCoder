@@ -544,7 +544,7 @@ export const ChatWebSocket = (() => {
     const state = outbox.snapshot(getViewportSessionId() || 'default');
     if (state.count || state.elsewhere) window.addEventListener?.('beforeunload', protectUnsentMessages);
     else window.removeEventListener?.('beforeunload', protectUnsentMessages);
-    emit('delivery', { ...state, accepted });
+    emit('delivery', { ...state, canRecheck: state.canRecheck && canCheckDelivery && isConnected() && !switching, accepted });
   }
 
   function flushQueuedMessages(accepted = false) {
@@ -725,9 +725,13 @@ export const ChatWebSocket = (() => {
   return {
     isOutboxFull: () => outbox.full(),
     deliveryState: () => outbox.snapshot(getViewportSessionId() || 'default'),
-    recoverUncertain() {
+    recheckDelivery() {
+      if (!isConnected() || switching || !canCheckDelivery) return;
+      if (outbox.recheck(getViewportSessionId() || 'default')) flushQueuedMessages();
+    },
+    recoverUncertain(receiptOnly = false) {
       const sid = getViewportSessionId() || 'default';
-      const item = outbox.takeUncertain(sid);
+      const item = outbox.takeUncertain(sid, receiptOnly);
       if (item && !outbox.count(sid)) processingBySession[sid] = false;
       flushQueuedMessages();
       return item;

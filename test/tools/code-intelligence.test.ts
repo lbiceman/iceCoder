@@ -10,6 +10,21 @@ describe('code_intelligence on a real TypeScript project', () => {
   const body = 'export const x: string = sum(1,2);';
   const source = "import {sum} from './foo';\n" + body;
   const target = { path: 'caller.ts', line: 2, column: body.indexOf('sum') + 1 };
+  it('isolates cancelled readers and refreshes the next query after an equal-length edit', async () => {
+    const source = path.join(root,'recent.ts');
+    await writeFile(source,'export const activeRate = 1;');
+    const request = {action:'symbols' as const,query:'activeRate'};
+    const cancel = new AbortController();
+    const readers = Array.from({length:12},(_,i)=>inspectCode(root,request,i===3?cancel.signal:undefined));
+    cancel.abort();
+    const results = await Promise.allSettled(readers);
+    expect(results.filter(r=>r.status==='rejected')).toHaveLength(1);
+    expect(results[3].status).toBe('rejected');
+    for (const r of results) if (r.status==='fulfilled') expect(r.value.locations[0].path).toBe('recent.ts');
+    await writeFile(source,'export const stableRate = 1;');
+    expect((await inspectCode(root,request)).locations).toHaveLength(0);
+    expect((await inspectCode(root,{...request,query:'stableRate'})).locations[0].path).toBe('recent.ts');
+  },30000);
   beforeAll(async () => {
     dir = await mkdtemp(path.join(tmpdir(), 'ice-symbols-'));
     root = path.join(dir, 'project');
@@ -24,6 +39,15 @@ describe('code_intelligence on a real TypeScript project', () => {
   afterAll(async () => {
     closeLanguageServices();
     await rm(dir, { recursive: true, force: true, maxRetries: 4 });
+  });
+  it('prefers local exact symbols before truncating without losing other files',async () => {
+    await writeFile(path.join(root,'x.ts'),'export class Lookup { retrieveLater(){} retrieve(){} }');
+    await writeFile(path.join(root,'y.ts'),'export class Lookup { retrieve(){} }');
+    const ask = {path:'y.ts',action:'symbols' as const,query:'Lookup::retrieve'};
+    const result = await inspectCode(root,{...ask,limit:1});
+    expect(result.rows[0]).toContain('y.ts:');
+    expect(result.truncated).toBe(true);
+    expect((await inspectCode(root,ask)).rows.join(' ')).toContain('x.ts:');
   });
   it('resolves symbols, aliases, references and inferred types across files', async () => {
     const definition = await inspectCode(root, { ...target, action: 'definition' });
@@ -102,6 +126,32 @@ describe('code_intelligence on a real TypeScript project', () => {
       else process.env.ICE_LSP_SERVERS = config;
     }
   }, 15000);
+  it('uses an exact qualified LSP declaration in one session, never guessing between names', async () => {
+    const config = process.env.ICE_LSP_SERVERS;
+    const rpc = createRequire(import.meta.url).resolve('vscode-jsonrpc/node.js');
+    const script = [
+      'const rpc = require(' + JSON.stringify(rpc) + ');',
+      'const c = rpc.createMessageConnection(process.stdin, process.stdout);',
+      'c.onRequest("initialize", () => ({capabilities:{documentSymbolProvider:true}}));',
+      'c.onRequest("textDocument/documentSymbol", () => ["A","B"].map((name,i)=>({name,children:[',
+      '{name:"compute", selectionRange:{start:{line:i*2+1,character:8}}}]})));',
+      'c.onRequest("textDocument/references", ({textDocument,position}) => {',
+      ' const ref={uri:textDocument.uri,range:{start:position}};return [ref,ref];}); c.listen();',
+    ].join(' ');
+    try {
+      await writeFile(path.join(root,'core.py'),'class A:\n    def compute(): pass\nclass B:\n    def compute(): pass');
+      process.env.ICE_LSP_SERVERS = JSON.stringify({python:[process.execPath,'--input-type=commonjs','-e',script]});
+      const request = {path:'core.py',action:'references' as const,query:'B.compute'};
+      expect((await inspectCode(root,{...request,action:'symbols',query:'B::compute'})).rows).toEqual(['core.py:4:9 compute']);
+      expect((await inspectCode(root,request)).rows).toEqual(['core.py:4:9']);
+      expect((await inspectCode(root,{...request,action:'impact'})).rows).toEqual(['core.py:4:9 references=1']);
+      await expect(inspectCode(root,{...request,query:'compute'})).rejects.toThrow(/exact/);
+    } finally {
+      if (config === undefined) delete process.env.ICE_LSP_SERVERS;
+      else process.env.ICE_LSP_SERVERS = config;
+    }
+  });
+
   it('validates inputs and supports cancellation', async () => {
     await expect(inspectCode(root, { action: 'symbols', path: '../outside.ts' })).rejects.toThrow(/within/);
     await expect(inspectCode(root, { ...target, action: 'hover', column: 0 })).rejects.toThrow(/1-based/);

@@ -41,20 +41,31 @@ function section(title: string, limit: number, en: boolean) {
   root.append(header, list);
   let visible = limit;
   function render(total: number, row: (index: number) => HTMLElement) {
+    const active = document.activeElement;
+    const focusKey = active instanceof HTMLElement && list.contains(active) ? active.dataset.key : undefined;
     count.textContent = String(total);
     toggle.disabled = !total;
+    toggle.ariaExpanded = String(!!total && !list.hidden);
     if (!total) visible = limit;
     const fragment = document.createDocumentFragment();
     for (let i = 0; i < Math.min(total, visible); i++) fragment.append(row(i));
     if (total > limit) {
       const more = total > visible;
       const label = more ? (en ? 'Show more' : '查看更多') + ' · ' + (total - visible) : (en ? 'Show less' : '收起');
-      fragment.append(action(label, () => {
+      const expand = action(label, () => {
+        const from = visible;
         visible = more ? visible + 20 : limit;
         render(total, row);
-      }, 'summary-more'));
+        const target = more ? list.children[from]?.querySelector<HTMLElement>('button') ?? list.children[from] : toggle;
+        if (target instanceof HTMLElement) target.focus();
+      }, 'summary-more');
+      fragment.append(expand);
     }
     list.replaceChildren(fragment);
+    if (focusKey) {
+      const next = Array.from(list.querySelectorAll<HTMLElement>('[data-key]')).find(el => el.dataset.key === focusKey);
+      (next ?? toggle).focus({preventScroll:true});
+    }
   }
   return { root, header, render };
 }
@@ -103,11 +114,20 @@ export function createWorkspaceSummary(switches: HTMLElement, actions: Actions) 
   footer.append(context, tools, changes);
   root.append(header, body, footer);
 
+  let agentSignature = '';
   function updateAgents() {
     const rows: Agent[] = window.ChatAgentCards?.summary?.() ?? [];
+    const session = actions.session();
+    const signature = JSON.stringify([session,rows]);
+    if (signature === agentSignature) return;
+    agentSignature = signature;
+    agents.root.hidden = !rows.length;
     agents.render(rows.length, index => {
       const agent = rows[index];
-      const row = action('', () => window.ChatAgentDrawer?.openCard(agent.id), 'summary-row summary-agent');
+      const row = action('', () => {
+        if (session === actions.session()) window.ChatAgentDrawer?.openCard(agent.id);
+      }, 'summary-row summary-agent');
+      row.dataset.key = agent.id;
       row.dataset.state = agent.state;
       row.setAttribute('title', agent.name);
       row.append(node('span', 'summary-dot'), node('span', 'summary-name', agent.name), node('small', '', agent.label));
@@ -125,12 +145,21 @@ export function createWorkspaceSummary(switches: HTMLElement, actions: Actions) 
     window.ChatAgentCards?.refreshSummary?.();
   }
   let previous: Timeline | undefined;
+  let timelineSession = '';
   function updateTimeline(data: Timeline) {
-    if (data === previous) return;
-    previous = data;
     const session = actions.session();
+    if (session === timelineSession && data === previous) return;
+    timelineSession = session;
+    previous = data;
     total.textContent = String(data.files.length);
     changes.disabled = !data.files.length;
+    const names = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const {path} of data.files) {
+      const name = path.split(/[\\/]/).pop()!;
+      if (names.has(name)) duplicates.add(name);
+      names.add(name);
+    }
     files.render(data.files.length, index => {
       const file = data.files[index];
       const deleted = file.op === '删除';
@@ -139,10 +168,14 @@ export function createWorkspaceSummary(switches: HTMLElement, actions: Actions) 
       }, 'summary-row summary-file');
       const status = deleted ? 'D' : file.op === '新建' ? 'A' : file.op === '移动' ? 'R' : 'M';
       row.dataset.status = status;
+      row.dataset.key = file.path;
+      const op = en ? {A:'Added',D:'Deleted',R:'Moved',M:'Modified'}[status] : file.op;
+      row.setAttribute('aria-label', op + ' · ' + file.path);
       row.setAttribute('title', file.path);
-      const parts = file.path.split('/');
-      const name = parts.pop();
-      row.append(node('span', 'summary-name', name), node('small', 'summary-directory', parts.join('/')),
+      const parts = file.path.split(/[\\/]/);
+      const name = parts.pop()!;
+      const directory = parts.join('/') || (duplicates.has(name) ? './' : '');
+      row.append(node('span', 'summary-name', name), node('small', 'summary-directory', directory),
         node('b', 'summary-status', status));
       return row;
     });
@@ -154,6 +187,8 @@ export function createWorkspaceSummary(switches: HTMLElement, actions: Actions) 
         if (actions.session() === session) actions.open('execution', item.messageId);
       }, 'summary-row');
       const label = item.preview.trim() || (en ? 'Checkpoint ' : '检查点 ') + (data.entries.length - index);
+      open.dataset.key = item.messageId;
+      if (data.cursorMessageId === item.messageId) open.setAttribute('aria-current','step');
       open.setAttribute('title', label);
       const date = new Date(item.userMessageTime || item.createdAt);
       const time = node('time', '');
@@ -171,6 +206,10 @@ export function createWorkspaceSummary(switches: HTMLElement, actions: Actions) 
     if (calls.textContent !== toolCount) calls.textContent = toolCount;
   }
   function updateStats(short: string, full: string, ratio: number) {
+    if (usage.textContent === short && context.dataset.full === full && context.dataset.ratio === String(ratio)) return;
+    context.dataset.full = full;
+    context.dataset.ratio = String(ratio);
+    context.dataset.pressure = ratio >= .9 ? 'high' : ratio >= .75 ? 'medium' : 'normal';
     usage.textContent = short;
     context.setAttribute('title', full === '—' ? '' : t('etl.contextDetail', { detail: full }));
     meter.hidden = !Number.isFinite(ratio);

@@ -13,6 +13,7 @@ vi.mock('node:child_process', () => ({
 }));
 
 import { MCPClient } from '../../src/mcp/mcp-client.js';
+import { withMcpInput } from '../../src/mcp/tool-input.js';
 
 function createFakeProcess() {
   const proc = new EventEmitter() as EventEmitter & {
@@ -269,7 +270,60 @@ describe('MCPClient 协议协商', () => {
     await client.stop();
   });
 
-  it('现代工具返回 input_required 时明确报告暂不支持 MRTR', async () => {
+  it('isolates confirmations across sessions, preserves inputs, and bounds follow-ups', async () => {
+    const calls: Record<string,any>[] = [];
+    fakeProc.stdin.on('data', chunk => {
+      const {id, method, params} = JSON.parse(String(chunk));
+      if (id == null) return;
+      let result: unknown = { resultType:'complete', supportedVersions:['2026-07-28'],
+        capabilities:{tools:{}}, ttlMs:60_000, cacheScope:'public' };
+      if (method === 'tools/call') {
+        calls.push(params);
+        const key = params.arguments.key;
+        result = key === 'allow' && params.inputResponses
+          ? {resultType:'complete',content:[{type:'text',text:'done'}]}
+          : {resultType:'input_required',requestState:'opaque-' + key,
+            inputRequests:{choice:{method:'elicitation/create',params:{
+              message:'Proceed?', requestedSchema:{type:'object', properties:{
+                approved:{type:key === 'text' ? 'string' : 'boolean'},
+              }},
+            }}}};
+      }
+      fakeProc.stdout.write(JSON.stringify({jsonrpc:'2.0', id, result}) + '\n');
+    });
+    const client = new MCPClient('modern', {command:'node',args:['server.js']});
+    await client.start();
+    const ask = vi.fn(async () => true);
+    const deny = vi.fn(async () => false);
+    const request = (key:string, fn = ask) => withMcpInput(fn, () => client.callTool('review', {key}));
+    try {
+      const [accepted, refused, text] = await Promise.all([request('allow'), request('deny',deny), request('text')]);
+      expect(accepted.content[0]?.text).toBe('done');
+      expect(refused.isError && text.isError).toBe(true);
+      expect(ask).toHaveBeenCalledTimes(1);
+      expect(deny).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(ask.mock.calls)).not.toContain('opaque-');
+      expect(calls).toHaveLength(4);
+      expect(calls.find(p => p.inputResponses)).toMatchObject({
+        name:'review', arguments:{key:'allow'}, requestState:'opaque-allow',
+        inputResponses:{choice:{action:'accept',content:{approved:true}}},
+        _meta:{'io.modelcontextprotocol/clientCapabilities':{elicitation:{form:{}}}},
+      });
+      expect((await request('loop')).isError).toBe(true);
+      expect(calls.filter(p => p.arguments.key === 'loop')).toHaveLength(4);
+      const token = new AbortController();
+      await expect(withMcpInput(async () => { token.abort(); return true; },
+        () => client.callTool('review', {key:'abort'}, token.signal))).rejects.toMatchObject({name:'AbortError'});
+      expect(calls.filter(p => p.arguments.key === 'abort')).toHaveLength(1);
+      let available = true;
+      const revoked = await withMcpInput(async () => { available = false; return true; },
+        () => client.callTool('review', {key:'revoked'}, undefined, () => available));
+      expect(revoked.isError).toBe(true);
+      expect(calls.filter(p => p.arguments.key === 'revoked')).toHaveLength(1);
+    } finally { await client.stop(); }
+  });
+
+  it('没有交互确认渠道时拒绝继续 MRTR', async () => {
     fakeProc.stdin.on('data', (chunk) => {
       for (const line of String(chunk).split(/\r?\n/).filter(Boolean)) {
         const request = JSON.parse(line) as RequestMessage;

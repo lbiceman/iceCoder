@@ -14,6 +14,18 @@ function provider(chunks: unknown[][]) {
 }
 
 describe('Chat Completions tool streams', () => {
+  it('rejects filtered tool batches and additional calls after a terminal frame but permits usage trailers',async()=>{
+    for (const frames of [
+      [chunk(read),{choices:[{delta:{},finish_reason:'content_filter'}]}],
+      [chunk(read),done,chunk({...read,index:1,id:'b'})],
+    ]) {
+      await expect(provider([frames]).adapter.stream([...messages],vi.fn(),{})).rejects.toThrow(/Incomplete/);
+    }
+    const {adapter}=provider([[chunk(read),done,{choices:[],usage:{prompt_tokens:13,completion_tokens:7}}]]);
+    const result=await adapter.stream([...messages],vi.fn(),{});
+    expect(result.toolCalls).toHaveLength(1);
+    expect(result.usage.inputTokens).toBe(13);
+  });
   it('accepts split names, out-of-order indexes and id-only continuations without mixing calls', async () => {
     const {adapter} = provider([[
       chunk({index:1,id:'b',function:{name:'code_',arguments:''}}),

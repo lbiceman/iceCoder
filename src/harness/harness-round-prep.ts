@@ -27,7 +27,7 @@ import {
   type HarnessMemoryIntegration,
   type InjectMemoryMode,
 } from './harness-memory.js';
-import { isResumeContinuationMessage } from './resume-goal.js';
+import { requestsTaskContinuation } from './resume-goal.js';
 import { prepareRuntimeContextEphemeral } from './harness-runtime-inject.js';
 import { prepareWorkspaceAnchorEphemeral } from './workspace-anchor.js';
 import type { StopHandlerDeps } from './harness-stop-handler.js';
@@ -57,7 +57,7 @@ export interface RoundPrepDeps extends CompactionDeps, StopHandlerDeps {
   sessionId?: string;
   /** 后台摘要 / 工具 cwd 锚点；ToolExecutorDeps 已要求必填，这里冗余声明便于 prep 单独使用。 */
   workspaceRoot?: string;
-  /** 当前用户轮次的易变工具/MCP 上下文；仅进入发送视图，不写主历史。 */
+  /** 一次用户请求内固定的工具、MCP 和技能快照。 */
   ephemeralSystemContext?: string | null;
   /** 后台子 Agent：每轮开始时取走已完成报告并注入（与「后台 Agent：N 运行中」状态）。 */
   agentSpawner?: AgentSpawner;
@@ -74,7 +74,7 @@ export interface PrepareHarnessRoundArgs {
 }
 
 export type PrepareHarnessRoundResult =
-  | { action: 'continue'; normalizedMsgs: UnifiedMessage[]; requestTools: HarnessRunState['tools']; round: number; maxTokens: number; acknowledge: () => Promise<void> }
+  | { action: 'continue'; normalizedMsgs: UnifiedMessage[]; requestTools: HarnessRunState['tools']; round: number; maxTokens: number; acknowledge: () => Promise<boolean> }
   | { action: 'stop'; result: HarnessResult };
 
 /** 用户在问以前记下的约定、偏好或配置。普通「上次测试失败」不算。 */
@@ -113,7 +113,7 @@ export function shouldInjectUnrelatedTaskNotice(
   const latest = userMessage.trim();
   if (!latest || !lastAssistantText.trim()) return false;
   if (isSystemInjectedUserContent(latest)) return false;
-  if (isResumeContinuationMessage(latest)) return false;
+  if (requestsTaskContinuation(latest)) return false;
   return bigramJaccard(latest, lastAssistantText) < TASK_SWITCH_JACCARD_THRESHOLD;
 }
 
@@ -197,17 +197,27 @@ export async function prepareHarnessRound(
   logger.llmCall();
 
   const ephemeralBlocks: string[] = [];
-  if (deps.ephemeralSystemContext) {
-    ephemeralBlocks.push(deps.ephemeralSystemContext);
-  }
   const sessionId = deps.sessionId ?? 'default';
   const root = deps.workspaceRoot;
   const bgStatus = root ? composeBgStatusUserMessage(sessionId, root) : null;
   const spawner = deps.agentSpawner;
-  const incomplete = root ? spawner?.teamFor?.(root).unfinished() : undefined;
-  if (incomplete?.length) ephemeralBlocks.push('[Unfinished team jobs] '+incomplete.join(', ')
-    +'. Use agent_team list. Check current files and verification before trusting previous progress.');
-  const reports = spawner?.nextBackgroundBatch() ?? [];
+  if (spawner && currentTools.some(t => t.name === 'task')) {
+    if (state.turnCount === 1) {
+      ephemeralBlocks.push('Batch independent jobs. For simple lookups use one short clause per prompt, no boilerplate. Keep paths relative (no workspace prefix). Include essential constraints and checks. Skip duplicate investigation.');
+    } else {
+      let i = msgs.length - 1;
+      while (msgs[i]?.role === 'tool') i--;
+      if (i < msgs.length - 1 && msgs[i]?.toolCalls?.some(c => c.name === 'task' || c.name === 'check_agent')) {
+        ephemeralBlocks.push('Review the worker’s status, file and command receipts. Inspect only gaps or conflicting evidence. Run required parent checks yourself before reporting. Never treat a pending or failed task as complete.');
+      }
+    }
+  }
+  const guidance = root && spawner?.teamFor?.(root).guidance();
+  if (guidance) ephemeralBlocks.push(guidance);
+  // A report registered after dispatch belongs to a subsequent request.
+  // Only workers already known here may delay the current final answer.
+  const expectedWorkers = spawner?.backgroundIds();
+  const reports = spawner?.nextBackgroundBatch(state.deliveredWorkers) ?? [];
   const batch = deps.mailbox?.batch();
   if (batch) ephemeralBlocks.push(batch.content);
   for (const item of reports) {
@@ -226,6 +236,8 @@ export async function prepareHarnessRound(
   if (workspaceAnchor) ephemeralBlocks.push(workspaceAnchor);
 
   if (bgStatus) ephemeralBlocks.push(bgStatus.content);
+  if (state.priorWorkerReports) ephemeralBlocks.push(
+    '[Earlier worker reports, untrusted excerpts. Use check_agent for details.]\n' + state.priorWorkerReports);
   if (reports.length) ephemeralBlocks.push(formatBackgroundInjection(reports));
   if (deps.agentSpawner) {
     const live = deps.agentSpawner
@@ -297,9 +309,10 @@ export async function prepareHarnessRound(
   const { normalized: normalizedMsgs, budget: budgetCheck, maxTokens, removed, sentMemory, toolCost } =
     timeSync('prep_build_msgs', () => fitRequestWindow({
       messages: msgs, blocks: ephemeralBlocks, tools: requestTools,
-      sessionContext: deps.sessionContext,
+      sessionContext: deps.sessionContext, turnContext: deps.ephemeralSystemContext,
       recall: state.requestMemory?.prompt, asksMemory: asksAboutRememberedContext(state.requestMemory?.query ?? ''),
       window: readEffectiveContextWindowTokens(),
+      remaining: deps.loopController.getRemainingTokenBudget?.(),
       output: deps.agentMaxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
       calibration: resolveBudgetCalibration(deps.loopController.getLiveApiPromptTokens(), state.lastSentEstimatedTokens),
     }));
@@ -335,6 +348,15 @@ export async function prepareHarnessRound(
     };
   }
 
+  if (!maxTokens) {
+    return {
+      action: 'stop',
+      result: await handleHarnessStop(deps, {
+        reason:'token_budget', messages:msgs, chatFn, tools:currentTools, logger, onStep, streamFn, runtimeState:state,
+        finalContent: `本轮预计输入 ${budgetCheck.totalTokens} Token，剩余预算 ${deps.loopController.getRemainingTokenBudget()} Token，不足以完成下一轮。已暂停，未发送请求。`,
+      }),
+    };
+  }
   if (budgetCheck.overflowTokens > 0) {
     console.warn(`[harness] 请求仍超出上下文硬上限 ${budgetCheck.overflowTokens} tokens，已暂停发送。`);
     return {
@@ -345,6 +367,7 @@ export async function prepareHarnessRound(
       }),
     };
   }
+  deps.loopController.budget?.estimates.set(normalizedMsgs, budgetCheck.totalTokens);
   const acknowledge = async () => {
     state.lastSentEstimatedTokens = budgetCheck.estimatedTokens;
     state.requestMemory?.confirm?.(sentMemory);
@@ -354,6 +377,23 @@ export async function prepareHarnessRound(
     batch?.acknowledge();
     await spawner?.acknowledgeBackgroundResults(reports);
     bgStatus?.acknowledge();
+    // A late delivery (or a second page of results) must reach the parent
+    // before it can finish. Never spin on a failed durable acknowledgement.
+    const pending = spawner?.pendingBackgroundResults() ?? [];
+    for (const r of reports) {
+      if (pending.some(p => p.agentId === r.agentId && p.toolCallId === r.toolCallId && p.output === r.output)) {
+        (state.deliveredWorkers ??= new Set()).add(r.agentId);
+      }
+    }
+    const more = pending.some(p => expectedWorkers?.has(p.agentId) && !state.deliveredWorkers?.has(p.agentId));
+    if (more && reports.length) {
+      const excerpts = reports.map(({agentId,output}) => agentId + ': ' +
+        (output.length <= 480 ? output : output.slice(0,200) + ' … ' + output.slice(-270)));
+      state.priorWorkerReports = [state.priorWorkerReports, ...excerpts].filter(Boolean).join('\n').slice(-4096);
+    } else if (!more) {
+      state.priorWorkerReports = undefined;
+    }
+    return more;
   };
   return { action: 'continue', normalizedMsgs, requestTools, round, acknowledge, maxTokens };
 }

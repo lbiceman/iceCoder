@@ -56,11 +56,11 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
   },
   search_skills: {
     name: 'search_skills', isConcurrencySafe: true, isReadOnly: true,
-    isDestructive: false, maxResultSizeChars: 8000, tags: [],
+    isDestructive: false, maxResultSizeChars: 8000, tags: ['search'],
   },
   read_skill: {
     name: 'read_skill', isConcurrencySafe: true, isReadOnly: true,
-    isDestructive: false, maxResultSizeChars: 14000, tags: [],
+    isDestructive: false, maxResultSizeChars: 14000, tags: ['file_read'],
   },
   // ── 子 Agent：同一回复里的多个 task 并行跑；写冲突由写租约隔离 ──
   task: {
@@ -405,6 +405,14 @@ export function getToolMetadata(toolName: string): ToolMetadata {
     maxResultSizeChars: 30000,
     tags: [],
   };
+}
+
+/** Both collection and prompt assembly must agree which results need
+ * proof of success. Exclude remote tools and stateful discovery. */
+export function isReusableLocalRead(toolName:string, chars:number): boolean {
+  if (chars < 512) return false;
+  const info = getToolMetadata(toolName);
+  return info.isReadOnly && info.tags.some(tag => tag === 'search' || tag === 'file_read');
 }
 
 /**

@@ -369,6 +369,24 @@ describe('resolveVerificationPlan', () => {
     }
   });
 
+  it('covers more than 96 directories and 16 packages without accepting a partial plan', async () => {
+    const root = temporaryWorkspace();
+    const changedFiles: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const dir = 'pkg-' + i;
+      mkdirSync(join(root, dir));
+      writeJson(root, dir + '/package.json', { scripts: { test: 'vitest' } });
+      for (let j = 0; j < 6; j++) changedFiles.push(dir + '/src-' + j + '/mod.ts');
+    }
+    const resolve = () => resolveVerificationPlan({workspaceRoot: root, changedFiles, goal:''});
+    const result = await resolve();
+    expect(result.kind === 'resolved' && result.plan.commands).toHaveLength(20);
+    changedFiles.reverse();
+    expect(await resolve()).toEqual(result);
+    changedFiles.push('other/missing.py');
+    expect(await resolve()).toEqual({kind:'unavailable'});
+  });
+
   it('uses unittest for standard library test projects without metadata', async () => {
     const root = temporaryWorkspace();
     mkdirSync(join(root, 'tests'));

@@ -62,6 +62,8 @@ describe('Git review in a disposable repository', () => {
       if(route==='/branches/main')return {name:'main',commit:{sha:state.base}};
       if(route==='/branches/feature%2Fone')return {name:'feature/one',commit:{sha:state.head}};
       if(route.startsWith('/pulls?'))return state.open?[pr]:[];
+      if(route==='/pulls/42' && state.open) return {...pr,state:'open',mergeable:true,
+        base:{...pr.base,sha:state.base,repo:{full_name:'example/project'}}};
       if(route.startsWith('/pulls/42/comments?'))return [{path:'test',line:2,body:'check this',commit_id:head}];
       if(route.includes('/check-runs?'))return {total_count:1,check_runs:[{head_sha:state.head,name:'test',status:'completed',conclusion:state.fail?'failure':'success'}]};
       if(route.includes('/status?'))return {total_count:0,sha:state.head,statuses:[]};
@@ -76,6 +78,70 @@ describe('Git review in a disposable repository', () => {
     };
     return {state,api};
   }
+  it.each([[true,'mergeable'],[false,'conflict'],[null,'checking'],[undefined,'unknown']] as const)(
+    'requires a confirmed merge result even when all checks pass (%s)', async (mergeable,expected)=>{
+      const {api,state}=fixture();
+      state.open=true;
+      const view=await readDelivery(root,async endpoint=>{
+        if (endpoint.includes('/reviews?')) return [];
+        if (!endpoint.endsWith('/pulls/42')) return api(endpoint);
+        if (mergeable===undefined) throw Error('offline');
+        return {...await api(endpoint) as object,mergeable};
+      });
+      expect(view.pr?.mergeability).toBe(expected);
+      expect(view.ci.state).toBe('success');
+      expect(view.verified).toBe(mergeable===true);
+    });
+  it.each([['blocked','blocked'],['unstable','blocked'],['behind','behind'],['draft','draft'],['unexpected','unknown']])(
+    'does not mark a PR as verified just because the merge is conflict-free (%s)', async (status,expected)=>{
+      const {api,state}=fixture();
+      state.open=true;
+      const view=await readDelivery(root,async endpoint=>{
+        if (endpoint.includes('/reviews?')) return [];
+        if (!endpoint.endsWith('/pulls/42')) return api(endpoint);
+        return {...await api(endpoint) as object,mergeable:true,mergeable_state:status};
+      });
+      expect(view).toMatchObject({ci:{state:'success'},pr:{mergeability:expected},verified:false});
+    });
+  it('rejects merge evidence from another revision', async()=>{
+    const {api,state}=fixture();
+    state.open=true;
+    await expect(readDelivery(root, async endpoint=>{
+      const result=await api(endpoint);
+      if (!endpoint.endsWith('/pulls/42')) return result;
+      const pr=result as {head:object};
+      return {...pr,head:{...pr.head,sha:'b'.repeat(40)}};
+    })).rejects.toMatchObject({code:'updating_pr'});
+  });
+  it('rejects a PR retargeted during CI collection, even with an unchanged head', async()=>{
+    const {state,api}=fixture();
+    state.open=true;
+    let reads=0;
+    await expect(readDelivery(root,async endpoint=>{
+      if (endpoint.includes('/reviews?')) return [];
+      const data=await api(endpoint);
+      if (endpoint.includes('/pulls?') && ++reads===2) {
+        const [pr]=data as {base:object}[];
+        return [{...pr,base:{...pr.base,sha:'b'.repeat(40)}}];
+      }
+      return data;
+    })).rejects.toMatchObject({code:'updating_pr'});
+    expect(reads).toBe(2);
+    expect(state.posts).toBe(0);
+  },45000);
+  it('does not post when the remote default target changes during preflight', async()=>{
+    const {state,api}=fixture();
+    const {version}=await readDelivery(root,api);
+    let checks = 0;
+    await expect(createDraft(root,{version,title:'fix',body:'tests'},async (endpoint,payload)=>{
+      const data=await api(endpoint,payload);
+      if (endpoint==='/repos/example/project' && ++checks > 1) {
+        return {...data as object,default_branch:'next'};
+      }
+      return data;
+    })).rejects.toMatchObject({code:'review_draft'});
+    expect(state.posts).toBe(0);
+  });
   it('creates only the confirmed draft, rechecks its head and retrieves CI and comments',async()=>{
     const {state,api}=fixture();
     const view=await readDelivery(root,api);
@@ -165,9 +231,50 @@ describe('Git review in a disposable repository', () => {
     await expect(readDelivery(root,async()=>{throw new Error('unexpected network');})).rejects.toThrow('github.com');
     expect(state.posts).toBe(0);
   },45000);
+  it('distinguishes green CI from an incomplete review when comments are unavailable',async()=>{
+    const {state,api}=fixture();
+    state.open=true;
+    const view = await readDelivery(root, async endpoint=>{
+      if(endpoint.includes('/comments?')) throw Error('offline');
+      return api(endpoint);
+    });
+    expect(view).toMatchObject({commentsPartial:true,verified:false,ci:{state:'success'}});
+  });
+  it('keeps readable review data when one CI source is unavailable and detects moving comments',async()=>{
+    const {state,api}=fixture();
+    state.open=true;
+    let generation=0;
+    const view=await readDelivery(root,async endpoint=>{
+      if(endpoint.includes('/check-runs?')) throw Error('permission denied');
+      if(endpoint.includes('/comments?')) {
+        if(endpoint.endsWith('page=2')) return [];
+        generation++;
+        return Array.from({length:100},(_,id)=>({id:id+generation,path:'index.ts',line:3,body:'note',commit_id:state.head}));
+      }
+      return api(endpoint);
+    });
+    expect(view.comments).toHaveLength(100);
+    expect(view).toMatchObject({pr:{number:42},commentsPartial:true,verified:false,ci:{complete:false,state:'unknown'}});
+  });
+  it('never submits a new draft if existing PR identities cannot be established',async()=>{
+    const {api,state}=fixture();
+    const {version}=await readDelivery(root,api);
+    const incomplete: GitHubApi = async (url,body)=>url.includes('/pulls?')?[{number:7,head:{ref:'feature/one'}}]:api(url,body);
+    await expect(createDraft(root,{version,title:'fix',body:'tests'},incomplete)).rejects.toMatchObject({code:'updating_pr'});
+    expect(state.posts).toBe(0);
+  });
   it('does not turn absent, truncated, mismatched or skipped checks into a green result',()=>{
     const latest={sha:'x',total_count:0,statuses:[]};
     const check={status:'completed',conclusion:'success',head_sha:'x'};
+    expect(summarizeChecks({total_count:2,check_runs:[{...check,id:1},{...check,id:1}]},latest,'x').complete).toBe(false);
+    expect(summarizeChecks({total_count:1,check_runs:[check]}, {sha:'x',total_count:2,state:'success',
+      statuses:[{context:'Test',state:'success'},{context:'test ',state:'success'}]},'x').complete).toBe(false);
+    const moved = {sha:'x',total_count:1,statuses:[{context:'lint',state:'success',sha:'old'}]};
+    expect(summarizeChecks({total_count:1,check_runs:[check]},moved,'x').complete).toBe(false);
+    const summary = summarizeChecks({total_count:3,check_runs:[
+      {...check,id:42},{...check,id:64,head_sha:'old'},{...check,id:'bad'},
+    ]},latest,'x');
+    expect(summary.details.map(d=>'runId' in d ? d.runId : undefined)).toEqual([42,undefined,undefined]);
     for(const runs of [{total_count:0,check_runs:[]},{total_count:2,check_runs:[check]},
       {total_count:1,check_runs:[{...check,head_sha:'y'}]},{total_count:1,check_runs:[{...check,conclusion:'skipped'}]}]){
       expect(summarizeChecks(runs,latest,'x').state).toBe('unknown');

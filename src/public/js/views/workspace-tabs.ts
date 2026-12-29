@@ -1,4 +1,5 @@
 import { button, el, tr } from '../review-ui.ts';
+import { keys } from '../models/shortcut-keys.ts';
 import type { TabHost, WorkspaceTool } from '../workspace-types.ts';
 import { action, mark } from './preview-controls.ts';
 
@@ -57,6 +58,8 @@ export function createTabStrip<T extends TabItem>(
   const menu = el('div', 'workspace-tab-menu');
   menu.setAttribute('role', 'dialog');
   menu.ariaLabel = picker.title;
+  picker.title += ' · ' + keys.tabs;
+  picker.setAttribute('aria-keyshortcuts', (keys.mac ? 'Meta' : 'Control') + '+Shift+K');
   menu.hidden = true;
   const search = el('input');
   search.type = 'search';
@@ -64,6 +67,7 @@ export function createTabStrip<T extends TabItem>(
   const rows = el('div', 'workspace-tab-results');
   menu.append(search, rows);
   let active: T;
+  let opener: HTMLElement | null = null;
   function showCurrent() {
     if (strip.hidden || !active || !list.clientWidth) return;
     const bounds = active.item.getBoundingClientRect();
@@ -86,11 +90,18 @@ export function createTabStrip<T extends TabItem>(
   }
 
   function render() {
-    const query = search.value.trim().toLowerCase();
-    const found = tabs.filter(tab => (tab.select.title + ' ' + tab.select.ariaLabel).toLowerCase().includes(query));
+    const normalize = (text:string) => text.normalize('NFKC').replace(/\\/g,'/').toLowerCase();
+    const terms = normalize(search.value.trim()).split(/\s+/).filter(Boolean);
+    const found = tabs.filter(tab => {
+      const text = normalize(tab.select.title + ' ' + tab.select.ariaLabel);
+      return terms.every(term => text.includes(term));
+    }).sort((a,b) => b.lastUsed - a.lastUsed);
+    const previous = !terms.length && found.find(tab => tab !== active);
+    const focused = document.activeElement?.closest<HTMLElement>('.workspace-tab-choice')?.dataset.tab;
     const fragment = document.createDocumentFragment();
-    for (const tab of found.sort((a,b) => b.lastUsed - a.lastUsed)) {
+    for (const tab of found) {
       const row = el('div','workspace-tab-choice');
+      row.dataset.tab = tab.select.id;
       const name = tab.select.ariaLabel || tab.select.title;
       const go = button('', () => {
         dismiss();
@@ -100,7 +111,20 @@ export function createTabStrip<T extends TabItem>(
       mark(go, tab.tool === 'preview' ? 'browser' : tab.tool, name);
       go.title = tab.select.title;
       go.append(el('span', '', name));
+      if (tab.tool === 'file' && tab.select.title !== name) {
+        const path = tab.select.title;
+        go.setAttribute('aria-description',path);
+        const detail = el('small','',path.slice(0,path.lastIndexOf('/')));
+        detail.setAttribute('aria-hidden','true');
+        go.lastElementChild!.append(detail);
+      }
       go.ariaCurrent = String(tab === active);
+      if (tab === previous) {
+        row.classList.add('is-previous');
+        const hint = el('kbd','',tr('上一个 ↵','Previous ↵'));
+        hint.setAttribute('aria-hidden','true');
+        go.append(hint);
+      }
       const remove = action('close', tr('关闭标签页', 'Close tab') + ' ' + name, () => {
         close(tab);
         if (menu.isConnected && !menu.hidden) search.focus();
@@ -110,6 +134,11 @@ export function createTabStrip<T extends TabItem>(
     }
     if (!found.length) fragment.append(el('p', '', tr('没有匹配的标签页', 'No matching tabs')));
     rows.replaceChildren(fragment);
+    if (focused) rows.querySelector<HTMLButtonElement>('[data-tab="'+focused+'"] > button')?.focus({preventScroll:true});
+  }
+  function cancel() {
+    dismiss();
+    (opener?.getClientRects().length ? opener : picker).focus({preventScroll:true});
   }
   function dismiss() {
     menu.hidden = true;
@@ -123,13 +152,14 @@ export function createTabStrip<T extends TabItem>(
     if (!menu.contains(node) && !picker.contains(node)) dismiss();
   }
   function toggle() {
-    if (!menu.hidden) return dismiss();
+    if (!menu.hidden) return cancel();
+    opener = document.activeElement instanceof HTMLElement ? document.activeElement : picker;
     menu.hidden = false;
     picker.ariaExpanded = 'true';
     search.value = '';
     render();
     rows.scrollTop = 0;
-    if (!matchMedia('(pointer: coarse)').matches) search.focus();
+    if (!matchMedia('(pointer: coarse)').matches || opener !== picker) search.focus();
     document.addEventListener('pointerdown', outside, true);
     document.addEventListener('focusin', outside, true);
   }
@@ -139,9 +169,10 @@ export function createTabStrip<T extends TabItem>(
     const entries = Array.from(rows.querySelectorAll<HTMLButtonElement>('.workspace-tab-choice > button:first-child'));
     const index = entries.indexOf(document.activeElement as HTMLButtonElement);
     if (event.key === 'Escape') {
-      dismiss();
-      picker.focus();
-    } else if (event.key === 'Enter' && event.target === search) entries[0]?.click();
+      cancel();
+    } else if (event.key === 'Enter' && event.target === search) {
+      (rows.querySelector<HTMLButtonElement>('.is-previous > button') || entries[0])?.click();
+    }
     else if (event.key === 'ArrowDown') (entries[index+1] || search).focus();
     else if (event.key === 'ArrowUp') (index < 0 ? entries.at(-1) : entries[index-1] || search)?.focus();
     else return;

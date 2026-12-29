@@ -13,6 +13,69 @@ import type { UnifiedMessage } from '../../src/llm/types.js';
 const KEEP_RECENT = 6;
 const OLD_BUDGET = 3000;
 
+it('keeps request-only context fixed while tools and volatile status advance', () => {
+  const messages: UnifiedMessage[] = [
+    {role:'system',content:'rules'}, {role:'user',content:'past'}, {role:'assistant',content:'done'},
+    {role:'user',content:[{type:'text',text:'now'}]},
+  ];
+  const first = buildMessagesForLlm(messages,{sessionContext:'workspace',turnContext:'skill',blocks:['status A']});
+  messages.push({role:'assistant',content:'',toolCalls:[{id:'f', name:'read_file', arguments:{path:'x'}}]},
+    {role:'tool',toolCallId:'f',content:'result'});
+  const next = buildMessagesForLlm(messages,{sessionContext:'workspace',turnContext:'skill',blocks:['status B']});
+  expect(next.slice(0,first.length - 1)).toEqual(first.slice(0,-1));
+  expect(next[3].content).toBe('skill');
+  expect(next.at(-1)?.content).toBe('status B');
+  expect(next[5].toolCalls?.[0].id).toBe(next[6].toolCallId);
+  expect(JSON.stringify(buildMessagesForLlm(messages))).not.toMatch(/workspace|skill|status/);
+});
+
+it.each(['read_skill','search_skills','glob','grep'])('folds repeated %s results only for matching local calls',name=>{
+  const content = '说明文档'.repeat(200);
+  const call = (id:string, args:Record<string,unknown>, toolName=name):UnifiedMessage[]=>[
+    {role:'assistant',content:'',toolCalls:[{id,name:toolName,arguments:args}]},
+    {role:'tool',toolCallId:id,content,toolResultMeta:{toolName,success:true,strategy:'full',
+      originalChars:content.length,injectedChars:content.length,originalTokens:800,injectedTokens:800}},
+  ];
+  const history = [...call('a',{query:'one'}),...call('b',{query:'one'})];
+  expect(buildMessagesForLlm(history)[3].content).toContain('Same successful result');
+  expect(history[3].content).toBe(content);
+  expect(buildMessagesForLlm(history.slice(2))[1].content).toBe(content);
+  expect(buildMessagesForLlm([...history,...call('c',{query:'two'})]).at(-1)?.content).toBe(content);
+  for (const tool of ['run_command','write_file','search_mcp_tools','mcp_remote_status']) {
+    expect(buildMessagesForLlm([...call('a',{},tool),...call('b',{},tool)])[3].content).toBe(content);
+  }
+});
+
+it('references identical reads only when their complete original is still in this request', () => {
+  const text = 'original content '.repeat(100);
+  function read(id:string, content=text, path='a.ts'):UnifiedMessage[] {
+    return [{role:'assistant',content:'',toolCalls:[{id,name:'read_file',arguments:{path}}]},
+      {role:'tool',toolCallId:id,content,toolResultMeta:{
+        toolName:'read_file',success:true,strategy:'full',path,readVersion:'v1',
+        lines:{start:1,end:2,total:2},originalChars:content.length,injectedChars:content.length,
+        originalTokens:420,injectedTokens:420,
+      }}];
+  }
+  const history = [...read('one'),...read('two')];
+  const wire = buildMessagesForLlm(history);
+  expect(wire[1].content).toBe(text);
+  expect(wire[3].content).toContain('Re-read succeeded');
+  expect(wire[3].toolCallId).toBe('two');
+  expect(history[3].content).toBe(text);
+  expect(buildMessagesForLlm(history.slice(2))[1].content).toBe(text);
+  const changed = text.replace('original','modified');
+  for (const more of [read('other',text,'b.ts'),read('changed',changed),
+    [{role:'user' as const,content:'check again'},...read('new')]]) {
+    expect(buildMessagesForLlm([...history,...more]).at(-1)?.content).toBe(more.at(-1)?.content);
+  }
+  const meta = history[1].toolResultMeta!;
+  meta.success = false;
+  expect(buildMessagesForLlm(history)[3].content).toBe(text);
+  meta.success = true;
+  meta.strategy = 'page';
+  expect(buildMessagesForLlm(history)[3].content).toBe(text);
+});
+
 function makeAssistantToolRound(i: number, contentLen: number): UnifiedMessage[] {
   const tcId = `tc-${i}`;
   return [
@@ -220,6 +283,25 @@ describe('truncateOldSubAgentResult', () => {
 });
 
 describe('sealSubAgentResultsForApi', () => {
+  it('keeps current worker receipts and risks, guarding unrelated output and failures', () => {
+    const messages: UnifiedMessage[] = [];
+    for (let i = 0; i < 12; i++) {
+      const id = String(i || 1); // Call IDs can be reused in a later exchange.
+      messages.push({role:'assistant',content:'',toolCalls:[{id,name:i===0?'read_file':'task',arguments:{}}]},
+        {role:'tool',toolCallId:id,content:'[Agent Result] agent=general id=' + id + ' status=' +
+          (i===1?'failed':'completed') + '\ncommands: check → exit 0\n--- report ---\n' +
+          'summary ' + 'x'.repeat(4000) + 'remaining risk'});
+    }
+    sealSubAgentResultsForApi(messages);
+    expect(messages[1].apiSealedContent).toBeUndefined();
+    expect(messages[3].apiSealedContent).toBeUndefined();
+    expect(messages[5].apiSealedContent).toContain('commands: check → exit 0');
+    expect(messages[5].apiSealedContent).toContain('remaining risk');
+    expect(messages[5].apiSealedContent!.length).toBeLessThan(1000);
+    expect(messages[5].content!.length).toBeGreaterThan(4000);
+    expect(messages.at(-1)?.apiSealedContent).toBeUndefined();
+  });
+
   it('writes apiSealedContent without changing content', () => {
     const body = `agent\nsummary:\n${'s'.repeat(500)}`;
     const msgs: UnifiedMessage[] = Array.from({ length: 8 }, (_, i) => ({

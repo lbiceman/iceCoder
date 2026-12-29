@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtemp, rm, writeFile, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
+import { createAgentWorktree, removeAgentWorktree } from '../../src/harness/agents/agent-worktree.js';
 import { resolveGitExecutable } from '../../src/tools/builtin/git-tool.js';
 import { reviewStatus } from '../../src/tools/builtin/git-review.js';
 import { compareCommits, gitHistory } from '../../src/tools/builtin/git-history.js';
@@ -123,6 +125,33 @@ describe('Git repository sidebar', () => {
     await expect(run('trackBranch', { branch, head: info.head })).rejects.toThrow();
   }, 30000);
 
+  it('delivers parallel worktrees from independent processes to the confirmed remote only', async () => {
+    const remote = path.join(dir,'local.git');
+    const other = path.join(dir,'other.git');
+    for (const dest of [remote,other]) git('init','-q','--bare','-b','main',dest);
+    git('remote','add','origin',remote);
+    await writeFile(path.join(dir,'parallel.fixture'),'');
+    const files = ['notes.md','数据.txt','module.ts'];
+    const trees = await Promise.all(files.map(file => createAgentWorktree(root,[file])));
+    try {
+      const results = await Promise.allSettled(trees.map(tree => promisify(execFile)(process.execPath,
+        ['--import','tsx','test/fixtures/parallel-worktree.ts',JSON.stringify(tree)],
+        {windowsHide:true, timeout:30000})));
+      for (const result of results) if (result.status === 'rejected') throw result.reason;
+      expect(git('diff','--cached')).toBe('');
+      git('add','--',...files);
+      git('commit','-qm','parallel results');
+      const version = (await repositoryInfo(root)).version;
+      git('remote','set-url','--push','origin',other);
+      await expect(run('push',{version})).rejects.toThrow();
+      expect(git('--git-dir='+other,'branch','--list')).toBe('');
+      git('remote','set-url','--push','origin',remote);
+      await run('push');
+      for (const file of files) expect(git('--git-dir='+remote,'show','main:'+file)).toBe(file);
+    } finally {
+      await Promise.all(trees.map(removeAgentWorktree));
+    }
+  },60000);
   it('pushes only to a temporary bare remote and pulls fast-forward only', async () => {
     const remote = path.join(dir, 'origin.git');
     git('init', '-q', '--bare', '-b', 'main', remote);

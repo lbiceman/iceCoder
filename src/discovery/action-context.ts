@@ -11,7 +11,14 @@ const past = new RegExp(
   '|(?:' + pastVerbs + ')(?=历史|记录|时间戳))', 'gu');
 
 export function contextualActions(text: string) {
-  const present = text.replace(past, ' ')
+  // Historical actions identify a resource without requesting another write.
+  // Preserve the object even when an aspect marker consumes its verb.
+  const present = text.replace(past, (term: string, offset: number) => {
+    const history = /^(?:历史|记录)/.test(text.slice(offset + term.length)) ? ' history ' : ' ';
+    if (/部署|上线/.test(term)) return ' deployments ' + history;
+    if (/发布|发行/.test(term)) return ' releases ' + history;
+    return history;
+  })
     .replace(/\b(?:deleted|removed|erased|sent|archived|uploaded|edited|cancelled|canceled|deployed|published)\b/gi, ' ');
   const normalized = present
     .replace(/(?:^|请|帮忙|帮我|麻烦|想要?|需要|给我|可以)\s*[找查搜](?!看|找|查|索|询|阅|一下|一遍|一找|一搜|下|集|证|核|收|重)/g, '搜索 ')

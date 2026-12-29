@@ -43,9 +43,9 @@ describe('输入框 @ # 触发与工具栏', () => {
     expect(PAGE_SOURCE).toContain('function stripNextPrefix');
     expect(PAGE_SOURCE).toContain('const appendUserMessageNow = !busyAtSend');
     expect(PAGE_SOURCE).toContain('addOptimistic');
-    expect(PAGE_SOURCE).toContain('sendOpts.images = msgImages');
+    expect(PAGE_SOURCE).toMatch(/enqueueMessage\(msgText,\s*\{[^}]*images:\s*msgImages/);
     expect(PAGE_SOURCE).toContain('waitForPendingImageLoads');
-    expect(PAGE_SOURCE).not.toContain('sendOpts.source = \'explicit\'');
+    expect(PAGE_SOURCE).not.toMatch(/enqueueMessage\(msgText,\s*\{[^}]*source:\s*['"]explicit['"]/);
   });
 
   it('中文后输入 @ 会打开文件选择器', async () => {

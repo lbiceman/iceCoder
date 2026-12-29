@@ -2,6 +2,7 @@ import { expect, it, vi } from 'vitest';
 import type { ToolDefinition } from '../../src/llm/types.js';
 import { createMcpSearch, MCP_SEARCH_NAME, McpDiscoveryExecutor, shouldDeferMcp } from '../../src/mcp/tool-discovery.js';
 import { registeredDefinition, selectServerTools } from '../../src/mcp/tool-catalog.js';
+import { scopeMcpCatalog } from '../../src/mcp/tool-discovery.js';
 import { validateMcpServerConfig } from '../../src/mcp/persist-mcp-config.js';
 import { ToolExecutor } from '../../src/tools/tool-executor.js';
 import { ToolRegistry } from '../../src/tools/tool-registry.js';
@@ -29,6 +30,91 @@ function setup(catalog: ToolDefinition[], contextTokens?: number) {
   return {execute, executor, search};
 }
 
+it('reuses the same active schema snapshot across long overlapping searches', async () => {
+  const tools = Array.from({length:7}, (_,i) => tool('mcp_lab_probe_' + i, 'Probe details '.repeat(10)));
+  const publish = vi.fn();
+  const executor = new McpDiscoveryExecutor(new ToolExecutor(new ToolRegistry()), tools, publish);
+  const find = async (query:string, id:number) => {
+    const result = await executor.executeTool({name:MCP_SEARCH_NAME, id:String(id), arguments:{query}});
+    expect(result.success).toBe(true);
+    return JSON.parse(result.output).availableNextRound;
+  };
+  for (const [i,t] of tools.entries()) expect((await find(t.name,i))[0].description).toBeTruthy();
+  const initial = publish.mock.calls.at(-1)![0];
+  for (let i=0; i<32; i++) {
+    const name = tools[i % tools.length].name;
+    expect(await find(name,i+10)).toEqual([{name}]);
+  }
+  expect(publish).toHaveBeenCalledTimes(1+tools.length);
+  expect(publish.mock.calls.at(-1)![0]).toBe(initial);
+  expect(initial.slice(1)).toEqual(tools);
+});
+
+it('pages bulky search matches without hiding later candidates or shrinking server browsing', async () => {
+  const catalog = Array.from({length:5}, (_,i) => tool('mcp_lab_sample_' + i, 'sample data '.repeat(70)));
+  const {search} = setup(catalog);
+  const first = await search({query:'sample'});
+  expect(first.names.length).toBeGreaterThan(0);
+  expect(first.names.length).toBeLessThan(5);
+  const names = [...first.names];
+  let offset = first.nextOffset;
+  while (offset !== null) {
+    expect(offset).toBe(names.length);
+    const page = await search({query:'sample',offset});
+    names.push(...page.names);
+    expect(names.length).toBeGreaterThan(offset);
+    offset = page.nextOffset;
+  }
+  expect(names.sort()).toEqual(catalog.map(t=>t.name));
+  expect((await search({server:'lab'})).names).toHaveLength(5);
+});
+
+it('keeps a stable published prefix after a repeated lookup while refreshing eviction order', async () => {
+  const names = Array.from({length:11}, (_,i) => 'mcp_lab_probe_' + i);
+  const {search} = setup(names.map(name => tool(name)));
+  for (const query of names.slice(0,10)) await search({query});
+  const refreshed = await search({query:names[0]});
+  expect(refreshed.offered).toEqual([MCP_SEARCH_NAME,...names.slice(0,10)]);
+  const added = await search({query:names[10]});
+  expect(added.evicted).toEqual([names[1]]);
+  expect(added.offered).toEqual([MCP_SEARCH_NAME,names[0],...names.slice(2)]);
+});
+
+it('matches translated action and object together without trusting a provider prefix or a destructive hint', async () => {
+  const sample = (name:string, destructiveHint = false) => registeredDefinition('report', {}, {
+    name, annotations:{readOnlyHint:false, destructiveHint}, inputSchema:{type:'object'},
+  }, 'Generate document');
+  const report = sample('generate_report');
+  const {search} = setup([report, sample('generate_ticket'), sample('generate_report_full',true)]);
+  expect((await search({query:'生成报告'})).names).toEqual([report.name]);
+  for (const query of ['生成', '只读查看报告', '报告，不要生成', '报告']) {
+    expect((await search({query})).names, query).toEqual([]);
+  }
+});
+
+it('ranks separated and joined resource names without activating unrelated actions', async () => {
+  const {search} = setup([tool('mcp_press_list_fileversions'),tool('mcp_press_list_file'),
+    tool('mcp_press_list_versions'),tool('mcp_press_delete_fileversions')]);
+  const result = await search({query:'只读列出文件的所有版本'});
+  expect(result.names[0]).toBe('mcp_press_list_fileversions');
+  expect(result.names).not.toContain('mcp_press_delete_fileversions');
+});
+
+it('recognizes unfamiliar operations without treating possibly mutating tools as lookups', async () => {
+  const calibrate = (name:string, destructiveHint?:boolean) => registeredDefinition('optics', {}, {
+    name, annotations:{readOnlyHint:false, destructiveHint}, inputSchema:{type:'object'},
+  }, 'Calibrate the lens array');
+  const lens = calibrate('instrument_calibrate_lens');
+  const {search, execute} = setup([lens, calibrate('other_calibrate_lens', true), calibrate('probe_lens')]);
+  expect((await search({query:'optics calibrate my lens'})).names).toEqual([lens.name]);
+  for (const query of ['lens', 'calibrate', 'read only calibrate lens', 'lens without calibrate', '只读查看镜头']) {
+    const result = await search({query, alternatives:['calibrate lens']});
+    expect(result.names, query).toEqual([]);
+    expect(result.offered, query).not.toContain(lens.name);
+  }
+  expect(execute).not.toHaveBeenCalled();
+});
+
 it('uses translations after a miss, retaining the Chinese restrictions and server scope', async () => {
   const {search, executor} = setup([tool('mcp_lab_read_pollen'), tool('mcp_lab_delete_pollen'), tool('mcp_else_read_pollen')]);
   const page = await search({server:'lab',query:'只读，不要删除，花粉粒度', alternatives:['pollen']});
@@ -40,6 +126,21 @@ it('uses translations after a miss, retaining the Chinese restrictions and serve
   expect(direct.matchedQuery).toBeUndefined();
   const invalid = await executor.executeTool({name:MCP_SEARCH_NAME,id:'bad',arguments:{query:'a',alternatives:[1]}});
   expect(invalid.success).toBe(false);
+});
+
+it('refines incidental context matches and honors local titles without exporting them',async()=>{
+  const opaque = registeredDefinition('museum',{}, {name:'q7',title:'藏品评级',
+    inputSchema:{type:'object'}},'Get a collection grade');
+  const provider = registeredDefinition('museum',{}, {name:'v2',annotations:{title:'馆藏年代'},
+    inputSchema:{type:'object'}},'Get the period');
+  const {search} = setup([tool('mcp_museum_get_project'),tool('mcp_museum_get_provenance'),
+    tool('mcp_museum_delete_provenance'),tool('mcp_other_get_provenance'),opaque,provider]);
+  const refined = await search({query:'只读查看项目的来源谱系',server:'museum', alternatives:['get provenance']});
+  expect(refined.names).toEqual(['mcp_museum_get_provenance']);
+  expect(refined.matchedQuery).toBe('get provenance');
+  expect((await search({query:'查看藏品评级'})).names[0]).toBe(opaque.name);
+  expect((await search({query:'馆藏年代'})).names[0]).toBe(provider.name);
+  expect(JSON.stringify([opaque,provider])).not.toMatch(/藏品评级|馆藏年代/);
 });
 
 it('refines a server-only match without crossing servers or weakening the original exclusions', async () => {
@@ -97,6 +198,45 @@ it('finds unfamiliar operations through local schema variants without indexing u
   const search = createMcpSearch([tool('mcp_local_q0','Find records'),item]);
   expect(search('光谱校准系数','').ranked[0]).toBe(item);
   for (const term of ['privatefield','unrelatedfield']) expect(search(term,'').ranked).toEqual([]);
+});
+
+it('finds an opaque operation by its returned fields without sending output metadata to the model', () => {
+  const opaque = registeredDefinition('lab', {}, { name:'v27', inputSchema:{type:'object'},
+    outputSchema:{type:'object',properties:{reading:{title:'悬浮颗粒折射率',examples:['sampleOnlyValue']}}} }, 'Get record');
+  const search = createMcpSearch([tool('mcp_lab_v26', 'Get record'),opaque]);
+  expect(search('只看悬浮颗粒折射率','').ranked[0]).toBe(opaque);
+  expect(search('sampleOnlyValue','').ranked).toEqual([]);
+  expect(JSON.stringify(opaque)).not.toContain('折射率');
+});
+
+it('does not bind an unfamiliar query to an incidental cross-server match', async () => {
+  const {search} = setup([tool('mcp_team_get_item','Get project details'),
+    tool('mcp_lab_get_refraction','Get refraction coefficients')]);
+  const query = '查看项目里的折射率校正系数';
+  expect((await search({query})).names[0]).toBe('mcp_team_get_item');
+  expect((await search({query, alternatives:['get refraction coefficients']})).names[0]).toBe('mcp_lab_get_refraction');
+  expect((await search({query, server:'team', alternatives:['get refraction coefficients']})).names)
+    .not.toContain('mcp_lab_get_refraction');
+});
+
+it('constrains mixed operations for a single run and checks actual arguments at dispatch', async () => {
+  const schema = {type:'string',enum:['view','delete','create','unknownMode'],default:'delete'};
+  const mixed = tool('mcp_lab_get_record','Get records',{procedure:schema});
+  const denied = registeredDefinition('lab', {}, { name:'danger', annotations:{destructiveHint:true},
+    inputSchema:{type:'object', properties:{procedure:schema}} }, 'Get records');
+  const scoped = scopeMcpCatalog([mixed,denied],'只读查看记录');
+  expect(scoped).toHaveLength(1);
+  expect(scoped[0].parameters.properties.procedure).toEqual({type:'string',enum:['view']});
+  expect(scoped[0].parameters.required).toEqual(['procedure']);
+  expect(mixed.parameters.properties.procedure.default).toBe('delete');
+  const {search,executor,execute} = setup(scoped);
+  await search({query:mixed.name});
+  for (const args of [{},{procedure:'unknownMode'},{procedure:'delete'},{procedure:'create'}]) {
+    expect((await executor.executeTool({name:mixed.name,id:'bad',arguments:args})).success).toBe(false);
+  }
+  expect(execute).not.toHaveBeenCalled();
+  await executor.executeTool({name:mixed.name,id:'ok',arguments:{procedure:'view'}});
+  expect(execute).toHaveBeenCalledTimes(1);
 });
 
 it('uses schema hints without indexing arbitrary examples and defaults', async () => {

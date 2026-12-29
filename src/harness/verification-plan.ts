@@ -35,6 +35,9 @@ export type VerificationPlanResolution =
 
 export const DEFAULT_VERIFICATION_TIMEOUT_MS = 120_000;
 export const MAX_VERIFICATION_COMMAND_LENGTH = 500;
+// Keep discovery bounded and below the persisted 256-command evidence window.
+const MAX_DISCOVERY_DIRS = 1024;
+const MAX_DISCOVERED_CHECKS = 128;
 
 type VerificationCommandInput = string | VerificationPlanCommand;
 
@@ -307,7 +310,7 @@ export async function discoverVerificationCommands(
       const rel = path.relative(root, dir).split(path.sep).join('/');
       if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('../')) return [];
       if (!byDir.has(dir)) {
-        if (byDir.size >= 96) return [];
+        if (byDir.size >= MAX_DISCOVERY_DIRS) return [];
         const actual = await fs.realpath(dir).catch(() => '');
         const outside = actual && path.relative(canonical, actual);
         if (outside && (path.isAbsolute(outside) || outside === '..' || outside.startsWith('..' + path.sep))) return [];
@@ -327,7 +330,7 @@ export async function discoverVerificationCommands(
       dir = path.dirname(dir);
     }
     // One passing subproject cannot attest to unrelated changes.
-    if (!covered || commands.size > 16) return [];
+    if (!covered || commands.size > MAX_DISCOVERED_CHECKS) return [];
   }
   return [...commands].sort();
 }

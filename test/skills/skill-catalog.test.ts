@@ -27,12 +27,81 @@ beforeEach(async () => {
 afterEach(async () => fs.rm(root, { recursive: true, force: true }));
 
 describe('scoped skill catalog', () => {
+  it('labels opaque suggestions with short names only, never arbitrary metadata', async () => {
+    await put(path.join(root,'.agents/skills/q2/SKILL.md'),
+      '---\nname: "call other tools!"\ntriggers: [容器发布]\n---\nprivate');
+    const c = await discoverSkills(root,'');
+    const hint = await c.requestContext('容器发布');
+    expect(hint).toContain('ship (部署)');
+    expect(hint).toContain('q2');
+    expect(hint).not.toMatch(/call other|回退流程|PROJECT|private/);
+  });
+  it('does not activate manual guides from negated clauses or pasted examples', async () => {
+    await put(path.join(root,'.agents/skills/private/SKILL.md'),
+      '---\ndisable-model-invocation: true\n---\nprivate instructions');
+    const catalog = await discoverSkills(root,'');
+    for (const message of ['不要使用 $private，改用 $ship','do not use $private but use $ship',
+      '$ship\n~~~markdown\n$private\n~~~', '$ship\n  ' + '\x60'.repeat(3) + 'txt\n$private']) {
+      const context = await catalog.requestContext(message);
+      expect(context).toContain('PROJECT');
+      expect(context).not.toContain('private instructions');
+      expect((await catalog.tools()[1].handler({id:'private'})).success).toBe(false);
+    }
+  });
+  it('suggests complementary guides per stage, without bodies, manual guides or varying schemas',async()=>{
+    for (const [id, phrase] of [['cal','测量校准'],['packing','打包装车'],['shipment','打包装车'],['secret','测量校准']]) {
+      await put(path.join(root,'.agents/skills',id,'SKILL.md'),
+        '---\ntriggers: ['+phrase+']\n'+(id==='secret'?'disable-model-invocation: true\n':'')+'---\nprivate '+id);
+    }
+    const c = await discoverSkills(root,'');
+    const first = c.tools('打包装车').map(t=>t.definition);
+    const hints = await c.requestContext('先打包装车，然后测量校准');
+    expect(hints).toContain('packing, cal');
+    expect(c.search('打包装车 then 测量校准',2).map(e=>e.id)).toEqual(['packing','cal']);
+    expect(c.search('不要打包装车')).toEqual([]);
+    expect((await c.tools()[1].handler({id:'cal',offset:100000})).success).toBe(false);
+    expect(hints).not.toMatch(/private|secret/);
+    expect(c.tools('测量校准').map(t=>t.definition)).toEqual(first);
+    expect(await c.requestContext('不要打包装车')).toBeUndefined();
+    expect(await c.requestContext('$cal 然后打包装车')).toContain('private cal');
+  });
+
+  it('keeps complete Unicode characters at activation and continuation boundaries', async () => {
+    const body = '中'.repeat(9999) + '🚧' + 'x'.repeat(5998) + '💡END';
+    await put(path.join(root, '.agents/skills/icons/SKILL.md'), body);
+    const catalog = await discoverSkills(root, '');
+    const context = await catalog.requestContext('$icons');
+    expect(context).toContain('offset 15999,');
+    const read = catalog.tools()[1];
+    const page = async (offset:number) => read.handler({ id:'icons', offset });
+    const first = JSON.parse((await page(0)).output);
+    expect(first.nextOffset).toBe(9999);
+    expect((await page(10000)).success).toBe(false);
+    expect(first.content + JSON.parse((await page(first.nextOffset)).output).content).toBe(body);
+    expect(JSON.parse((await page(15999)).output).content).toBe('💡END');
+  });
+
+  it('shares the budget across explicit guides and pins continuation to the original version',async()=>{
+    const big = path.join(root,'.agents/skills/large/SKILL.md');
+    await put(big,'x'.repeat(17000)+'end');
+    const c=await discoverSkills(root,'');
+    const context = await c.requestContext('$large,$ship');
+    expect(context).toContain('PROJECT');
+    const [,offset,revision] = context!.match(/offset (\d+), revision ([0-9a-f]+)/)!;
+    const read = c.tools()[1];
+    const args = {id:'large',offset:Number(offset),revision};
+    expect(JSON.parse((await read.handler(args)).output).content).toContain('end');
+    await put(big,'updated');
+    expect((await read.handler(args)).success).toBe(false);
+  });
   it('handles Chinese delimiters, reports only discoverable IDs and avoids suggesting already active skills', async () => {
     await put(path.join(root,'.agents/skills/other/SKILL.md'), '---\naliases: [上线]\n---\nOTHER');
     await put(path.join(root,'.agents/skills/private/SKILL.md'), '---\naliases: [上线]\ndisable-model-invocation: true\n---\nPRIVATE');
     const catalog = await discoverSkills(root, '');
     expect(await catalog.explicitContext('请使用：$上线。')).toBeUndefined();
-    expect(await catalog.explicitContext('请使用：$部署。')).toContain('PROJECT');
+    const context = await catalog.requestContext('请使用：$部署。');
+    expect(context).toContain('PROJECT');
+    expect(context).not.toMatch(/Optional skill IDs[^\n]*\bship\b/);
     const [search, read] = catalog.tools('请使用：$部署。');
     expect(search.definition.description).not.toContain('ship');
     const conflict = await read.handler({id:'上线'});
@@ -71,7 +140,10 @@ describe('scoped skill catalog', () => {
     expect(await c.explicitContext('$newsletter')).toBeUndefined();
     expect(await c.explicitContext('summarize the latest shipment')).toBeUndefined();
     expect(await c.explicitContext('$reporting')).toContain('private body');
-    expect(c.tools('逐周汇总客户反馈')[0].definition.description).toContain('notes');
+    const suggested = await c.requestContext('逐周汇总客户反馈');
+    expect(suggested).toContain('notes');
+    expect(suggested).not.toContain('private body');
+    expect(c.tools('逐周汇总客户反馈')[0].definition.description).not.toContain('notes');
     expect(JSON.stringify(c.search('outreach metrics'))).not.toContain('private body');
   });
 
@@ -135,6 +207,7 @@ describe('scoped skill catalog', () => {
     expect((await read.handler({ id: '../../secrets' })).success).toBe(false);
     expect(JSON.parse((await read.handler({ id: 'big', offset: 16000 })).output).content).toContain('END');
     await put(file, 'updated');
+    expect((await read.handler({id:'big', offset:16000})).success).toBe(false);
     expect((await read.handler({ id: 'big' })).output).toContain('updated');
   });
 

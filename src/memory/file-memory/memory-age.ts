@@ -99,7 +99,8 @@ export function getMemoryDecayStatus(memory: MemoryHeader, now = Date.now()): Me
   const staleThreshold = STALE_THRESHOLD_DAYS * confidenceMultiplier;
   const expiredThreshold = EXPIRED_THRESHOLD_DAYS * confidenceMultiplier;
 
-  if (daysSinceActive >= expiredThreshold) return 'expired';
+  // Explicit rules retain their authority until revoked or explicitly timed out.
+  if (daysSinceActive >= expiredThreshold && !(memory.level === 'hard_rule' && memory.evidenceStrength === 'explicit')) return 'expired';
   if (daysSinceActive >= staleThreshold) return 'stale';
   return 'fresh';
 }

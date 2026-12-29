@@ -84,6 +84,10 @@ export function createRoundStatus(ctx: RoundStatusContext) {
 
   function roundCompletionText(record: RoundRecord) {
     if (record.completionReason === 'verification_failed') return t('etl.verificationFailed');
+    if (record.completionReason === 'operation_pending') return t('etl.receiptPending');
+    if (record.completionReason === 'operation_user_denied') return t('etl.denied');
+    if (record.completionReason === 'operation_policy_blocked') return t('etl.blocked');
+    if (record.completionReason === 'verification_unavailable') return t('etl.checkUnavailable');
     if (record.completionStatus === 'failed') return t('etl.notDone');
     if (record.completionStatus === 'paused') return t('etl.paused');
     if (record.completionStatus === 'interrupted') return t('etl.interrupted');
@@ -135,7 +139,14 @@ export function createRoundStatus(ctx: RoundStatusContext) {
 
   function roundVisualStatus(record: RoundRecord) {
     if (record.status === 'interrupted') return 'interrupted';
-    if (record.isFinal && record.status === 'done') return 'done';
+    if (record.isFinal) {
+      if (record.completionStatus === 'interrupted') return 'interrupted';
+      if (record.completionStatus === 'paused' || record.stopReason === 'completion_paused') return 'paused';
+      if (record.completionStatus === 'failed' || record.stopReason === 'completion_failed'
+        || record.completionReason === 'verification_failed' || record.stopReason === 'error') return 'failed';
+      if (record.completionStatus === 'completed_unverified') return 'unverified';
+      if (record.status === 'done') return 'done';
+    }
     const tools = getRoundTools(record);
     for (let i = 0; i < tools.length; i++) {
       if (toolStatusClass(tools[i].status) === 'failed') return 'failed';
@@ -147,6 +158,8 @@ export function createRoundStatus(ctx: RoundStatusContext) {
   function roundStatusLabel(status) {
     if (status === 'interrupted') return t('etl.status.interrupted');
     if (status === 'failed') return t('etl.status.failed');
+    if (status === 'paused') return t('etl.status.paused');
+    if (status === 'unverified') return t('etl.status.unverified');
     if (status === 'done') return t('etl.status.done');
     return t('etl.status.running');
   }

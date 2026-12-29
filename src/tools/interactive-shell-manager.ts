@@ -17,7 +17,7 @@ import path from 'node:path';
 import { analyzeShellSandbox } from './shell-sandbox.js';
 import { classifyShellCollabCommandRisk } from './shell-collab-command-risk.js';
 import { buildShellChildEnv } from './shell-host-guard.js';
-import { launchWorkspaceShell } from './workspace-terminal-shell.js';
+import { configureIsolatedTerminal, launchWorkspaceShell } from './workspace-terminal-shell.js';
 import { prepareShellLaunch, sandboxInteractiveShell, type ShellLaunch } from './sandbox/launch.js';
 import { sandboxEnabled, sandboxRoot } from './sandbox/policy.js';
 import { resolveShellExecutable } from './shell-spawn-env.js';
@@ -41,6 +41,25 @@ export function disableConptyConsoleListAgent(proc: IPty, platform: NodeJS.Platf
   if (!agent || typeof agent._getConsoleProcessList !== 'function') return false;
   agent._getConsoleProcessList = () => Promise.resolve([]);
   return true;
+}
+
+// node-pty on Windows queues kill() behind the first data frame. A shell
+// stopped before printing its prompt never drains that queue, leaving the
+// Conout worker alive. Only use the known native ConPTY implementation.
+export function releasePty(proc:IPty, platform:NodeJS.Platform = process.platform) {
+  const terminal = proc as unknown as {
+    _isReady?:boolean; _deferreds?:unknown[];
+    _agent?:{_useConpty?:boolean; _useConptyDll?:boolean; kill?:()=>void};
+  };
+  const agent = terminal._agent;
+  if (platform === 'win32' && terminal._isReady === false && Array.isArray(terminal._deferreds)
+      && agent?._useConpty === true && !agent._useConptyDll && typeof agent.kill === 'function'
+      && disableConptyConsoleListAgent(proc,platform)) {
+    terminal._deferreds.length = 0;
+    agent.kill();
+    return;
+  }
+  proc.kill();
 }
 
 /** 协管 PTY 生命周期：copilot 随 session 删除 / shutdown 终止，Stop Agent 不杀 */
@@ -588,6 +607,7 @@ export class InteractiveShellManager {
           file = terminal.windowsSandboxBash;
           launch.args.push('--bash', file);
         } else if (terminal) file = sandboxInteractiveShell();
+        if (terminal) configureIsolatedTerminal(launch, file);
         proc = process.platform === 'win32' && launch.sandboxed && launch.args[3] === '--account'
           ? accountPty(launch, terminal?.cols ?? 80, terminal?.rows ?? 24)
           : spawn(launch);
@@ -648,7 +668,7 @@ export class InteractiveShellManager {
       // releases its Conout worker only on kill(). Never target a stale PID or
       // invoke console discovery after the process has exited.
       if (releaseConptyOnExit) {
-        try { proc.kill(); } catch { /* already released */ }
+        try { releasePty(proc); } catch { /* already released */ }
       }
       task.exitCode = exitCode;
       task.endTime = Date.now();
@@ -755,7 +775,7 @@ export class InteractiveShellManager {
     const rootPid = task.rootPid ?? p?.pid ?? null;
     const release = () => {
       try {
-        p?.kill();
+        if (p) releasePty(p);
       } catch {
         /* PTY already closed after child exit */
       }

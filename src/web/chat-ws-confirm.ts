@@ -119,7 +119,7 @@ function startPendingConfirm(
   tryWireConfirmHooks();
   const confirmId = nextConfirmId();
   const unattended = unattendedSessions.get(sessionId);
-  if (unattended && toolName === 'sandbox_access') {
+  if (unattended && (toolName === 'sandbox_access' || toolName === 'mcp_input')) {
     unattended.lastDenied = toolName;
     resolve(false);
     return confirmId;

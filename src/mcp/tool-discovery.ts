@@ -5,12 +5,16 @@ import { ToolRegistry } from '../tools/tool-registry.js';
 import type { ToolOutputCallback, ToolResult } from '../tools/types.js';
 import { createCapabilityIndex } from '../discovery/capability-index.js';
 import { parseQuery } from '../discovery/query-intent.js';
-import { catalogFields, isToolAvailable, namespaceOf } from './tool-catalog.js';
+import { writeActions } from '../discovery/terms.js';
+import { allowedMcpChoices, catalogFields, isToolAvailable, namespaceOf, narrowOperationChoices } from './tool-catalog.js';
+import { createMcpSearch, type McpSearchResult } from './tool-search.js';
+export { createMcpSearch } from './tool-search.js';
 
 export const MCP_DIRECT_LIMIT = 20;
 export const MCP_SEARCH_NAME = 'search_mcp_tools';
 const MAX_SCHEMA_TOKENS = 4096;
 const PAGE_SIZE = 5;
+const SEARCH_PAGE_TOKENS = 512;
 const ACTIVE_LIMIT = 10;
 
 function schemaBudget(contextTokens?: number) {
@@ -27,12 +31,12 @@ export function shouldDeferMcp(tools: readonly (string | ToolDefinition)[], cont
 
 const searchTool: ToolDefinition = {
   name: MCP_SEARCH_NAME,
-  description: 'Find MCP tools by purpose or exact name. Use one search per intent, with alternatives for synonyms. Only availableNextRound entries are newly activated, best match first. Try the best suitable tool once. If its result answers the request, respond directly. Refine only for missing evidence. Use nextOffset for more or browse a server without a query.',
+  description: 'Find MCP tools by purpose or exact name. availableNextRound lists active matches, best first. Call the best suitable tool once. Use nextOffset for more or browse a server without a query.',
   parameters: {
     type: 'object', properties: {
-      query: { type: 'string', description: 'Purpose, keywords or exact tool name. Include the action and object.' },
+      query: { type: 'string', description: 'Action and resource with original exclusions, or exact tool name. Save search values for the actual tool.' },
       alternatives: { type: 'array', maxItems: 3, items: {type:'string', maxLength:160},
-        description: 'Translations or synonyms for unfamiliar tools. Tried in order on no hits or a server-name-only match. Keep original restrictions in query.' },
+        description: 'For non-English requests include English action + precise object in this same call. Add one alternative domain term if ambiguous. No IDs or argument values.' },
       server: { type: 'string', description: 'Exact server name, without mcp_ prefix.' },
       offset: { type: 'integer', minimum: 0, description: 'Use nextOffset from a previous search.' },
     },
@@ -46,48 +50,28 @@ const failure = (error: string): ToolResult => ({success: false, output: '', err
 export function scopeMcpCatalog(tools: ToolDefinition[], request: string, goal?: string) {
   const catalog = tools.filter(t => t.name.startsWith('mcp_'));
   if (!catalog.length) return tools;
-  const intent = [request, ...(goal && goal !== request ? [goal] : [])]
-    .map(text => parseQuery(text.slice(0, 4096))).find(query => query.readOnly);
-  if (!intent) return tools;
-  const keep = createCapabilityIndex(catalog, catalogFields).retentionFilter(intent);
-  return tools.filter(t => !t.name.startsWith('mcp_') || keep(t));
-}
-
-/** A read-only lookup, shared by the settings preview and the run-local executor. */
-export function createMcpSearch(catalog: ToolDefinition[]) {
-  // Most turns never search. Exact names and server browsing do not need schema indexing either.
-  let index: ReturnType<typeof createCapabilityIndex<ToolDefinition>> | undefined;
-  function search(text: string, namespace: string, limit = PAGE_SIZE, alternatives: string[] = []) {
-    const scope = (tool: ToolDefinition) => isToolAvailable(tool) && (!namespace || namespaceOf(tool) === namespace);
-    if (!text) return {ranked: catalog.filter(scope).slice(0, limit), keep: () => true};
-    const exact = catalog.find(t => t.name === text && scope(t));
-    if (exact) return {ranked: [exact], keep: () => true};
-    index ??= createCapabilityIndex(catalog, catalogFields);
-    const intent = parseQuery(text.trim().slice(0, 4096));
-    const keep = index.retentionFilter(intent);
-    const ranked = index.search(intent, limit, scope);
-    if (alternatives.length && intent.positive) {
-      // A weak match may be refined within that provider, never redirected to another one.
-      const server = ranked.length ? namespaceOf(ranked[0]) : namespace;
-      if (ranked.length && !index.matchesOnlyNamespace(ranked[0], intent, server)) return {ranked, keep};
-      for (const alt of alternatives) {
-        const matchedQuery = alt.trim();
-        if (!matchedQuery || matchedQuery === text) continue;
-        const found = index.search(matchedQuery, limit, item => scope(item) && (!server || namespaceOf(item) === server) && keep(item));
-        if (found.length) return {ranked:found, keep, matchedQuery};
-      }
-    }
-    return {ranked, keep};
-  }
-  return search;
+  const constraints = [request, ...(goal && goal !== request ? [goal] : [])]
+    .map(text => parseQuery(text.slice(0, 4096)))
+    .filter(q => q.readOnly || writeActions.some(group => q.blocked.has(group)));
+  if (!constraints.length) return tools;
+  const index = createCapabilityIndex(catalog, catalogFields);
+  const filters = constraints.map(q => index.retentionFilter(q));
+  return tools.flatMap(t => {
+    if (!t.name.startsWith('mcp_')) return [t];
+    if (!filters.every(keep => keep(t))) return [];
+    const scoped = narrowOperationChoices(t, constraints);
+    return scoped ? [scoped] : [];
+  });
 }
 
 /** One executor per run. Only role- and session-filtered tools enter this snapshot. */
 export class McpDiscoveryExecutor extends ToolExecutor {
   private active: ToolDefinition[] = [];
+  private published: ToolDefinition[] = [];
   private readonly local: ToolDefinition[];
   private readonly catalog: ToolDefinition[];
   private readonly search;
+  private readonly pages = new Map<string,McpSearchResult>();
   private readonly budget: number;
   private readonly remainingContext: number;
   private readonly costs = new Map<ToolDefinition, number>();
@@ -111,20 +95,30 @@ export class McpDiscoveryExecutor extends ToolExecutor {
     return this.costs.get(tool)!;
   }
 
+  // Keep LRU eviction independent of the schema prefix sent to the provider.
+  private publishActive() {
+    if (this.active.length === this.published.length && this.active.every(t => this.published.includes(t))) return;
+    const retained = this.published.filter(t => this.active.includes(t));
+    this.published = [...retained, ...this.active.filter(t => !retained.includes(t))];
+    this.publish([...this.local, ...this.published]);
+  }
+
   private dropUnavailable() {
     const kept = this.active.filter(isToolAvailable);
     if (kept.length === this.active.length) return;
     this.active = kept;
-    this.publish([...this.local, ...kept]);
+    this.publishActive();
   }
 
   override async executeTool(call: ToolCall, onOutput?: ToolOutputCallback, signal?: AbortSignal): Promise<ToolResult> {
     if (call.name !== MCP_SEARCH_NAME) {
       if (!call.name.startsWith('mcp_')) return this.inner.executeTool(call, onOutput, signal);
       this.dropUnavailable();
-      if (!this.active.some(t => t.name === call.name)) {
+      const active = this.active.find(t => t.name === call.name);
+      if (!active) {
         return failure('MCP tool is not active. Search for its exact name before calling it.');
       }
+      if (!allowedMcpChoices(active, call.arguments)) return failure('Choose an operation permitted by the current tool schema.');
       try {
         return await this.inner.executeTool(call, onOutput, signal);
       } finally {
@@ -142,18 +136,29 @@ export class McpDiscoveryExecutor extends ToolExecutor {
     if (!Array.isArray(alternatives) || alternatives.length > 3 ||
         alternatives.some(a => typeof a !== 'string' || a.length > 160 || !a.trim()) ||
         (alternatives.length && !query.trim())) return failure('Invalid MCP search alternatives');
-    const {ranked, keep, matchedQuery} = this.search(query.trim(), server.trim(), offset + PAGE_SIZE + 1, alternatives);
+    // A model may warm up between pages. Pin the order within a run but
+    // recheck live availability immediately before publishing each entry.
+    const key = JSON.stringify([query.trim(),server.trim(),alternatives]);
+    const result = (offset ? this.pages.get(key) : undefined) ??
+      await this.search.hybrid(query.trim(),server.trim(),this.catalog.length,alternatives,signal);
+    if (signal?.aborted) return failure('Search cancelled');
+    const {ranked,keep,matchedQuery} = result;
     const matches: ToolDefinition[] = [];
     const tooLarge: {name: string; schemaTokens: number}[] = [];
-    let used = 0;
-    for (const item of ranked.slice(offset, offset + PAGE_SIZE)) {
+    // Leave room for independent lookups. Page large schemas instead of
+    // injecting every weak match into each subsequent model request.
+    const pageBudget = Math.min(this.budget, this.remainingContext, query.trim() ? SEARCH_PAGE_TOKENS : Infinity);
+    let used = 0, skipped = 0;
+    for (const item of ranked.slice(offset)) {
+      if (matches.length + tooLarge.length >= PAGE_SIZE) break;
+      if (!isToolAvailable(item)) { skipped++; continue; }
       // An oversized tool can still be reached on its own. Never skip or split a schema.
       const cost = this.cost(item);
       if (cost >= this.remainingContext) {
         tooLarge.push({name:item.name, schemaTokens:cost});
         continue;
       }
-      if (matches.length && used + cost > Math.min(this.budget,this.remainingContext)) break;
+      if (matches.length && used + cost > pageBudget) break;
       used += cost;
       matches.push(item);
     }
@@ -165,18 +170,33 @@ export class McpDiscoveryExecutor extends ToolExecutor {
       used -= this.cost(this.active.shift()!);
     }
     const evicted = previous.filter(t => !this.active.includes(t)).map(t => t.name);
-    this.publish([...this.local, ...this.active]);
-    const end = offset + matches.length + tooLarge.length;
+    this.publishActive();
+    const end = offset + skipped + matches.length + tooLarge.length;
+    // Independent tool searches can interleave. Bound unfinished cursors per run.
+    this.pages.delete(key);
+    if (ranked.length > end) {
+      this.pages.set(key,result);
+      if (this.pages.size > 4) this.pages.delete(this.pages.keys().next().value!);
+    }
     return {success: true, effect: 'observe', output: JSON.stringify({
-      availableNextRound: matches.map(t => ({name: t.name, description: t.description?.slice(0, 240)})),
+      // Activated schemas carry the full descriptions in the next request.
+      availableNextRound: matches.map(t => previous.includes(t) ? {name:t.name} : {
+        name: t.name, description:t.description?.replace(/^\[MCP:[^\]]+\]\s*/i,'').slice(0,112),
+      }),
       catalogSize: this.catalog.length,
       ...(tooLarge.length ? {tooLarge, budgetHint:'These schemas cannot fit this model context. Choose a smaller tool or a larger context.'} : {}),
       ...(matchedQuery ? {matchedQuery} : {}),
+      ...(result.refine && !alternatives.length && !offset && {
+        refinement: 'Weak match. Check the object before use. If missing, keep query and add English action + specific resource in alternatives.',
+      }),
+      ...(result.restricted ? {
+        restriction: 'A related tool is marked potentially destructive and was excluded. Do not bypass this restriction or substitute an unrelated tool.',
+      } : {}),
       nextOffset: ranked.length > end ? end : null,
       ...(evicted.length ? {evicted} : {}),
       ...(matches.length || tooLarge.length ? {} : {
         servers: [...new Set(this.catalog.filter(isToolAvailable).map(namespaceOf))].slice(0, 32),
-        hint: 'Try another keyword or browse one server by name. Do not guess a tool name.',
+        ...(!result.restricted && {hint: 'Try another keyword or browse one server by name. Do not guess a tool name.'}),
       }),
     })};
   }

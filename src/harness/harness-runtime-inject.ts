@@ -2,6 +2,7 @@ import { estimateStringTokens } from '../llm/token-estimator.js';
 import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import type { HarnessRunState } from './harness-run-state.js';
 import { CompletionFactsView } from './completion-facts-view.js';
+import { getLatestRealUserText } from './harness-message-utils.js';
 
 /**
  * 构建 `[System Runtime State]` 易变块（发送管道注入，不进主历史）。
@@ -24,30 +25,37 @@ export function prepareRuntimeContextEphemeral(state: HarnessRunState): string |
   const blockers = facts.requiredBlockers();
   const limit = Math.max(320, Math.min(2000, Math.floor(readEffectiveContextWindowTokens() * 0.1)));
   const latest = (values: string[], count: number, chars: number) =>
-    count > 0 ? values.slice(-count).map(value => excerpt(value, chars)) : [];
+    count > 0 && values.length ? values.slice(-count).map(value => excerpt(value, chars)) : undefined;
   const excerpt = (value: string, chars: number) => value.length <= chars ? value
     : value.slice(0, Math.floor(chars / 2)) + ' … ' + value.slice(-Math.ceil(chars / 2));
   const changed = [...new Set([...task.filesChanged, ...repoSnapshot.filesChanged])];
   const pendingOperation = facts.hasPendingOperation();
+  // The latest request survives history fitting. Keep a separate goal only
+  // when it adds information (e.g. a resumed task or a user supplement).
+  const repeatGoal = getLatestRealUserText(state.messages ?? []) === task.goal;
+  const tests = new Set(repoSnapshot.testCommands);
+  const commands = repoSnapshot.commandsRun.filter(command => !tests.has(command));
   const render = (n: number, chars: number) => [
     '[System Runtime State]',
     '# Runtime State',
     JSON.stringify({
-      goal: excerpt(task.goal, chars * 2),
+      goal: repeatGoal ? undefined : excerpt(task.goal, chars * 2),
       intent: task.intent, phase: task.phase, workspaceMutationVersion: task.workspaceMutationVersion,
     }),
     '# Completion Facts',
     JSON.stringify({
-      verification: { ...verification, evidenceRefs: latest(verification.evidenceRefs, n, chars) },
-      requiredBlockerCount: blockers.length,
-      requiredBlockers: blockers.slice(0, Math.max(n, 1)).map(b => ({status: b.status, label: excerpt(b.label, chars)})),
-      pendingOperation,
+      verification: verification.status === 'not_required' ? {status: verification.status}
+        : { ...verification, evidenceRefs: latest(verification.evidenceRefs, n, chars) },
+      requiredBlockerCount: blockers.length || undefined,
+      requiredBlockers: blockers.length ? blockers.slice(0, Math.max(n, 1))
+        .map(b => ({status: b.status, label: excerpt(b.label, chars)})) : undefined,
+      pendingOperation: pendingOperation || undefined,
     }),
     '# Repo Context',
     JSON.stringify({
-      changedCount: changed.length, filesChanged: latest(changed, Math.max(1, n * 2), chars),
-      readCount: repoSnapshot.filesRead.length, filesRead: latest(repoSnapshot.filesRead, n, chars),
-      commandsRun: latest(repoSnapshot.commandsRun, n, chars),
+      changedCount: changed.length || undefined, filesChanged: latest(changed, Math.max(1, n * 2), chars),
+      readCount: repoSnapshot.filesRead.length || undefined, filesRead: latest(repoSnapshot.filesRead, n, chars),
+      commandsRun: latest(commands, n, chars),
       testCommands: latest(repoSnapshot.testCommands, Math.max(n, 1), chars),
       recentDiagnostics: latest(repoSnapshot.recentDiagnostics, Math.max(n, 1), chars),
     }),

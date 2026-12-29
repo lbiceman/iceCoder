@@ -1,8 +1,14 @@
-import { actions, features, readActions, subjects, writeActions } from './terms.js';
+import { actions, features, readActions, subjects, words, writeActions } from './terms.js';
 import { contextualActions } from './action-context.js';
 
 const negation = /不要|不用|请勿|禁止|避免|切勿|而不是|不许|不得|排除|不含|除了|不能|不允许|不(?:做|进行)?(?=修改|删除|写入|移动|创建|改名|更改|改动|变更|上传|发送)|(?<![识区分性特])别(?!名)|\b(?:do not|don['’]t|never|without|not|instead of|exclude|excluding|except|no)\b/i;
 const changeVerb = /^(?:做|进行)?(?:任何)?(?:修改|更改|改动|更动|变更|写入|碰|动(?!态|画|作|物)|改(?!名|成|为|写|一下))/;
+
+/** For explicit references, ignore a negated clause without changing the identifier. */
+export function negatedReference(prefix: string) {
+  const clause = prefix.split(/[,，。;；!！?？\n]|但是|而是|改用|\b(?:but|instead use)\b/i).at(-1) ?? '';
+  return negation.test(clause);
+}
 
 // Keep negated actions and nouns out of the positive query, including during fallback.
 function splitIntent(raw: string) {
@@ -43,6 +49,13 @@ function splitIntent(raw: string) {
 
 function normalizeIntent(text: string) {
   return text
+    .replace(/(?:显示|查看|获取|看看|读取)(?:一下)?(?:所有|全部|每一[个项条])/g, '列出 ')
+    .replace(/(?:我|用户)(?:已)?收藏了(?=哪些|什么|哪几)/g, '已收藏 有')
+    .replace(/(?:当前用户|登录用户|本人)(?:所属|所在|拥有|参与|加入)(?:的)?/g,'')
+    .replace(/(工单|议题|任务|客户|联系人)(.{0,10}?)标签(?!页)/g,'$1$2 label ')
+    .replace(/(?:当前|现在|正在)?登[录陆](?:中|的|的是|了)?(?:哪[个一]|什么)?(?:账号|帐号|账户|用户)|\b(?:which|what) (?:account|user) am i (?:authenticated|logged|signed) (?:as|in)\b/gi, ' current user ')
+    .replace(/(?:详细|具体)(?:内容|信息)/g, '详情')
+    .replace(/(?:版本(?:号)?标签|标签版本号)|\bversion tags?\b/gi, ' tags ')
     // A source/target branch qualifies the requested PR. It is not a request to create a branch.
     .replace(/(?<!打|重|展|公|离)(?:开|提|发起|新建|建)(?:一?个|一?条|一下)?\s*(?=(?:PR|MR)(?![a-z])|拉取请求|合并请求|工单)/gi, '创建 ')
     .replace(/((?:PR|MR)(?![a-z])|拉取请求|合并请求)(.{0,40}?)(?:目标|源|基准)分支/gi, '$1$2')
@@ -57,7 +70,7 @@ function normalizeIntent(text: string) {
     .replace(/\b(?:fetch|save|copy)\b(?=.{0,72}\bto (?:disk|a local file|my computer)\b)/gi, 'download')
     .replace(/有哪些|哪几[种个条次项份封场张笔组台]|都有啥|有什么/g, ' list ')
     .replace(/(?:最近|最新|过去)\s*(?:[2-9]|[1-9]\d+|[二两三四五六七八九十几]+)\s*[条次项份封场张笔组]/g, ' list ')
-    .replace(/截(?:一?[张幅个]|一下)(?:全屏|屏幕|长)?图/g, '截图')
+    .replace(/截(?:取)?(?:一?[张幅个]|一下|下)(?:全屏|屏幕|长)?图/g, '截取 截图')
     .replace(/(软件包|依赖包|版本|制品)(?:给我)?发(?:布)?出去/g, '$1发布')
     .replace(/发(?:一条|个|一封|送一条)(?=.{0,24}(?:消息|通知|邮件|评论))/g, '发送')
     .replace(/\b(?:make|build)\s+(?:a |an )?new\b/gi, 'create')
@@ -81,7 +94,7 @@ function normalizeIntent(text: string) {
     .replace(/发布说明|发行说明|版本说明|更新日志/g, ' release notes ')
     .replace(/执行计划/g, ' execution plan ')
     .replace(/运行日志/g, ' logs ')
-    .replace(/正在运行的|已关闭的|正在执行的/g, '')
+    .replace(/正在运行的|已关闭的|正在执行的|已?打开的/g, '')
     .replace(/重新打开/g, ' reopen ')
     .replace(/重新运行/g, ' retry ')
     .replace(/\b(?:is|as) closed\b/gi, 'close')
@@ -98,11 +111,19 @@ export function parseQuery(raw: string) {
   if (/日程|日历|会议|例会|周会|晨会|站会|行事历/.test(normalized)) {
     normalized = normalized.replace(/(?:挪|移|推迟|提前|顺延|延后|改)(?:到|至)|改期|改时间/g, '修改');
   }
+  // Canonicalize the compound noun before interpreting standalone "merge".
+  normalized = normalized.replace(/\bmerge (requests?)\b/gi, 'pull $1');
   const query = features(normalized);
   // “看下…哪几条” asks for a collection. A generic “看下” must not win over the list action.
   const list = query.matches('list');
   const verbs = actions.filter(g => query.has(g) && !(g[0] === 'get' && list));
   const nouns = subjects.filter(query.has);
+  // A dimensional edit names the action indirectly, in either language.
+  if (nouns.some(g => ['width','height','size'].includes(g[0])) &&
+      verbs.some(g => g[0] === 'set' || g[0] === 'update')) {
+    const resize = actions.find(g => g[0] === 'resize');
+    if (resize && !verbs.includes(resize)) verbs.push(resize);
+  }
   // "Pull request" already contains the generic noun "request". Counting
   // both would favour the parent object over its more specific children.
   if (nouns.some(group => group[0] === 'pull request')) {
@@ -117,7 +138,33 @@ export function parseQuery(raw: string) {
   const inspecting = readOnly || ((question || contextual.historical ||
     verbs.some(g => readActions.includes(g))) &&
     !verbs.some(g => writeActions.includes(g)));
-  return { positive, blocked, blockedTerms, verbs, nouns, query, inspecting, readOnly };
+  // "X by Y" and "Y 的 X" ask for X. A lookup key should not outweigh the
+  // requested result just because the tool also mentions it as a parameter.
+  const target = normalized.split(/\b(?:by|using|given|via|for|of|with)\b/i, 1)[0]
+    .replace(/[\s,，。.!！?？吗呢吧啊]+$/u, '');
+  const phrase = words(target);
+  const quantity = /单个|单条|单份|\bsingle\b/i.test(target) ? 'one'
+    : /(?:[两二三四五六七八九十多]|[2-9]|\d{2,})[个份条项张本篇组]|\b(?:multiple|several|many)\b/i.test(normalized) ? 'many' : undefined;
+  const counting = /多少|有几|几[条份笔台]|\bhow (?:many|much)\b/i.test(target);
+  const focus = !counting && nouns.length > 1 ? nouns.filter(group => group.some(term =>
+    /^[a-z]/.test(term) ? /[a-z0-9]$/i.test(target) && phrase.endsWith(' ' + term + ' ') : target.endsWith(term))) : [];
+  // A single numbered entity anchors the lookup even when a field on it
+  // also has its own generic tool (e.g. an invoice's attachment or diff).
+  const numbered = normalized.match(/第?\s*\d+\s*号\s*([\p{Script=Han}a-zA-Z]{2,16})|([a-z]+(?: [a-z]+)?)\s+(?:#|number\s+)\d+/iu);
+  const anchor = numbered && inspecting ? nouns.find(group => group.some(term =>
+    numbered[1]?.startsWith(term) || numbered[2]?.toLowerCase().endsWith(term))) : undefined;
+  // Match unfamiliar product / object names in mixed-script queries without
+  // requiring an alias list per server. Ignore provider-wide boilerplate.
+  const identifiers = [...query.tokens].filter(token => /^[a-z][a-z0-9]{2,}$/.test(token) &&
+    !nouns.some(group=>group.includes(token))).slice(0,12);
+  // Compute adjacent identifier candidates once per query. A name may use
+  // joined words even when its description spells them separately.
+  const compounds = Array.from(positive.toLowerCase().matchAll(/(?=\b([a-z]{3,})[ \t]+([a-z]{3,})\b)/g),
+    ([,left,right]) => ({left,right,phrase:' ' + left + right + ' '})).slice(0,32);
+  // A historical participle can still qualify the object in an operation
+  // name. Keep its position for ranking only, never for permission checks.
+  const operationPhrase = contextual.historical ? words(positive) : query.phrase;
+  return { positive, blocked, blockedTerms, verbs, nouns, query, operationPhrase, inspecting, readOnly, focus, anchor, identifiers, compounds, quantity };
 }
 
 export type SearchIntent = ReturnType<typeof parseQuery>;

@@ -21,14 +21,14 @@ describe('process restart continuity', () => {
   });
   afterEach(async () => fs.rm(dir, { recursive: true, force: true }));
 
-  async function resume(workspace = root, skipCompletionGate = true) {
+  async function resume(workspace = root, skipCompletionGate = true, request = '继续') {
     let prompt = '';
     const harness = new Harness({
       context: { systemPrompt: 'test', tools: [] }, memoryDisabled: true, skipCompletionGate,
       loop: { maxRounds: 2 }, sessionId: 'restart', sessionDir: dir, workspaceRoot: workspace,
       workspaceLock: { lockedRoot: workspace, referenceReads: [] },
     }, new ToolExecutor(new ToolRegistry()));
-    await harness.run('继续', async messages => {
+    await harness.run(request, async messages => {
       prompt ||= JSON.stringify(messages);
       return { content: 'ok', finishReason: 'stop',
         usage: { inputTokens: 16, outputTokens: 10, totalTokens: 26, provider: 'local' } };
@@ -56,6 +56,20 @@ describe('process restart continuity', () => {
       expect(result.content).toContain('检查点未保存');
       expect(result.messages.filter(m=>m.role==='assistant')).toHaveLength(1);
     } finally { spy.mockRestore(); }
+  });
+
+  it('retains the full set of uncertain actions across restarts while paging the prompt',async()=>{
+    await resume(root,true,'start');
+    const store = new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'});
+    const project = (await store.load())!;
+    const pending = Array.from({length:35},(_,i)=>'mcp:one:send_'+i);
+    project.extensions.continuity = {root,pending};
+    await store.save(project);
+    const prompt = await resume(root,false);
+    expect(prompt).toContain('send_19');
+    expect(prompt).not.toContain('send_20');
+    const saved = (await store.load())!;
+    expect((await inspectContinuity(saved,[])).interrupted).toEqual(pending);
   });
 
   it.each(['before', 'after'])('pauses without replay on checkpoint I/O failure (%s)', async phase => {
@@ -173,6 +187,22 @@ describe('process restart continuity', () => {
     expect(saved!.completion.verificationState.lastResult?.status).toBe('passed');
   },30000);
 
+  it('does not forget a deleted output after the write receipt was made durable', async () => {
+    const child = spawnSync(process.execPath, ['--import','tsx','test/harness/continuity-worker.ts',dir,'durable'],
+      {encoding:'utf8',timeout:30000,windowsHide:true});
+    expect(child.status).toBe(72);
+    const store = new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'});
+    const file = path.join(root,'result.txt');
+    await fs.unlink(file);
+    const saved = (await store.load())!;
+    expect((await inspectContinuity(saved,[])).missing).toEqual(['result.txt']);
+    expect(await resume(root,false)).toContain('Missing at resume');
+    expect((await inspectContinuity((await store.load())!,[])).missing).toEqual(['result.txt']);
+    await expect(fs.stat(file)).rejects.toMatchObject({code:'ENOENT'});
+    await fs.writeFile(file,'user restored');
+    expect((await inspectContinuity((await store.load())!,[])).unchecked).toEqual(['result.txt']);
+  },30000);
+
   it('requires inspection if an absent target appears between two resumptions',async()=>{
     const child = spawnSync(process.execPath, ['--import','tsx','test/harness/continuity-worker.ts',dir,'before'],
       {encoding:'utf8',timeout:30000,windowsHide:true});
@@ -207,7 +237,8 @@ describe('process restart continuity', () => {
       expect(prompt).not.toContain('Create result.txt');
       return;
     }
-    const prompt = await resume();
+    const prompt = await resume(root,true,phase === 'after' ? '接着之前的工作，完成后简短回复。' : '继续');
+    if (phase === 'after') expect(prompt).toContain('完成后简短回复');
     if (phase === 'before' || phase === 'after') {
       expect(prompt).toContain('Effects unknown');
       expect(prompt).toContain('write_file');

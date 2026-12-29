@@ -12,7 +12,7 @@ export function shortcutKeys(platform: string) {
   };
   return {
     mac, windows: /Win/.test(platform), edit,
-    sidebar: primary('B'), search: primary('K'), files: primary('P'), commands: shifted('P'),
+    sidebar: primary('B'), search: primary('K'), tabs: shifted('K'), files: primary('P'), commands: shifted('P'),
     find: primary('F'), modifier: mac ? '⌘' : 'Ctrl', caller: mac ? '⌥←' : 'Alt+←',
     pasteTerminal: shifted('V'),
     // The terminal capture handler and SIGINT use Control even on macOS.

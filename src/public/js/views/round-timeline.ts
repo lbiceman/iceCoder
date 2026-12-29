@@ -390,7 +390,7 @@ export function createRoundTimeline(ctx: RoundTimelineContext) {
   function patchRoundShellSummary(roundNode, record) {
     if (!roundNode || !record) return;
     const visualStatus = ctx.roundVisualStatus(record);
-    roundNode.classList.remove('status-done', 'status-failed', 'status-running');
+    roundNode.classList.remove('status-done', 'status-failed', 'status-running', 'status-paused', 'status-interrupted', 'status-unverified');
     roundNode.classList.add(`status-${visualStatus}`);
     roundNode.classList.toggle('is-final', !!record.isFinal);
     const marker = roundNode.querySelector('.etl-round-marker');

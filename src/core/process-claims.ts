@@ -92,8 +92,9 @@ export function tryClaim<T>(group: string, value: T, conflicts: (other: T) => bo
   }
 }
 
-/** Serialize short read-modify-replace transactions, including distinct store instances. */
-export async function withStoreClaim<T>(file: string, operation: () => Promise<T>): Promise<T> {
+/** Serialize read-modify-replace transactions, including distinct store instances. */
+export async function withStoreClaim<T>(file: string, operation: () => Promise<T>,
+  { timeoutMs = 5000, signal }: { timeoutMs?: number; signal?: AbortSignal } = {}): Promise<T> {
   let parent = path.dirname(path.resolve(file));
   while (true) {
     try {
@@ -106,13 +107,18 @@ export async function withStoreClaim<T>(file: string, operation: () => Promise<T
   }
   const key = parent;
   const group = createHash('sha256').update(process.platform === 'win32' ? key.toLowerCase() : key).digest('hex');
-  const end = performance.now() + 5000;
+  const end = performance.now() + timeoutMs;
+  let backoff = 10;
   do {
+    signal?.throwIfAborted();
     const claim = tryClaim(group, true, () => true, false);
     if (claim.ok) {
       try { return await operation(); } finally { claim.release(); }
     }
-    await delay(10 + Math.floor(Math.random() * 20));
+    const remaining = end - performance.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(remaining, backoff + Math.floor(Math.random() * 20)), undefined, { signal });
+    if (timeoutMs > 5000) backoff = Math.min(100, backoff * 2);
   } while (performance.now() < end);
   throw Error('等待数据文件写入超时，请稍后重试。');
 }

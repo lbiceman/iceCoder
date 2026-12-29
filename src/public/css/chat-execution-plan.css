@@ -914,6 +914,13 @@ body.etl-splitter-dragging * {
   color: var(--danger);
 }
 
+.etl-round-badge.status-paused,
+.etl-round-badge.status-interrupted,
+.etl-round-badge.status-unverified {
+  color: var(--warning);
+  background: var(--warning-light);
+}
+
 .etl-round-badge.status-running {
   background: var(--accent-light);
   color: var(--accent);

@@ -9,6 +9,7 @@ interface Entry {
   firstSent?: number;
   attempts: number;
   uncertain?: boolean;
+  receiptOnly?: boolean;
 }
 
 type TabStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
@@ -46,15 +47,17 @@ export class ChatOutbox {
       const now = Date.now();
       if (Array.isArray(rows)) for (const row of rows.slice(0, capacity)) {
         if (!row || typeof row.session !== 'string' || !/^[\w-]{1,256}$/.test(row.session)
-            || typeof row.content !== 'string' || !row.content || !Number.isSafeInteger(row.createdAt)
+            || !Number.isSafeInteger(row.createdAt)
             || row.createdAt > now || now-row.createdAt >= RECEIPT_WINDOW_MS) continue;
         // Never turn storage into a send queue. The user must first inspect the
         // conversation and explicitly restore the text into the composer.
         const sent = typeof row.id === 'string' && /^[\da-f-]{36}$/i.test(row.id)
           && typeof row.server === 'string' && /^[\w-]{1,128}$/.test(row.server);
+        const receiptOnly = sent && row.receiptOnly === true;
+        if (!receiptOnly && (typeof row.content !== 'string' || !row.content)) continue;
         this.items.push({id:sent ? row.id : uuid(),session:row.session,createdAt:row.createdAt,
           server:sent ? row.server : undefined, attempts:sent ? 1 : 0,
-          uncertain:true,payload:{type:'message',content:row.content}});
+          uncertain:true,receiptOnly,payload:{type:'message',content:receiptOnly ? '' : row.content}});
       }
     } catch { /* Fall back to memory on corrupt data or denied access. */ }
     this.save();
@@ -62,22 +65,35 @@ export class ChatOutbox {
 
   private save() {
     if (!this.tab) return;
-    const rows = [];
-    let remaining = maxChars - 2;
-    for (const {payload,session,createdAt,id,server} of this.items) {
-      if (!payload.content || payload.content.length > remaining || payload.images?.length ||
-          payload.referencePaths?.length || payload.skills?.length || payload.command ||
-          Date.now()-createdAt >= RECEIPT_WINDOW_MS) continue;
+    // Reserve all sent IDs first. Escaped JSON can be much larger than the
+    // original text and must not evict another session's delivery receipt.
+    const now = Date.now();
+    const items = this.items.filter(e=>now-e.createdAt < RECEIPT_WINDOW_MS);
+    const rows = items.map(({session,createdAt,id,server}) => server && server !== 'legacy'
+      ? JSON.stringify({session,createdAt,id,server,receiptOnly:true}) : '');
+    let remaining = maxChars - 2 - rows.reduce((sum,row)=>sum+row.length+1,0);
+    for (const [i,{payload,session,createdAt,id,server,receiptOnly}] of items.entries()) {
+      if (receiptOnly || payload.images?.length || payload.referencePaths?.length ||
+          payload.skills?.length || payload.command || !payload.content ||
+          payload.content.length > remaining + rows[i].length) continue;
       const row = JSON.stringify({session,createdAt,content:payload.content,...(server ? {id,server} : {})});
-      if (row.length + 1 > remaining) continue;
-      remaining -= row.length + 1;
-      rows.push(row);
+      if (row.length > remaining + rows[i].length) continue;
+      remaining -= row.length - rows[i].length;
+      rows[i] = row;
     }
     try {
-      if (rows.length) this.tab.setItem(key,'[' + rows.join(',') + ']');
+      if (rows.some(Boolean)) this.tab.setItem(key,'[' + rows.filter(Boolean).join(',') + ']');
       else this.tab.removeItem(key);
     } catch {
-      try { this.tab.removeItem(key); } catch { /* blocked */ }
+      // With little storage left, retain receipt IDs without captions or media.
+      const ids = items.filter(e => e.server && e.server !== 'legacy')
+        .map(({session,createdAt,id,server}) => ({session,createdAt,id,server,receiptOnly:true}));
+      try {
+        if (ids.length) this.tab.setItem(key, JSON.stringify(ids));
+        else this.tab.removeItem(key);
+      } catch {
+        try { this.tab.removeItem(key); } catch { /* storage disabled */ }
+      }
     }
   }
 
@@ -114,14 +130,30 @@ export class ChatOutbox {
     const first = this.items.find(e => e.session === session);
     const awaiting = !!first && this.flight === first.id;
     return { count: this.count(session), elsewhere: this.items.length - this.count(session),
-      uncertain: !!first?.uncertain && !awaiting, awaiting };
+      uncertain: !!first?.uncertain && !awaiting, awaiting, receiptOnly: !!first?.receiptOnly,
+      canRecheck: !!first?.uncertain && !this.flight && !!first.server && first.server !== 'legacy' };
+  }
+
+  /** Explicit retries only reopen the receipt probe. Never clear uncertainty
+   * or allow the content itself to be re-enqueued by a status request. */
+  recheck(session: string) {
+    if (session !== this.session || !this.snapshot(session).canRecheck) return false;
+    const first = this.items.find(e => e.session === session)!;
+    this.checked.delete(first.id);
+    return true;
   }
 
   /** Once per connection, resolve an ambiguous send by ID only. Never replay stored text. */
   nextPacket(canCheck: boolean, now = Date.now()): Delivery | DeliveryCheck | undefined {
+    const first = this.items.find(e => e.session === this.session);
+    // Reconcile expensive uploads by ID before another transfer, even if the
+    // process has not restarted. Unknown delivery keeps the original in memory.
+    if (canCheck && !this.flight && first?.server && first.server !== 'legacy' &&
+        (first.payload.images?.length || first.payload.content.length >= 16 * 1024)) {
+      first.uncertain = true;
+    }
     const packet = this.next(now);
     if (packet || !canCheck || this.flight || !this.session || !this.server) return packet;
-    const first = this.items.find(e => e.session === this.session);
     if (!first?.uncertain || !first.server || first.server === 'legacy' || this.checked.has(first.id)) return;
     this.checked.add(first.id);
     this.flight = first.id;
@@ -165,9 +197,9 @@ export class ChatOutbox {
     return true;
   }
 
-  takeUncertain(session: string) {
+  takeUncertain(session: string, receiptOnly = false) {
     const index = this.items.findIndex(e => e.session === session && e.uncertain && e.id !== this.flight);
-    if (index >= 0) {
+    if (index >= 0 && !!this.items[index].receiptOnly === receiptOnly) {
       const [entry] = this.items.splice(index, 1);
       this.save();
       return entry.payload;

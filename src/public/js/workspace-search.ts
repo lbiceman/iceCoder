@@ -169,11 +169,16 @@ export function openQuickSearch(start: Kind = 'all') {
     filters.append(tab);
   }
   panel.onkeydown = event => {
-    if (event.isComposing) return;
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       event.preventDefault();
       select(index + (event.key === 'ArrowDown' ? 1 : -1));
+    }
+    if (rows.length && (event.key === 'PageDown' || event.key === 'PageUp')) {
+      event.preventDefault();
+      const page = Math.max(1, Math.floor(list.clientHeight / Math.max(1, rows[index].offsetHeight)) - 1);
+      select(Math.min(rows.length - 1, Math.max(0, index + (event.key === 'PageDown' ? page : -page))));
     }
     if (event.key === 'Enter' && event.target === input) {
       event.preventDefault();
@@ -197,6 +202,13 @@ document.addEventListener('keydown', event => {
       document.querySelector('dialog[open], .modal-overlay:not(.hidden):not([hidden])')) return;
   const key = event.key.toLowerCase();
   if (key !== 'k' && key !== 'p') return;
+  if (key === 'k' && event.shiftKey) {
+    const picker = document.querySelector<HTMLButtonElement>('.workspace-dock:not([hidden]) .workspace-tab-picker');
+    if (!picker?.getClientRects().length || document.querySelector('.workspace-quick')) return;
+    event.preventDefault();
+    if (!event.repeat) picker.click();
+    return;
+  }
   event.preventDefault();
   openQuickSearch(key === 'k' ? 'all' : event.shiftKey ? 'commands' : 'files');
 });

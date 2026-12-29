@@ -166,7 +166,7 @@ function windowsDesktopPrompt(has: (name: string) => boolean): string {
   return lines.join('\n');
 }
 
-function buildMcpToolUsageBlock(): string {
+export function buildMcpToolUsageBlock(): string {
   // 中文说明：MCP 由用户配置，提示词只描述通用调用规则，不点名任何具体服务器。
   return [
     '## MCP',
@@ -267,23 +267,10 @@ export function createSubAgentsSection(): PromptSection {
     // 中文说明：引导主 Agent 何时派子 Agent、如何写 prompt、如何验收；不强制使用。
     content: `# Sub-agents
 
-The \`task\` tool launches a sub-agent with its own fresh context. Using it is optional; do simple work yourself.
-
-Good fits:
-- \`explore\`: questions whose answer is spread across many files and needs broad searching or call-chain tracing.
-- \`review\`: independent read-only review. Specify staged, unstaged, or the local base branch and verification gaps.
-- \`plan\`: read-only change planning with file scopes, dependencies and acceptance checks.
-- Several \`general\` agents in parallel: work that splits into independent pieces with non-overlapping file scopes.
-- One \`general\` agent: a large, clearly bounded piece of work you want to keep out of your own context.
-
-Poor fits: reading a known file, changing a few lines, or anything one or two searches can answer.
-
-How to use it:
-- When pieces can run in parallel, send all \`task\` calls in the same reply.
-- Give parallel \`general\` agents non-overlapping file scopes.
-- The prompt must be self-contained: the sub-agent cannot see this conversation. State the goal, the paths it may change, known facts, how to verify, and what the report must contain.
-- The user does not see sub-agent reports. Review each report and relay the key points yourself.
-- Sub-agent changes are already written to the workspace. Review them and run the final verification yourself before you finish.`,
+Use \`task\` for independent work with fresh context. Handle small changes and simple searches directly.
+- Choose explore for broad tracing, review for read-only diffs, plan for dependencies and acceptance checks, general for bounded implementation.
+- Batch independent tasks with disjoint write scopes. Give each a self-contained goal, paths, known findings, constraints, verification and report requirements.
+- Avoid duplicating delegated exploration. Review returned changes, commands and risks, inspect gaps and run final verification. Relay relevant results to the user.`,
     isStatic: true,
     priority: 42,
     enabled: true,

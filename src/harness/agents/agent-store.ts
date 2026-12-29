@@ -39,6 +39,26 @@ export interface AgentMetaRecord extends AgentView {
   updatedAt: number;
 }
 
+/** Bound each field before encoding. A long report or path must not cut
+ * off later conflicts or leave the successor with a partial JSON record. */
+export function agentHandoff(prior: AgentMetaRecord, goal:string) {
+  const excerpt = (text:string, max:number) => typeof text !== 'string' ? '' :
+    text.length <= max ? text : text.slice(0, max/2) + ' … ' + text.slice(-max/2);
+  const changed = Array.isArray(prior.filesChanged) ? prior.filesChanged : [];
+  const unread = Array.isArray(prior.undelivered) ? prior.undelivered : [];
+  const conflicts = Array.isArray(prior.worktreeConflicts) ? prior.worktreeConflicts : [];
+  return JSON.stringify({
+    agent:prior.agentId, status:prior.status,
+    previousGoal:prior.prompt && prior.prompt !== goal ? excerpt(prior.prompt,1200) : undefined,
+    report:excerpt(prior.report || prior.reportPreview || '',2000),
+    retainedWorktree:prior.worktreeRoot,
+    conflicts:conflicts.slice(0,8).map(p=>excerpt(p,180)),
+    unread:unread.slice(0,4).map(m=>({from:excerpt(m?.from,64),text:excerpt(m?.text,360)})),
+    files:changed.slice(0,16).map(f=>excerpt(f?.path,160)),
+    omitted:{files:Math.max(0,changed.length-16),messages:Math.max(0,unread.length-4),conflicts:Math.max(0,conflicts.length-8)},
+  });
+}
+
 export function agentsDirFor(sessionsDir: string, parentSessionId: string): string {
   return path.join(sessionsDir, parentSessionId, 'agents');
 }
@@ -184,6 +204,7 @@ export function toAgentView(meta: AgentMetaRecord): AgentView {
     ...(meta.background ? { background: true } : {}),
     ...(meta.worktreeState ? { worktreeState: meta.worktreeState } : {}),
     ...(meta.worktreeRoot ? { worktreeRoot: meta.worktreeRoot } : {}),
+    ...(meta.worktreeConflicts?.length ? { worktreeConflicts:meta.worktreeConflicts } : {}),
   };
 }
 

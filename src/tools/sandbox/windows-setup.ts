@@ -9,14 +9,20 @@ import { promisify } from 'node:util';
 const system = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
 const powershell = path.join(system, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const key = 'HKCU\\Software\\iceCoder\\SandboxV1';
-let installed: boolean | undefined;
+let installed: { ready: boolean; expires: number } | undefined;
 let setup: Promise<boolean> | undefined;
 
-export function hasWindowsSandboxAccount() {
+export function hasWindowsSandboxAccount(refresh = false) {
   if (process.platform !== 'win32') return false;
-  return installed ??= spawnSync(path.join(system, 'reg.exe'), ['query', key, '/v', 'WorkspaceGroup'], {
+  if (!refresh && installed && installed.expires > Date.now()) return installed.ready;
+  // Both markers must exist. Do not capture the credential blob. Another
+  // instance may complete setup or uninstall while this window stays open.
+  const present = (value:string) => spawnSync(path.join(system, 'reg.exe'), ['query', key, '/v', value], {
     cwd: system, stdio: 'ignore', windowsHide: true, timeout: 3000,
   }).status === 0;
+  const ready = present('WorkspaceGroup') && present('Identity');
+  installed = { ready, expires: Date.now() + 30_000 };
+  return ready;
 }
 
 // The password never appears in a command line, file or log. Only the original
@@ -46,6 +52,7 @@ function Add-WorkspaceGroup($name, $sid) {
 }
 $record = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
 $installed = $record.Identity
+if (!$installed -and $record.WorkspaceGroup) { exit 12 }
 if ($installed) {
   $parts = $installed.Split('|')
   $known = Get-LocalUser -SID $parts[1]
@@ -132,18 +139,19 @@ async function perform(operation: 'install' | 'check' | 'remove') {
   const script = encoded("$ErrorActionPreference='Stop'; $s=[IO.MemoryStream]::new([Convert]::FromBase64String('" + compressed +
     "')); $g=[IO.Compression.GZipStream]::new($s,[IO.Compression.CompressionMode]::Decompress); & ([scriptblock]::Create([IO.StreamReader]::new($g).ReadToEnd()))");
   const launch = "$ErrorActionPreference='Stop'; $p = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -WindowStyle Hidden -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile -NonInteractive -EncodedCommand " + script + "'; exit $p.ExitCode";
-  await invoke(powershell, [...flags, encoded(launch)], options);
-  installed = undefined;
+  try { await invoke(powershell, [...flags, encoded(launch)], options); }
+  finally { installed = undefined; }
   return hasWindowsSandboxAccount() === (operation === 'install');
 }
 
 export function setupWindowsSandbox() {
-  if (hasWindowsSandboxAccount()) return Promise.resolve(true);
+  if (setup) return setup;
+  if (hasWindowsSandboxAccount(true)) return Promise.resolve(true);
   if (process.platform !== 'win32') return Promise.resolve(false);
-  return setup ??= perform('install').finally(() => { setup = undefined; });
+  return setup = perform('install').finally(() => { setup = undefined; });
 }
 
 export async function removeWindowsSandbox(confirm: boolean) {
-  if (!hasWindowsSandboxAccount()) return false;
+  if (!hasWindowsSandboxAccount(true)) return false;
   return perform(confirm ? 'remove' : 'check');
 }

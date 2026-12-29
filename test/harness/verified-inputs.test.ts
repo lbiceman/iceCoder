@@ -9,6 +9,24 @@ import { TaskState } from '../../src/harness/task-state.js';
 import type { ProjectCheckpointV3 } from '../../src/types/runtime-checkpoint.js';
 
 let root: string;
+it('excludes only active session spill logs when sessions live in the project', async () => {
+  const checkpoint = path.join('session','run.checkpoint.json');
+  const active = path.join(root,'session','tool-output','run');
+  const other = path.join(root,'session','tool-output','other');
+  const scan = async () => (await scanInputs(root, checkpoint)).digest;
+  const initial = await scan();
+  expect(initial).toBeTruthy();
+  await mkdir(active,{recursive:true});
+  await writeFile(path.join(active,'check-1.log'),'diagnostic');
+  expect(await scan()).toBe(initial);
+  await writeFile(path.join(active,'input.json'),'{}');
+  const changed = await scan();
+  expect(changed).toBeTruthy();
+  expect(changed).not.toBe(initial);
+  await mkdir(other,{recursive:true});
+  await writeFile(path.join(other,'check-1.log'),'another log');
+  expect(await scan()).not.toBe(changed);
+});
 it('bounds the automatic scan budget and honors smaller explicit deadlines on large trees', () => {
   try {
     vi.stubEnv('ICE_VERIFICATION_TIMEOUT_MS', undefined);
@@ -72,13 +90,18 @@ it('invalidates verification when only the Git branch name changes at the same c
   git('add','src/main.js');
   git('-c','user.email=fixture@example.invalid','-c','user.name=fixture','commit','--no-gpg-sign','-qm','fixture');
   const before = await scanInputs(root);
+  const subdir = path.join(root,'src');
+  const nested = await scanInputs(subdir);
+  expect(nested.digest).toBeTruthy();
   git('switch','-q','-c','after');
+  expect((await scanInputs(subdir)).digest).not.toBe(nested.digest);
   const after = await scanInputs(root);
   expect(before.digest).toBeTruthy();
   expect(after.digest).toBeTruthy();
   expect(after.digest).not.toBe(before.digest);
   git('switch','-q','before');
   expect((await scanInputs(root)).digest).toBe(before.digest);
+  expect((await scanInputs(subdir)).digest).toBe(nested.digest);
 });
 
 it('includes ignored configuration and regenerated outputs even when Git sees neither', async () => {

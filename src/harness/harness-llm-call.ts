@@ -32,7 +32,7 @@ import {
 } from './emergency-compact-quota.js';
 import type { HarnessLogger } from './logger.js';
 import type { LoopController } from './loop-controller.js';
-import type { TokenBudgetTracker } from './token-budget.js';
+import { TokenBudgetExhausted } from './token-budget.js';
 import type { RuntimeTelemetry } from './runtime-telemetry.js';
 import type { ContextCompactor } from './context-compactor.js';
 import type {
@@ -75,7 +75,6 @@ export function dispatchStreamChunkToStep(
 
 export interface LlmCallDeps {
   loopController: LoopController;
-  tokenBudgetTracker?: TokenBudgetTracker;
   runtimeTelemetry?: RuntimeTelemetry;
   contextCompactor?: ContextCompactor;
   sessionId?: string;
@@ -102,6 +101,7 @@ export type CallHarnessLlmResult =
   }
   | { action: 'retry' }
   | { action: 'abort' }
+  | { action: 'token_budget' }
   | { action: 'error'; result: HarnessResult };
 
 /**
@@ -232,6 +232,7 @@ export async function callHarnessLlm(
       return { action: 'abort' };
     }
 
+    if (error instanceof TokenBudgetExhausted) return {action:'token_budget'};
     const pairingBroken = isToolCallPairingError(error);
     if (
       (isContextWindowExceededError(error) || pairingBroken)
@@ -344,10 +345,6 @@ export async function callHarnessLlm(
     repo: state.repoContext.snapshot(),
     tokenUsage: { inputTokens: tokenUsage.input, outputTokens: tokenUsage.output },
   });
-
-  if (deps.tokenBudgetTracker) {
-    deps.tokenBudgetTracker.recordUsage(tokenUsage.input, tokenUsage.output);
-  }
 
   return { action: 'response', response, llmRoundLog, tokenUsage };
 }

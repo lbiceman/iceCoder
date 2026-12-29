@@ -10,7 +10,9 @@
  * - 进程级单例：通过 getScannerCache() 获取
  */
 
+import { stat } from 'node:fs/promises';
 import type { MemoryHeader } from './types.js';
+import { filterMemoriesByWorkspace } from './memory-workspace-filter.js';
 import { scanMemoryFiles } from './memory-scanner.js';
 
 /** 缓存条目 */
@@ -18,6 +20,7 @@ interface CacheEntry {
   memories: MemoryHeader[];
   timestamp: number;
   limit: number;
+  directoryTime?: number;
 }
 
 /** 默认 TTL（30 秒） */
@@ -28,7 +31,7 @@ const DEFAULT_TTL_MS = 30_000;
  */
 export class MemoryScannerCache {
   private cache = new Map<string, CacheEntry>();
-  private pending = new Map<string, { limit: number; promise: Promise<MemoryHeader[]> }>();
+  private pending = new Map<string, { limit: number; directoryTime?:number; promise: Promise<MemoryHeader[]> }>();
   private ttlMs: number;
 
   constructor(ttlMs: number = DEFAULT_TTL_MS) {
@@ -41,16 +44,23 @@ export class MemoryScannerCache {
    * 如果缓存未过期，直接返回缓存结果；
    * 否则调用 scanMemoryFiles 重新扫描，并更新缓存。
    */
-  async scan(memoryDir: string, maxFiles: number = 200): Promise<MemoryHeader[]> {
+  async scan(memoryDir: string, maxFiles: number = 200, scope?: { root?:string }): Promise<MemoryHeader[]> {
     if (maxFiles <= 0) return [];
+    // Scope before truncating or cloning. Watch the directory for new
+    // corrections written by other processes between two turns.
+    const limit = scope ? Infinity : maxFiles;
+    const directoryTime = scope ? await stat(memoryDir).then(s=>s.mtimeMs,()=>-1) : undefined;
+    const select = (rows:MemoryHeader[]) => structuredClone(
+      (scope ? filterMemoriesByWorkspace(rows,scope.root) : rows).slice(0,maxFiles));
     const cached = this.cache.get(memoryDir);
-    if (cached && cached.limit >= maxFiles && Date.now() - cached.timestamp < this.ttlMs) {
-      return structuredClone(cached.memories.slice(0, maxFiles));
+    if (cached && cached.limit >= limit && (!scope || cached.directoryTime === directoryTime)
+        && Date.now() - cached.timestamp < this.ttlMs) {
+      return select(cached.memories);
     }
 
     let scan = this.pending.get(memoryDir);
-    if (!scan || scan.limit < maxFiles) {
-      const job = { limit: maxFiles, promise: scanMemoryFiles(memoryDir, maxFiles) };
+    if (!scan || scan.limit < limit || (scope && scan.directoryTime !== directoryTime)) {
+      const job = { limit, directoryTime, promise: scanMemoryFiles(memoryDir, limit) };
       this.pending.set(memoryDir, job);
       scan = job;
     }
@@ -58,9 +68,10 @@ export class MemoryScannerCache {
       const memories = await scan.promise;
       // A write, invalidation or larger scan may have superseded this request.
       if (this.pending.get(memoryDir) === scan) {
-        this.cache.set(memoryDir, { memories, limit: scan.limit, timestamp: Date.now() });
+        this.cache.set(memoryDir, { memories, limit: scan.limit, directoryTime:scan.directoryTime, timestamp: Date.now() });
       }
-      return structuredClone(maxFiles === scan.limit ? memories : memories.slice(0, maxFiles));
+      // An exact unscoped scan already applied the limit in the filesystem reader.
+      return !scope && scan.limit === maxFiles ? structuredClone(memories) : select(memories);
     } finally {
       if (this.pending.get(memoryDir) === scan) this.pending.delete(memoryDir);
     }

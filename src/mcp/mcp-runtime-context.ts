@@ -56,7 +56,7 @@ export function buildMcpRuntimeContext(
 
   const out: Record<string, string> = {
     mcpServers: [
-      deferred ? 'Use search_mcp_tools to activate relevant integrations. If unsure, pass server alone to browse.' :
+      deferred ? 'Use search_mcp_tools per intent. Select a listed server when its purpose is clear. For non-English requests add English action + object in alternatives. Run independent reads together. When results cover the request, answer immediately without further lookups.' :
       'Configured MCP servers and registered tool names for this turn (call listed mcp_* tools directly when status is ready).',
       'ready = MCP process is up, not that every backend session is attached.',
       ...serverLines,

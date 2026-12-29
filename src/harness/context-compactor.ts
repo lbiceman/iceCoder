@@ -25,7 +25,8 @@
  */
 
 import { readNotesVersion } from './notes-coverage.js';
-import { taskConstraints } from './task-constraints.js';
+import { directiveExcerpt, lastTaskBoundary, taskConstraints } from './task-constraints.js';
+import { limitSummary } from './summary-budget.js';
 import { buildRecoveryMessage, truncateForRecovery } from './compaction-recovery.js';
 import type { ToolDefinition, ToolResultMeta, UnifiedMessage } from '../llm/types.js';
 import { userRequestText, splitDynamicContextUserMessage, isRuntimeRecoveryMessage } from './harness-message-utils.js';
@@ -277,13 +278,6 @@ export interface CompactionConfig {
   sessionId?: string;
   /** 会话目录。LLM 摘要失败时，failure telemetry 与该会话的 runtime 日志写在同一处。 */
   sessionDir?: string;
-}
-
-/** Keep both ends of a long summary, including the newest failures and decisions. */
-function limitSummary(text: string, ratio = 0.12) {
-  const limit = Math.max(384, Math.min(12000, Math.floor(readCompactionContextWindowTokens() * ratio)));
-  if (estimateStringTokens(text) <= limit) return text;
-  return text.slice(0, Math.floor(limit / 3)) + '\n… (earlier details omitted) …\n' + text.slice(-Math.floor(limit * 0.6));
 }
 
 /** Retain requests separately, without pinning all intervening tool rounds. */
@@ -592,18 +586,20 @@ export class ContextCompactor {
       systemMessages.push(working[contentStart++]);
     }
 
-    const anchorIdx = findCheckpointAnchorIndex(working);
+    const boundary = lastTaskBoundary(working);
+    const anchorIdx = findCheckpointAnchorIndex(working,boundary);
     const anchorMessages = anchorIdx >= contentStart ? [working[anchorIdx]] : [];
-    const latest = working.slice().reverse().find(msg =>
+    const currentStart = Math.max(contentStart,boundary);
+    const latest = working.slice(currentStart).reverse().find(msg =>
       msg.role === 'user' && !msg.alsoNote && (userRequestText(msg).trim() || Array.isArray(msg.content)));
     // A provider rejection can cut through the middle of a long task. Never discard an
     // explicit correction or a pinned instruction just because it falls outside the tail.
     const constraints = taskConstraints(working, readCompactionContextWindowTokens());
-    const pinned = working.slice(contentStart).filter(msg =>
-      !anchorMessages.includes(msg) && (msg === latest || constraints.has(msg) ||
-        (msg.role === 'user' && shouldPreserveMessageOnCompaction(msg)) || msg.role === 'system'));
+    const pinned = working.filter((msg,i) => i >= contentStart && !anchorMessages.includes(msg) &&
+      (msg.role === 'system' || (i >= currentStart && (msg === latest || constraints.has(msg) ||
+        (msg.role === 'user' && shouldPreserveMessageOnCompaction(msg))))));
 
-    let recent = working.slice(Math.max(contentStart, working.length - maxRecent));
+    let recent = working.slice(Math.max(currentStart, working.length - maxRecent));
     recent = trimLeadingOrphanToolMessages(recent);
     if (anchorIdx >= contentStart) {
       recent = recent.filter(m => m !== working[anchorIdx]);
@@ -849,7 +845,7 @@ export class ContextCompactor {
 
     const summaryMsg = {
       role: 'user' as const,
-      content: `<context-summary>\n${limitSummary(finalSummary)}\n</context-summary>`,
+      content: `<context-summary>\n${limitSummary(finalSummary, 0.12, structuralSummary)}\n</context-summary>`,
     };
     const core = [...systemMessages, summaryMsg, ...recentMessages];
     const meta: CompactBoundaryMeta = {
@@ -1134,7 +1130,8 @@ export class ContextCompactor {
         ) {
           continue;
         }
-        lines.push(`- User: ${truncateForRecovery(content, 240)}`);
+        const excerpt = directiveExcerpt(content);
+        lines.push(excerpt ? '- User excerpt: ' + excerpt : '- User: ' + truncateForRecovery(content, 240));
       } else if (msg.role === 'assistant') {
         if (msg.toolCalls && msg.toolCalls.length > 0) {
           const toolNames = msg.toolCalls.map(tc => {
@@ -1146,7 +1143,7 @@ export class ContextCompactor {
         } else {
           const content = typeof msg.content === 'string' ? msg.content : '';
           if (content) {
-            const truncated = content.length > 100 ? content.substring(0, 100) + '...' : content;
+            const truncated = truncateForRecovery(content, 100);
             lines.push(`- Assistant: ${truncated}`);
           }
         }
@@ -1188,9 +1185,10 @@ export class ContextCompactor {
       const response = await chatFn(summarizeMessages, {
         tools: [], usageSource: 'compaction', maxTokens: Math.min(2048, available),
       });
-      if (response.content && response.content.length > 0) {
-        return response.content;
+      if (response.finishReason && response.finishReason !== 'stop') {
+        throw new Error('incomplete summary (' + response.finishReason + ')');
       }
+      if (response.content?.trim() && !response.toolCalls?.length) return response.content;
       await this.reportSummarizeFailure('empty summary');
     } catch (err) {
       await this.reportSummarizeFailure(err instanceof Error ? err.message : String(err));

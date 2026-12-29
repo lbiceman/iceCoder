@@ -1,4 +1,6 @@
 import type { UnifiedMessage } from '../llm/types.js';
+import { isReusableLocalRead } from '../tools/tool-metadata.js';
+import { userRequestText } from './harness-message-utils.js';
 import {
   finalizeMessagesForApi,
   normalizeMessages,
@@ -11,9 +13,48 @@ import {
 
 /** 发送管道末尾注入的易变块（不进主历史） */
 export interface EphemeralInjections {
-  /** 本轮稳定的工作区、角色说明和记忆。每次裁剪之后重新附加并纳入预算。 */
+  /** 会话级工作区和角色说明。每次裁剪之后重新附加并纳入预算。 */
   sessionContext?: string | null;
+  /** 仅本次用户请求有效的技能、工具快照和召回记忆。 */
+  turnContext?: string | null;
   blocks?: string[];
+}
+
+/** Only the wire copies are mutable here. Rebuilding the view after history
+ * reduction automatically restores the first surviving copy of each read. */
+function referenceRepeatedReads(wire: UnifiedMessage[]) {
+  const reads = new Map<string,string>();
+  let calls: UnifiedMessage['toolCalls'];
+  for (const message of wire) {
+    if (message.role === 'user' || message.role === 'system') {
+      reads.clear();
+      calls = undefined;
+    }
+    if (message.role === 'assistant') calls = message.toolCalls;
+    const meta = message.toolResultMeta;
+    if (message.role !== 'tool' || !meta?.success || meta.strategy !== 'full' || meta.omittedLines?.length ||
+        message.apiSealedContent !== undefined || message.preserveOnCompaction ||
+        typeof message.content !== 'string' || !isReusableLocalRead(meta.toolName,message.content.length) ||
+        message.content.length !== meta.originalChars) continue;
+    if (meta.toolName !== 'read_file') {
+      // Only confirmed, byte-identical local reads. Never fold commands,
+      // remote observations or discovery results that also activate tools.
+      const call = calls?.find(t => t.id === message.toolCallId && t.name === meta.toolName);
+      if (!call) continue;
+      const key = JSON.stringify([call.name,call.arguments]);
+      if (reads.get(key) === message.content) {
+        message.content = '[Same successful result as the previous identical ' + call.name + ' request above.]';
+      } else reads.set(key, message.content);
+      continue;
+    }
+    if (!meta.path || !meta.lines) continue;
+    const {start,end,total} = meta.lines;
+    const key = JSON.stringify([meta.path,meta.readVersion,start,end,total]);
+    if (reads.get(key) === message.content) {
+      message.content = '[Re-read succeeded. Lines ' + start + '-' + end +
+        ' are identical to the previous full result for this path and range above.]';
+    } else reads.set(key, message.content);
+  }
 }
 
 /**
@@ -47,12 +88,26 @@ export function buildMessagesForLlm(
   sealSubAgentResultsForApi(canonical);
 
   const view = finalizeMessagesForApi(normalizeMessages(canonical.slice()));
+  // Anchor this turn's snapshot before the request. Tool exchanges can then
+  // extend a common prefix without moving the snapshot or persisting it.
+  if (ephemeral.turnContext) {
+    let index = view.length;
+    for (let i = view.length - 1; i >= 0; i--) {
+      const m = view[i];
+      if (m.role === 'user' && !m.alsoNote && (userRequestText(m).trim() || Array.isArray(m.content))) {
+        index = i;
+        break;
+      }
+    }
+    view.splice(index, 0, {role: 'user', content: ephemeral.turnContext});
+  }
   appendEphemeral(view, ephemeral);
 
   const wire = view.map((m) => ({
     ...m,
     content: m.apiSealedContent ?? m.content,
   }));
+  referenceRepeatedReads(wire);
   const context = ephemeral.sessionContext;
   if (context) {
     let index = 0;

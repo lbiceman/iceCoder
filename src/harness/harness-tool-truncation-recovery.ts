@@ -3,7 +3,7 @@
  */
 
 import type { LLMResponse, UnifiedMessage } from '../llm/types.js';
-import type { ToolCall } from '../llm/types.js';
+import type { ToolCall, ToolDefinition } from '../llm/types.js';
 import { buildWrappedArgumentFormatHint } from '../tools/tool-arguments-normalizer.js';
 import {
   OUTPUT_TOKEN_CEILING_RATIO,
@@ -27,6 +27,17 @@ export interface TruncationRecoveryInput {
 
 export function hasTruncationSensitiveWriteTools(toolCalls: ToolCall[] | undefined): boolean {
   return !!toolCalls?.some((tc) => TRUNCATION_SENSITIVE_WRITE_TOOLS.has(tc.name));
+}
+
+/** Adapters may preserve unparseable JSON as {raw: prefix}. Never dispatch
+ * that placeholder as an operation, even if the tool accepts empty arguments.
+ * Explicit raw inputs are data and remain untouched. */
+export function isBrokenArgumentEnvelope(call: ToolCall, tools: readonly ToolDefinition[]) {
+  const args = call.arguments;
+  if (typeof args?.raw !== 'string' || Object.keys(args).length !== 1 || !args.raw.trimStart().startsWith('{')) return false;
+  const schema = tools.find(t=>t.name === call.name)?.parameters;
+  if (!schema || Object.hasOwn(schema.properties ?? {},'raw')) return false;
+  try { JSON.parse(args.raw); return false; } catch { return true; }
 }
 
 function extractToolPath(args: Record<string, unknown> | undefined): string | undefined {

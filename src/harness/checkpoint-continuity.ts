@@ -1,4 +1,4 @@
-import { boundedTargets, MAX_RECOVERY_FILES, pendingPathSummary } from './interrupted-writes.js';
+import { boundedTargets, MAX_RECOVERY_FILES, pendingPathSummary, pendingEffectSummary } from './interrupted-writes.js';
 import path from 'node:path';
 import type { UnifiedMessage } from '../llm/types.js';
 import type { ProjectCheckpointV3 } from '../types/runtime-checkpoint.js';
@@ -67,13 +67,16 @@ export async function inspectContinuity(project: ProjectCheckpointV3, messages: 
   if (project.extensions.recoveredPrevious === true) {
     lines.push('Recovered the previous checkpoint after corruption. Inspect newer workspace changes before continuing.');
   }
-  const interrupted = (data?.pending ?? []).slice(0, 20).map(name => name.slice(0, 100).replace(/[^a-zA-Z0-9_.:-]/g, '_'));
+  const interrupted = (data?.pending ?? []).map(name => name.slice(0, 125).replace(/[^a-zA-Z0-9_.:-]/g, '_'));
   const targets = data ? boundedTargets(data.root,data.targets) : [];
   const unchecked: string[] = [];
   const missing: string[] = [];
   if (interrupted.length) {
-    lines.push('Interrupted before durable results for: ' + interrupted.join(', ')
-      + '. Effects unknown. Check files, processes and external receipts before retrying. Never automatically repeat a side effect.');
+    lines.push('Interrupted before durable results for: ' + pendingEffectSummary(interrupted)
+      + '. Effects unknown. Check files, processes and external receipts using the original resource identifiers before retrying. Never automatically repeat a side effect.');
+  }
+  if (interrupted.includes('task')) {
+    lines.push('Use check_agent to find and inspect the relevant terminal report by ID, or inspect the affected files. A list alone cannot confirm delivery.');
   }
   if (data?.incomplete || (data?.files && (!Array.isArray(data.files) || data.files.length > MAX_RECOVERY_FILES))) {
     lines.push('The workspace snapshot was partial. Verify current changes again.');
@@ -102,12 +105,9 @@ export async function inspectContinuity(project: ProjectCheckpointV3, messages: 
       if (current.get(file) === 'missing') missing.push(file);
       else unchecked.push(file);
     }
-    if (missing.length) lines.push('Missing at resume: ' + pendingPathSummary(missing)
-      + '. Recheck the original request before rebuilding missing outputs. Confirm repaired files with read_file.');
     const stale = [];
     const task = project.execution.taskState;
     const changed = new Set([...task.filesChanged, ...(task.verificationPaths ?? [])]);
-    const modifiedOutputs: string[] = [];
     for (const row of files) {
       if (!Array.isArray(row) || typeof row[0] !== 'string' || typeof row[1] !== 'string') {
         stale.push('unknown');
@@ -117,17 +117,32 @@ export async function inspectContinuity(project: ProjectCheckpointV3, messages: 
       const now = current.get(file) ?? '?';
       if (now !== '?' && now === previous) continue;
       stale.push(file);
-      // The write succeeded but the user may have edited it before restart.
-      // Only require a read for a confirmed change to a still-readable output.
-      if (now !== '?' && now !== 'missing' && changed.has(file)) modifiedOutputs.push(file);
+      // A previously confirmed output may disappear between the durable receipt
+      // and restart. Keep it pending across autosaves, never replay its write.
+      if (!changed.has(file) || unchecked.length + missing.length >= MAX_RECOVERY_FILES) continue;
+      if ((now === '?' || now === 'missing') && (previous === '?' || previous === 'missing')) continue;
+      const [target] = boundedTargets(data.root, [file]);
+      if (!target || unchecked.includes(target) || missing.includes(target)) continue;
+      (now === 'missing' ? missing : unchecked).push(target);
     }
     if (stale.length) lines.push('Changed or unverifiable since checkpoint. Re-read and verify: ' + JSON.stringify(stale.slice(0, 12)).slice(0, 1000));
-    for (const file of boundedTargets(data.root,modifiedOutputs)) {
-      if (unchecked.length + missing.length < MAX_RECOVERY_FILES && !unchecked.includes(file)) unchecked.push(file);
-    }
+    if (missing.length) lines.push('Missing at resume: ' + pendingPathSummary(missing)
+      + '. Recheck the original request before rebuilding missing outputs. Confirm repaired files with read_file.');
   }
   if (unchecked.length) lines.push('Inspect these workspace paths with read_file before finishing: ' + pendingPathSummary(unchecked));
   const invalidate = lines.length > 0;
+  if (!invalidate && data?.inputs?.digest) {
+    const { verificationPlan: plan, verificationState: state } = project.completion;
+    if (plan?.source === 'runtime_default' && state?.batchInputDigest) {
+      const completed = new Set(state.commandProgress.filter(p => p.planFingerprint === plan.fingerprint &&
+        p.mutationVersion === project.execution.taskState.workspaceMutationVersion && p.status === 'passed' &&
+        plan.commands[p.commandIndex]?.command === p.command).map(p => p.commandIndex));
+      if (completed.size && completed.size < plan.commands.length) {
+        lines.push('Automatic checks recorded: ' + completed.size + '/' + plan.commands.length +
+          '. Pending checks remain. The runtime will revalidate inputs before resuming.');
+      }
+    }
+  }
   if (project.snapshotMeta.captureReason === 'running' || data?.pending.length || project.extensions.recoveredPrevious) {
     const existing = new Set(messages.filter(m => m.role === 'tool').map(m => m.toolCallId));
     const records = project.conversation.messages;

@@ -78,6 +78,8 @@ export interface LoopControlConfig {
   maxRounds: number;
   /** Token 预算上限（输入+输出总计） */
   tokenBudget?: number;
+  /** Runtime only. Subtasks inherit the ledger of the turn that launched them. */
+  sharedBudget?: import('./token-budget.js').TokenBudgetTracker;
   /** 本轮模型的上下文窗口，包含输入与输出。 */
   maxContextTokens?: number;
   /** 续跑和紧急压缩的模型特定上限。 */
@@ -144,7 +146,7 @@ export interface LoopState {
  * Harness 配置。
  */
 export interface HarnessConfig {
-  /** Explicit run-scoped skill references, kept separate from the user goal. */
+  /** Request-scoped skill suggestions and explicit guides, separate from the user goal. */
   skillContext?: string;
   /** 上下文组装配置 */
   context: ContextAssemblyConfig;

@@ -375,12 +375,15 @@ export class HarnessMemoryIntegration {
     }
     let rows = await scanRecallSources(this.memoryDir, this.workspaceRoot);
     // Direct edits outside the memory manager do not invalidate its TTL cache.
-    const stale = await Promise.all(rows.filter(row => previous.has(row.filename) || row.evidenceStrength === 'explicit').map(async row =>
-      (await fs.stat(row.filePath).catch(() => null))?.mtimeMs !== (row.fileMtimeMs ?? row.mtimeMs)));
-    if (stale.some(Boolean)) {
+    const watched = rows.filter(row => previous.has(row.filename) || row.evidenceStrength === 'explicit');
+    for (let i = 0; i < watched.length; i += 16) {
+      const stale = await Promise.all(watched.slice(i, i + 16).map(async row =>
+        (await fs.stat(row.filePath).catch(() => null))?.mtimeMs !== (row.fileMtimeMs ?? row.mtimeMs)));
+      if (!stale.some(Boolean)) continue;
       getScannerCache().invalidate(this.memoryDir);
       getScannerCache().invalidate(path.resolve(process.env.ICE_USER_MEMORY_DIR ?? 'data/user-memory'));
       rows = await scanRecallSources(this.memoryDir, this.workspaceRoot);
+      break;
     }
     const current = dedupeConflictingMemories(rows.filter(row => row.confidence >= 0.2));
     const revisions = new Map(current.map(row => [row.filename, row.mtimeMs]));

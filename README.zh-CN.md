@@ -215,7 +215,9 @@ MCP 搜索支持组合参数和指向本地 `$defs`、`definitions` 的引用。
 
 默认模式大约 **30** 个内置工具：文件读写与补丁、`glob` / `grep`、Git、`run_command`、搜索与 URL、Office / XMind / notebook 解析、系统文件浏览、`image_read`、`undo_edit`、`env_info`，以及 `task`、`check_agent`、`scheduled_task`。
 
-Shell 协作会话另外使用 `interactive_shell`、`shell_exec`、`shell_wait`、`shell_send_keys`。**MCP** 把外部 Server 的工具注册进同一个 `ToolRegistry`。需要多轮 `input_required` 的 MCP 工具目前会直接返回不支持。
+Shell 协作会话另外使用 `interactive_shell`、`shell_exec`、`shell_wait`、`shell_send_keys`。**MCP** 把外部服务提供的工具注册进同一个 `ToolRegistry`。
+
+现代 MCP 工具调用支持最多 3 轮[表单确认](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)。每轮只支持用户明确同意向当前服务发送一个值为 `true` 的布尔字段。拒绝、取消、无人值守、连接更换或工具被撤销时都会停止。需要文本、网址跳转或其他类型输入的请求暂不支持。
 
 - **Shell 双轨**：长命令进后台，短命令在前台；软超时后可以升级为后台，避免 `npm test` 堵住聊天。
 - **Diff**：编辑类工具在聊天里嵌 Git 风格 diff。

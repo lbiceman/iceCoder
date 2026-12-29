@@ -10,6 +10,7 @@
  */
 
 import type { LoopControlConfig, LoopState, StopReason } from './types.js';
+import { TokenBudgetTracker } from './token-budget.js';
 
 /** 连续这么多次循环都没拿到模型响应，判定为停滞（压缩 / 重试空转）。 */
 export const MAX_LOOP_ITERATIONS_WITHOUT_LLM = 20;
@@ -19,6 +20,7 @@ export const MAX_LOOP_ITERATIONS_WITHOUT_LLM = 20;
  * 对应 Harness 文档中的"什么时候停（循环控制）"。
  */
 export class LoopController {
+  budget?: TokenBudgetTracker;
   private deadlineTimer?: ReturnType<typeof setTimeout>;
   private runSignal?: AbortSignal;
   private config: LoopControlConfig;
@@ -45,6 +47,8 @@ export class LoopController {
    */
   resetForNewRun(): void {
     this.finishRun();
+    this.budget = this.config.sharedBudget ?? (this.config.tokenBudget
+      ? new TokenBudgetTracker({totalBudget:this.config.tokenBudget}) : undefined);
     const timeout = this.config.timeout;
     if (timeout && timeout > 0 && Number.isFinite(timeout)) {
       const deadline = new AbortController();
@@ -95,12 +99,7 @@ export class LoopController {
     }
 
     // Token 预算
-    if (this.config.tokenBudget) {
-      const totalTokens = this.state.totalInputTokens + this.state.totalOutputTokens;
-      if (totalTokens >= this.config.tokenBudget) {
-        return 'token_budget';
-      }
-    }
+    if (this.getRemainingTokenBudget() === 0) return 'token_budget';
 
     // 超时
     if (this.config.timeout) {
@@ -178,6 +177,10 @@ export class LoopController {
    * 获取当前循环状态。
    */
   getState(): LoopState {
+    // A child reports only its own calls. Keep lastInputTokens local for calibration.
+    if (this.budget && !this.config.sharedBudget && this.budget.getTotalUsed() > 0) {
+      return { ...this.state, ...this.budget.totals() };
+    }
     return { ...this.state };
   }
 
@@ -185,9 +188,9 @@ export class LoopController {
    * 获取剩余 token 预算（如果设置了的话）。
    */
   getRemainingTokenBudget(): number | undefined {
-    if (!this.config.tokenBudget) return undefined;
+    if (!this.config.tokenBudget) return this.budget?.getRemaining();
     const used = this.state.totalInputTokens + this.state.totalOutputTokens;
-    return Math.max(0, this.config.tokenBudget - used);
+    return Math.max(0, Math.min(this.config.tokenBudget - used, this.budget?.getRemaining() ?? Infinity));
   }
 
   /**

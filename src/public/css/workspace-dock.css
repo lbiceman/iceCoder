@@ -110,6 +110,17 @@
   border-radius: inherit;
 }
 .workspace-tab-choice > button:first-child span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.workspace-tab-choice small {
+  display: block;
+  margin-top: 2px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-secondary);
+  font-size: 11px;
+  text-align: left;
+}
+.workspace-tab-choice kbd { margin-left: auto; color: var(--text-secondary); font: inherit; font-size: 11px; white-space: nowrap; }
+.workspace-tab-choice > button:first-child:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .workspace-tab-choice > button:first-child svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.7; }
 .workspace-tab-choice [aria-current=true] svg { color: var(--accent); }
 .workspace-dock button[aria-expanded=true]:is(.workspace-tab-picker,.workspace-bar .preview-icon) {

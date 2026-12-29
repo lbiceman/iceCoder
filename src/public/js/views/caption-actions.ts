@@ -16,7 +16,7 @@ const openTerminal = work(() => showWorkspace('terminal'));
 
 function isModal() {
   return Array.from(document.querySelectorAll('dialog[open], [aria-modal="true"]'))
-    .some(dialog => dialog.getClientRects().length && !dialog.closest('.modal-overlay:not(.visible)'));
+    .some(dialog => dialog.getClientRects().length > 0);
 }
 
 function syncSidebar() {

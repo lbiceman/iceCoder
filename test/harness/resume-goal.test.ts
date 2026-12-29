@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isLongRunningImplementationGoal,
   isResumeContinuationMessage,
+  requestsTaskContinuation,
   resolveEffectiveUserGoal,
 } from '../../src/harness/resume-goal.js';
 import type { UnifiedMessage } from '../../src/llm/types.js';
@@ -17,6 +18,16 @@ describe('isResumeContinuationMessage', () => {
   it('rejects substantive new requests', () => {
     expect(isResumeContinuationMessage('继续实现 npm test')).toBe(false);
     expect(isResumeContinuationMessage('fix the manifest')).toBe(false);
+  });
+  it('keeps an explicit reference to the previous task separate from new instructions',()=>{
+    for(const text of ['接着刚才的工作，先不要写入','请继续上次中断的任务。只输出结论',
+      'Resume the interrupted run, report in Spanish','pick up where we left off: use a shorter format']) {
+      expect(requestsTaskContinuation(text)).toBe(true);
+      expect(isResumeContinuationMessage(text)).toBe(false);
+    }
+    for(const text of ['恢复出厂设置','不要继续上次的工作','上次的任务是什么？','continue reading another repository']) {
+      expect(requestsTaskContinuation(text)).toBe(false);
+    }
   });
 });
 

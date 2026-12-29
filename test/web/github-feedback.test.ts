@@ -27,4 +27,9 @@ it('keeps the current decision per reviewer and flags missing or overlapping fee
   expect(result).toEqual({partial:false,decisions:[{author:'amy',state:'changes_requested',text:'feedback'}]});
   expect((await readReviewDecisions(async()=>[...rows,rows[1]],'/reviews','head')).partial).toBe(true);
   expect((await readReviewDecisions(async()=>{throw Error('offline')},'/reviews','head')).partial).toBe(true);
+  const stale = review(9,'Lee','CHANGES_REQUESTED','earlier');
+  const decisions = (...updates:typeof stale[]) => readReviewDecisions(async()=>[stale,...updates],'/reviews','head');
+  expect((await decisions()).decisions[0].state).toBe('changes_requested');
+  expect((await decisions(review(10,'Lee','APPROVED'))).decisions[0].state).toBe('approved');
+  expect((await decisions(review(11,'Lee','UNKNOWN'))).partial).toBe(true);
 });

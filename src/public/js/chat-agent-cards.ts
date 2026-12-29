@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { t } from './i18n.ts';
+import { showWorkspace, useReviewPrompt } from './review-ui.ts';
 /**
  * 子 Agent 卡片：主 Agent 的 `task` 工具行渲染为卡片，实时展示子 Agent 的工具轨迹、计时与结果。
  *
@@ -519,11 +520,29 @@ export const ChatAgentCards = (() => {
   /** 结果区：报告、改动文件、命令、用量、打开子会话；卡片与移动端抽屉共用 */
   function fillResult(box, state, opts) {
     const view = state.view;
+    const session = activeSessionId();
     const detail = state.detail;
     const errorText = view.error || (detail && detail.statusReason) || '';
     if (errorText) box.appendChild(el('div', 'agent-card__error', errorText));
 
     if (view.worktreeRoot && view.worktreeState !== 'merged') {
+      const conflicts = view.worktreeConflicts;
+      if (Array.isArray(conflicts) && conflicts.length) {
+        box.appendChild(el('div', 'agent-card__section-title', t('agent.worktree.conflicts', {n:conflicts.length})));
+        for (const path of conflicts) {
+          const inspect = el('button','agent-card__file');
+          inspect.type = 'button';
+          inspect.appendChild(el('span','agent-card__file-path',path));
+          inspect.title = path;
+          inspect.addEventListener('click', ev => {
+            ev.stopPropagation();
+            if (session !== activeSessionId()) return;
+            window.ChatAgentDrawer?.close?.();
+            void showWorkspace('file',path);
+          });
+          box.appendChild(inspect);
+        }
+      }
       box.appendChild(el('div', 'agent-card__section-title', t('agent.worktree.path')));
       box.appendChild(el('code', 'agent-card__report', view.worktreeRoot));
     }
@@ -572,6 +591,18 @@ export const ChatAgentCards = (() => {
 
     const foot = el('div', 'agent-card__foot');
     foot.appendChild(el('span', 'agent-card__usage', t('agent.rounds', { rounds: view.rounds || 0, tokens: formatTokens(view.tokens) })));
+    if ((view.interrupted || ['failed','timeout','cancelled','max_rounds'].includes(view.status)) &&
+        /^[a-z0-9_.-]{1,128}$/i.test(view.agentId)) {
+      const resume = el('button', 'agent-card__open', t('agent.resumeDraft'));
+      resume.type = 'button';
+      resume.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (session !== activeSessionId() || !isTerminal(state.view) || state.view.status === 'completed') return;
+        window.ChatAgentDrawer?.close?.();
+        useReviewPrompt(t('agent.resumePrompt',{id:view.agentId}));
+      });
+      foot.appendChild(resume);
+    }
     if (opts && opts.withOpenSession) {
       const open = el('button', 'agent-card__open', t('agent.openSession'));
       open.type = 'button';
@@ -802,11 +833,18 @@ export const ChatAgentCards = (() => {
 
   function summary() {
     return Object.values(agents).map(state => state.view).filter(Boolean).reverse()
-      .sort((a, b) => Number(isTerminal(a)) - Number(isTerminal(b)))
+      .sort((a, b) => summaryPriority(a) - summaryPriority(b))
       .map(view => ({
         id: view.agentId, name: view.description || typeLabel(view.type),
-        state: view.interrupted ? 'failed' : view.status, label: statusText(view),
+        state: view.interrupted ? 'failed' : view.status,
+        label: view.worktreeConflicts?.length ? t('agent.mergeConflict') : statusText(view),
       }));
+  }
+
+  function summaryPriority(view) {
+    if (view.worktreeConflicts?.length || view.interrupted) return 0;
+    if (!isTerminal(view)) return 1;
+    return view.status === 'completed' ? 3 : 2;
   }
 
   function applyView(view) {

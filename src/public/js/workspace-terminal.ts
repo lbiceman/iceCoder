@@ -27,11 +27,19 @@ export function mountTerminal(host: TabHost): TabView {
     fontFamily: 'Cascadia Mono, Consolas, monospace',
     fontSize: 13, lineHeight: 1.25, cursorBlink: true,
     scrollback: 5000, scrollOnUserInput: true,
-    theme: { background:'#171a1e', foreground:'#e6e9ed', cursor:'#f0f3f6' },
+    // Keep ANSI directory, branch and change colors readable on the dark surface.
+    theme: {
+      background:'#171a1e', foreground:'#e6e9ed', cursor:'#f0f3f6',
+      red:'#ff8585', green:'#82d6a5', yellow:'#edc579',
+      blue:'#83b7ff', magenta:'#cf9af1', cyan:'#71d7df',
+      brightRed:'#ffa09a', brightGreen:'#9ae8b7', brightYellow:'#ffda90',
+      brightBlue:'#a1caff', brightMagenta:'#dfafff', brightCyan:'#94e9ed',
+    },
   });
   const fit = new FitAddon();
   term.loadAddon(fit);
   let socket: WebSocket;
+  let reconnect: ReturnType<typeof setTimeout>;
   let ready = false;
   // Scope type-ahead to the current connection, never replay it on restart.
   let pendingInput = '';
@@ -167,20 +175,23 @@ export function mountTerminal(host: TabHost): TabView {
     }, 180);
   });
 
-  function connect() {
+  function connect(resume = '', attempt = 0) {
     if (disposed || (socket && socket.readyState !== WebSocket.CLOSED)) return;
     clearTimeout(scan);
     scan = undefined;
-    if (socket) term.reset();
-    suggestion = undefined;
-    preview.hidden = true;
+    if (!resume) {
+      if (socket) term.reset();
+      suggestion = undefined;
+      preview.hidden = true;
+    }
     ready = false;
     retry.hidden = true;
     interrupt.disabled = true;
     pendingInput = '';
-    term.options.disableStdin = false;
+    term.options.disableStdin = !!resume;
     notice.hidden = true;
-    state.textContent = state.title = tr('连接本机终端…', 'Connecting to terminal…');
+    state.textContent = state.title = resume ? tr('正在重连原终端…', 'Reconnecting to terminal…')
+      : tr('连接本机终端…', 'Connecting to terminal…');
     const url = new URL('/api/workspace/terminal', location.href);
     url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('sessionId', host.session);
@@ -189,12 +200,17 @@ export function mountTerminal(host: TabHost): TabView {
     sentRows = term.rows;
     url.searchParams.set('cols',String(term.cols));
     url.searchParams.set('rows',String(term.rows));
-    const connection = socket = new WebSocket(url);
+    const connection = socket = resume ? new WebSocket(url,resume) : new WebSocket(url);
+    let ticket = resume;
     let end = '';
     socket.onmessage = event => {
       if (disposed || connection !== socket) return;
       const packet = JSON.parse(event.data);
       if (packet.ready) {
+        ticket = packet.resume || '';
+        attempt = 0;
+        if (packet.clipped) term.writeln(tr('断线期间的部分输出已省略。','Some output during disconnection was omitted.'));
+        if (resume) sentCols = sentRows = 0;
         ready = true;
         term.options.disableStdin = false;
         interrupt.disabled = false;
@@ -230,11 +246,21 @@ export function mountTerminal(host: TabHost): TabView {
       if (packet.error) end = packet.error;
       if (packet.exitCode != null) end = tr('进程已退出，退出码 ', 'Exited with code ') + packet.exitCode;
     };
-    socket.onclose = () => {
+    socket.onclose = event => {
       if (disposed || connection !== socket) return;
       clearTimeout(resizeTimer);
       resizeTimer = undefined;
       pendingInput = '';
+      // Only reattach to this exact process. Never launch a replacement
+      // shell or replay an unacknowledged paste after transport loss.
+      if (!end && ticket && event.code === 1006 && attempt < 4) {
+        ready = false;
+        term.options.disableStdin = true;
+        interrupt.disabled = true;
+        state.textContent = state.title = tr('正在重连原终端…', 'Reconnecting to terminal…');
+        reconnect = setTimeout(() => connect(ticket,attempt+1), 400 * 2 ** attempt);
+        return;
+      }
       end ||= ready ? tr('连接中断，未重放输入。', 'Disconnected. No input was replayed.')
         : tr('无法连接，请在本机打开工作区。', 'Unavailable. Open the workspace locally.');
       ready = false;
@@ -271,10 +297,11 @@ export function mountTerminal(host: TabHost): TabView {
       cancelAnimationFrame(focusFrame);
       pendingInput = '';
       disposed = true;
+      clearTimeout(reconnect);
       clearTimeout(scan);
       clearTimeout(resizeTimer);
       observer.disconnect();
-      socket?.close();
+      socket?.close(1000);
       if (term.textarea) terminalSelections.delete(term.textarea);
       term.dispose();
     },

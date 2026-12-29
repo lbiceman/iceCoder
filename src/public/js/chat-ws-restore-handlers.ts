@@ -85,7 +85,15 @@ export const ChatWsRestoreHandlers = (() => {
       const shellInfo = data.shellMandatory || null;
       let modalOpts;
 
-      if (data.toolName === 'sandbox_access' && Array.isArray(data.args?.paths)) {
+      if (data.toolName === 'mcp_input' && Array.isArray(data.args?.details)) {
+        const {server, tool, message, details, field} = data.args;
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.mcpInput'),
+          message: [server + ' · ' + tool, '', message, ...details, '', t('confirm.mcpSend', {field})].join('\n'),
+          type: 'danger', dangerConfirm: true, defaultFocus:'cancel',
+          confirmText:t('confirm.sandboxOnce'), cancelText:t('confirm.deny'),
+        };
+      } else if (data.toolName === 'sandbox_access' && Array.isArray(data.args?.paths)) {
         const request = data.args;
         const detail = request.mode === 'command' ? 'confirm.sandboxCommand'
           : request.mode === 'read' ? 'confirm.sandboxRead' : 'confirm.sandboxWrite';
@@ -145,11 +153,12 @@ export const ChatWsRestoreHandlers = (() => {
         WS.sendConfirmReply(ok, confirmId);
         activeConfirmId = null;
         const who = agentSourcePrefix(data) ? t('confirm.agentOf', { name: data.agentSource.description }) : '';
+        const tool = data.toolName === 'mcp_input' ? t('confirm.mcpInput') : data.toolName;
         const confirmMsg = {
           role: 'agent',
           content: ok
-            ? t('confirm.allowed', { who, tool: data.toolName })
-            : t('confirm.denied', { who, tool: data.toolName }),
+            ? t('confirm.allowed', { who, tool })
+            : t('confirm.denied', { who, tool }),
         };
         Session.appendMessage(confirmMsg);
         UI.appendMessageEl(confirmMsg, Session.stripStatusTag);

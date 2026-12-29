@@ -37,6 +37,10 @@ try {
     server:{middlewareMode:true,hmr:{server},watch:null},logLevel:'error'});
   app.use(vite.middlewares);
   attachWorkspaceTerminals(server,dir);
+  let transport:import('node:stream').Duplex | undefined;
+  server.on('upgrade',(req,socket) => {
+    if (req.url?.startsWith('/api/workspace/terminal?')) transport = socket;
+  });
   const browser = await chromium.launch({headless:true});
   try {
     const page = await browser.newPage({viewport:{width:1360,height:820}});
@@ -84,6 +88,58 @@ try {
       if (bash) {
         await submit('echo BASH_$BASH_VERSION');
         await output('BASH_[0-9]+.*');
+        if (process.argv.includes('--git-interactive') || (process.platform === 'win32' && process.argv.includes('--devtools'))) {
+          await writeFile(path.join(cwd,'ice-untracked.txt'),'test\n');
+          await submit('git init -q -b ice-tab-check && git config --local core.hooksPath /dev/null && echo ICE_REPO_READY');
+          await output('ICE_REPO_READY');
+          await rows.getByText('(ice-tab-check)',{exact:false}).first().waitFor({state:'attached',timeout:5000});
+          const promptColors = await rows.evaluate(el => new Set(Array.from(el.querySelectorAll('span'))
+            .filter(s=>s.textContent?.trim()).map(s=>getComputedStyle(s).color)).size);
+          console.log('Prompt foreground colors:',promptColors);
+          // A real Tab must expand the subcommand before Enter. File name
+          // completion alone would also work in a bare Bash without git-completion.
+          await page.keyboard.type('git statu');
+          await page.keyboard.press('Tab');
+          await rows.locator(':scope > div').filter({hasText:/\$ git status\s*$/})
+            .last().waitFor({state:'attached', timeout:5000});
+          assert(await input.count(), 'Tab should not move focus away from the terminal');
+          await submit(' --short');
+          await output('[?][?] ice-untracked[.]txt');
+          assert(promptColors >= 3,'expected a colored prompt');
+          const colored = await line('[?][?] ice-untracked[.]txt').last().evaluate(row => {
+            const text = [...row.querySelectorAll('span')].filter(s=>s.textContent?.trim());
+            return new Set(text.map(s=>getComputedStyle(s).color)).size > 1;
+          });
+          assert(colored, 'git status should color the untracked marker');
+          await page.keyboard.type('git branch --show-cur');
+          await page.keyboard.press('Tab');
+          await rows.locator(':scope > div').filter({hasText:/\$ git branch --show-current\s*$/})
+            .last().waitFor({state:'attached',timeout:5000});
+          await page.keyboard.press('Enter');
+          await output('ice-tab-check');
+          // Only touch the disposable repository. Use an empty commit to
+          // test real ref completion and a changing prompt without user hooks.
+          await submit('git -c user.name=Test -c user.email=test@example.invalid commit -qm init --allow-empty --no-gpg-sign && git branch ice-feature-demo && echo ICE_BRANCH_READY');
+          await output('ICE_BRANCH_READY');
+          await page.keyboard.type('git switch ice-feat');
+          await page.keyboard.press('Tab');
+          await rows.locator(':scope > div').filter({hasText:/\$ git switch ice-feature-demo\s*$/})
+            .last().waitFor({state:'attached',timeout:5000});
+          await page.keyboard.press('Enter');
+          await rows.getByText('(ice-feature-demo)',{exact:false}).first().waitFor({state:'attached',timeout:5000});
+          console.log('PASS Git subcommand, flag and branch Tab, focus, live branch prompt and git status colors');
+        }
+        await submit('ICE_RESUME=$$ && echo ICE_ARMED');
+        await output('ICE_ARMED');
+        assert(transport);
+        const reconnect = page.waitForEvent('websocket',ws=>ws.url().includes('/api/workspace/terminal?'));
+        transport.destroy();
+        await reconnect;
+        await page.waitForFunction(() => document.querySelector('.workspace-terminal-bar .workspace-path')
+          ?.textContent?.startsWith('Bash'));
+        await submit('test "$ICE_RESUME" = "$$" && echo ICE_RESUMED');
+        await output('ICE_RESUMED');
+        console.log('PASS dropped transport preserved the original Bash process');
       }
       if (process.argv.includes('--devtools')) {
         await writeFile(path.join(cwd,'package.json'),JSON.stringify({
@@ -110,7 +166,9 @@ try {
       await input.waitFor({state:'attached'});
       await page.keyboard.press('Control+Backquote');
       assert.equal(await page.locator('.workspace-console').count(),1);
-      await output('ICE_FIRST');
+      // xterm only renders visible rows. Check the last marker, since a
+      // multi-line prompt may have scrolled the initial one off screen.
+      await output('ICE_WRITTEN');
       await page.keyboard.type('echo ICE_EDITX');
       await page.keyboard.press('Backspace');
       await page.keyboard.press('Enter');

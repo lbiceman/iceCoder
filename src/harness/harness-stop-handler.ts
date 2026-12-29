@@ -112,7 +112,7 @@ export async function handleHarnessStop(
     };
   }
 
-  if (reason === 'token_budget' || reason === 'timeout') {
+  if (!args.finalContent && (reason === 'token_budget' || reason === 'timeout')) {
     const finalContent = [
       reason === 'timeout' ? '任务已达到运行时限，尚未确认完成。' : '任务因 token 预算耗尽而暂停，尚未确认完成。',
       `已执行 ${state.currentRound} 轮、${state.totalToolCalls} 次工具调用。`,
@@ -184,7 +184,6 @@ export async function handleHarnessStop(
   }
 
   // 其他原因：请求 LLM 总结
-  logger.llmCall();
   const { normalized: summaryMessages, budget, maxTokens, sentMemory, removed, toolCost } = fitRequestWindow({
     messages: [...messages, {
       role: 'user',
@@ -193,6 +192,7 @@ export async function handleHarnessStop(
     sessionContext: deps.sessionContext, recall: runtimeState?.requestMemory?.prompt,
     blocks: [], tools: [], output: Math.min(2048, deps.agentMaxOutputTokens ?? 2048),
     window: readEffectiveContextWindowTokens(),
+    remaining: deps.loopController.getRemainingTokenBudget?.(),
     calibration: resolveBudgetCalibration(deps.loopController.getLiveApiPromptTokens(), runtimeState?.lastSentEstimatedTokens),
   });
   let finalContent = '';
@@ -208,8 +208,12 @@ export async function handleHarnessStop(
     const sumLog = buildLlmRoundLogFields(summaryMessages, usage);
     logger.llmResponseFinal(sumLog.usage, sumLog.meta);
   };
-  try {
+  if (!maxTokens) {
+    finalContent = '剩余 Token 预算不足，已跳过最终总结。请核对上方的执行结果。';
+  } else try {
     if (budget.overflowTokens) throw new Error('Summary exceeds the context window');
+    deps.loopController.budget?.estimates.set(summaryMessages,budget.totalTokens);
+    logger.llmCall();
     // 优先使用流式调用，让前端实时看到总结内容
     if (streamFn) {
       const streamFilter = new AssistantVisibleStreamFilter();

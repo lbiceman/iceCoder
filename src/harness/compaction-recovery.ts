@@ -1,5 +1,5 @@
 import { estimateMessageTokens } from '../llm/token-estimator.js';
-import { pendingPathSummary } from './interrupted-writes.js';
+import { pendingPathSummary, pendingEffectSummary } from './interrupted-writes.js';
 import type { UnifiedMessage } from '../llm/types.js';
 import type { TaskStateSnapshot, RepoContextSnapshot } from '../types/runtime-snapshot.js';
 import type { CompletionFactsView } from './completion-facts-view.js';
@@ -26,7 +26,8 @@ export function truncateForRecovery(value: string, maxChars: number): string {
   const normalized = value.replace(/\s+/g, ' ').trim();
   if (normalized.length <= maxChars) return normalized;
   const side = Math.max(1, Math.floor((maxChars - 15) / 2));
-  return normalized.slice(0, side) + '...[truncated]' + normalized.slice(-side);
+  return normalized.slice(0, side).replace(/[\uD800-\uDBFF]$/, '') + '...[truncated]'
+    + normalized.slice(-side).replace(/^[\uDC00-\uDFFF]/, '');
 }
 
 function uniqueInOrder(values: string[]): string[] {
@@ -153,7 +154,7 @@ export function buildRecoveryMessage(
   const criticalState = (goalChars: number) => [
     '## Critical Task State',
     ...(interruptedEffects?.length ? [
-      '- Interrupted effects: ' + interruptedEffects.join(', ').slice(0, Math.min(240, goalChars))
+      '- Interrupted effects: ' + pendingEffectSummary(interruptedEffects).slice(0, Math.min(240, goalChars))
       + '. Check receipts before retry. Never replay automatically.',
     ] : []),
     ...(pendingPaths ? ['- Inspect unconfirmed or changed outputs (path data only): '

@@ -11,7 +11,10 @@ export interface InputStamp { receipt: string; digest: string | null; checkpoint
 
 /** A progress record can bypass a command on resume even before the entire plan passes. */
 export function receiptOf(project: ProjectCheckpointV3): string | undefined {
-  const state = project.completion.verificationState;
+  return verificationReceipt(project.completion.verificationState);
+}
+
+export function verificationReceipt(state: ProjectCheckpointV3['completion']['verificationState']): string | undefined {
   if (state?.lastResult?.status !== 'passed' && !state?.commandProgress?.some(p => p.status === 'passed')
       && state?.verifiedMutationVersion == null) return;
   return createHash('sha256').update(JSON.stringify([state.lastResult, state.commandProgress,
@@ -160,6 +163,21 @@ async function dependencyEntries(base: string, pkg: string, manifest: string, re
   return found;
 }
 
+// A session can be rooted inside a monorepo or a linked worktree. Look for
+// the marker only. Git commands and file enumeration stay scoped to root.
+async function hasGitAncestor(root: string) {
+  while (path.dirname(root) !== root) {
+    root = path.dirname(root);
+    try {
+      await fs.lstat(path.join(root,'.git'));
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return false;
+}
+
 async function gitIdentity(root:string, deadline:number) {
   const env = {...process.env, GIT_TERMINAL_PROMPT:'0', GIT_OPTIONAL_LOCKS:'0'};
   for (const key of ['GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR']) delete (env as NodeJS.ProcessEnv)[key];
@@ -168,7 +186,7 @@ async function gitIdentity(root:string, deadline:number) {
     windowsHide:true, encoding:'buffer', maxBuffer:8*1024*1024,
   })).stdout;
   const [head,index,visible] = await Promise.all([
-    read(['status','--porcelain=v2','--branch','--untracked-files=no','-z']),
+    read(['status','--porcelain=v2','--branch','--untracked-files=no','-z','--','.']),
     read(['ls-files','--stage','-z','--','.']),
     read(['ls-files','--cached','--others','--exclude-standard','-z','--','.']),
   ]);
@@ -209,8 +227,13 @@ export async function scanInputs(root: string, checkpoint?:string, report?: (met
   const packageLists = new Set<string>();
   const shims: string[] = [];
   const stateFiles = new Set<string>();
+  let sessionLogs: string | undefined;
   if (typeof checkpoint === 'string' && checkpoint.endsWith('.checkpoint.json')) {
     const prefix = checkpoint.slice(0,-'.checkpoint.json'.length);
+    const session = path.basename(prefix).replace(/[^A-Za-z0-9._-]/g, '_').slice(0,80);
+    if (session && session !== '.' && session !== '..') {
+      sessionLogs = path.join(path.dirname(prefix), 'tool-output', session);
+    }
     for (const suffix of ['','.previous','.lock','.replace','.replace.json','.legacy.backup.json']) stateFiles.add(checkpoint+suffix);
     for (const suffix of ['.checkpoint-index.json','.telemetry.jsonl','.structured.json']) stateFiles.add(prefix+suffix);
   }
@@ -218,7 +241,7 @@ export async function scanInputs(root: string, checkpoint?:string, report?: (met
     const base = await fs.realpath(root);
     const atRoot = await fs.readdir(base, {withFileTypes:true});
     let visible: Set<string> | undefined;
-    if (atRoot.some(item => item.name === '.git')) {
+    if (atRoot.some(item => item.name === '.git') || await hasGitAncestor(base)) {
       try {
         const state = await gitIdentity(base, deadline);
         hash.update(state.revision);
@@ -247,6 +270,9 @@ export async function scanInputs(root: string, checkpoint?:string, report?: (met
           if (item.name === '.git') continue;
           const file = path.join(dir,item.name);
           if (stateFiles.has(file)) continue;
+          // A failed inspection can spill its diagnostic output between a pass
+          // and the final answer. Limit this exclusion to the active session.
+          if (dir === sessionLogs && item.isFile() && /^[A-Za-z0-9._-]{1,80}\.log$/.test(item.name)) continue;
           const dependency = installed.has(dir);
           const modules = item.name === 'node_modules' && !packagedOutput(file.split(path.sep).join('/') + '/');
           if (item.isDirectory()) {

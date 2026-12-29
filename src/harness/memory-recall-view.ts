@@ -1,15 +1,10 @@
-import { readFile } from 'node:fs/promises';
+import { lstat, readFile } from 'node:fs/promises';
+import { logicalMemoryMtime } from '../memory/file-memory/memory-revision.js';
 import type { MemoryHeader } from '../memory/file-memory/types.js';
 import type { FactEntry } from '../memory/file-memory/memory-fact-index.js';
 import { memoryAge, getMemoryDecayStatus } from '../memory/file-memory/memory-age.js';
 import { tokenize } from '../memory/file-memory/memory-tokenizer.js';
 import { extractBodyFromMarkdown } from '../memory/file-memory/memory-parser.js';
-import {
-  STALE_THRESHOLD_DAYS,
-  EXPIRED_THRESHOLD_DAYS,
-  HIGH_CONFIDENCE_THRESHOLD,
-  HIGH_CONFIDENCE_DECAY_MULTIPLIER,
-} from '../memory/file-memory/memory-config.js';
 import { estimateMessageTokens } from '../llm/token-estimator.js';
 import { buildCoNMemoryPrompt, type StructuredMemoryItem } from './memory-prompt-budget.js';
 
@@ -56,20 +51,6 @@ export function filterMemoriesForExecutionIntent(query: string, memories: Memory
   return filtered;
 }
 
-/**
- * 简化版衰减状态计算（用于 fact 粒度，只有 mtimeMs 和 confidence）。
- */
-function getMemoryDecayStatusFromMs(
-  mtimeMs: number,
-  confidence: number,
-): 'fresh' | 'stale' | 'expired' {
-  const daysSinceActive = Math.max(0, Math.floor((Date.now() - mtimeMs) / 86_400_000));
-  const multiplier = confidence >= HIGH_CONFIDENCE_THRESHOLD ? HIGH_CONFIDENCE_DECAY_MULTIPLIER : 1;
-  if (daysSinceActive >= EXPIRED_THRESHOLD_DAYS * multiplier) return 'expired';
-  if (daysSinceActive >= STALE_THRESHOLD_DAYS * multiplier) return 'stale';
-  return 'fresh';
-}
-
 /** Budget the rendered prompt, including metadata. Only file excerpts may be shortened. */
 export function fitMemoryPrompt(items: StructuredMemoryItem[], method: string, budget: number) {
   const accepted: StructuredMemoryItem[] = [];
@@ -111,18 +92,44 @@ export function fitMemoryPrompt(items: StructuredMemoryItem[], method: string, b
   return { prompt, sources: new Set(accepted.map(item => item.filename)) };
 }
 
+// Recheck only selected files. A counter flush can change the physical mtime
+// while leaving the logical revision (including body and rules) intact.
+async function currentSource(mem: MemoryHeader, body: boolean): Promise<string | undefined> {
+  try {
+    if (mem.fileMtimeMs === undefined) return body ? await readFile(mem.filePath, 'utf8') : '';
+    const before = await lstat(mem.filePath);
+    if (!before.isFile()) return;
+    if (!body && before.mtimeMs === mem.fileMtimeMs) return '';
+    const raw = await readFile(mem.filePath, 'utf8');
+    const after = await lstat(mem.filePath);
+    if (!after.isFile() || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs ||
+        before.size !== after.size || logicalMemoryMtime(raw, after.mtimeMs) !== mem.mtimeMs) return;
+    return raw;
+  } catch {
+    if (mem.fileMtimeMs === undefined) return mem.contentPreview ?? '';
+  }
+}
+
+export async function currentMemoryNames(rows: MemoryHeader[]) {
+  const valid = await Promise.all(rows.map(row => currentSource(row, false)));
+  return new Set(rows.filter((_, i) => valid[i] !== undefined).map(row => row.filename));
+}
+
 /** Prefer facts, falling back to file excerpts for selected sources without facts. */
 export async function buildStructuredMemoryItems(
   memories: MemoryHeader[],
   facts: FactEntry[],
 ): Promise<StructuredMemoryItem[]> {
   // Apply file-level filtering and dedup to the corresponding facts, too.
-  const selected = new Map(memories.map(m => [m.filename, m.mtimeMs]));
-  const eligible = facts.filter(f => selected.has(f.sourceFile) && selected.get(f.sourceFile) === f.mtimeMs && f.factText.trim());
+  const selected = new Map(memories.map(m => [m.filename, m]));
+  const eligible = facts.filter(f => selected.has(f.sourceFile) && selected.get(f.sourceFile)?.mtimeMs === f.mtimeMs && f.factText.trim());
   if (eligible.length > 0) {
     const covered = new Set(eligible.map(f => f.sourceFile));
-    const fallback = await buildFileGranularityItems(memories.filter(m => !covered.has(m.filename)));
-    const ranked = eligible.map(fact => {
+    const [valid, fallback] = await Promise.all([
+      currentMemoryNames(memories.filter(m => covered.has(m.filename))),
+      buildFileGranularityItems(memories.filter(m => !covered.has(m.filename))),
+    ]);
+    const ranked = eligible.filter(fact => valid.has(fact.sourceFile)).map(fact => {
       const type = fact.type || 'unknown';
       return {
         fact: fact.factText,
@@ -131,7 +138,7 @@ export async function buildStructuredMemoryItems(
         type,
         description: '',
         age: memoryAge(fact.mtimeMs),
-        freshness: getMemoryDecayStatusFromMs(fact.mtimeMs, fact.confidence),
+        freshness: getMemoryDecayStatus(selected.get(fact.sourceFile)!),
         confidence: fact.confidence,
         recallCount: 0,
         tags: fact.tags.length > 0 ? fact.tags : undefined,
@@ -156,21 +163,17 @@ async function buildFileGranularityItems(
   // 并行读取所有文件
   const readResults = await Promise.all(
     memories.map(async (mem) => {
-      let content = mem.contentPreview || '';
-      try {
-        const raw = await readFile(mem.filePath, 'utf-8');
-        content = extractBodyFromMarkdown(raw);
-        if (content.length > MAX_CONTENT_CHARS) {
-          content = content.substring(0, MAX_CONTENT_CHARS) + '...[truncated]';
-        }
-      } catch {
-        // 读取失败时使用 contentPreview 回退
+      const raw = await currentSource(mem, true);
+      if (raw === undefined) return;
+      let content = extractBodyFromMarkdown(raw);
+      if (content.length > MAX_CONTENT_CHARS) {
+        content = content.slice(0, MAX_CONTENT_CHARS).replace(/[\uD800-\uDBFF]$/, '') + '...[truncated]';
       }
       return { mem, content };
     }),
   );
 
-  return readResults.map(({ mem, content }) => {
+  return readResults.filter(row => row !== undefined).map(({ mem, content }) => {
     const decayStatus = getMemoryDecayStatus(mem);
     const type = mem.type || 'unknown';
     return {

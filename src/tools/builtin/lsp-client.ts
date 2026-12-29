@@ -4,6 +4,7 @@ import { promises as fs, accessSync, constants, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { CodeQuery, CodeResponse } from './code-intelligence.js';
+import { symbolSearch } from './symbol-search.js';
 
 const languages: Record<string, string> = {
   py: 'python', pyi: 'python', go: 'go', rs: 'rust', java: 'java', kt: 'kotlin',
@@ -61,13 +62,47 @@ export function supportsCodeQuery(file: string): boolean {
 interface Point { line: number; character: number }
 interface Entry {
   name?: string; message?: string; code?: string | number; uri?: string; targetUri?: string;
+  containerName?: string;
   range?: { start: Point }; selectionRange?: { start: Point }; targetSelectionRange?: { start: Point };
   location?: Entry; children?: Entry[];
+}
+
+/** Resolve an exact declaration in the already-open document and use its
+ * selectionRange for navigation. Never guess between overloads or files. */
+function symbolPosition(outline: Entry[], file: string, query: string, lines: string[]): Point {
+  const matches = new Map<string, Point>();
+  const wanted = query.replaceAll('::','.');
+  const pending = outline.map(item => ({item,parent:''}));
+  while (pending.length) {
+    const {item,parent} = pending.pop()!;
+    const entry = item.location ?? item;
+    if (entry.uri) {
+      try { if (path.relative(file, fileURLToPath(entry.uri))) continue; }
+      catch { continue; }
+    }
+    const qualified = [item.containerName || parent,item.name].filter(Boolean).join('.');
+    for (const child of item.children ?? []) pending.push({item:child,parent:qualified});
+    if (qualified !== wanted && item.name !== wanted) continue;
+    const point = (entry.selectionRange ?? entry.range)?.start;
+    if (!point || !Number.isInteger(point.line) || !Number.isInteger(point.character)) continue;
+    const line = lines[point.line];
+    if (!line || point.character < 0 || point.character >= line.length) continue;
+    // Flat SymbolInformation can point to the whole statement. Prefer the
+    // identifier on that line rather than querying the declaration keyword.
+    if (!entry.selectionRange && item.name) {
+      const character = line.indexOf(item.name,point.character);
+      if (character < 0) continue;
+      matches.set(point.line + ':' + character,{line:point.line,character});
+    } else matches.set(point.line + ':' + point.character,point);
+  }
+  if (matches.size !== 1) throw new Error('Expected one exact document symbol. Qualify the name or provide line and column.');
+  return [...matches.values()][0];
 }
 
 function format(root: string, uri: string, request: CodeQuery, entries: Entry[], language: string): CodeResponse {
   const rows: string[] = [];
   const locations: CodeResponse['locations'] = [];
+  const seen = new Set<string>();
   const limit = Math.min(100, Math.max(1, Number(request.limit) || 40));
   let total = 0;
   const add = (item: Entry) => {
@@ -78,6 +113,11 @@ function format(root: string, uri: string, request: CodeQuery, entries: Entry[],
     if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel) || /(^|[\\/])(?:node_modules|\.git)[\\/]/.test(rel)) return;
     const start = (at.selectionRange || at.targetSelectionRange || at.range)?.start;
     const label = item.message ?? item.name ?? '';
+    if (start && !item.children?.length) {
+      const key = JSON.stringify([rel,start.line,start.character,item.code,label]);
+      if (seen.has(key)) return;
+      seen.add(key);
+    }
     if (start && total < limit) locations.push({
       path: rel.split(path.sep).join('/'), line: start.line + 1, column: start.character + 1, label: label.slice(0, 140),
     });
@@ -100,7 +140,9 @@ export async function inspectWithLsp(root: string, file: string, request: CodeQu
   const { language, cmd } = server;
   const text = await fs.readFile(file, 'utf8');
   const position = { line: Number(request.line) - 1, character: Number(request.column) - 1 };
-  if (request.action !== 'diagnostics' && request.action !== 'symbols') {
+  const byName = request.action !== 'diagnostics' && request.action !== 'symbols' &&
+    request.line == null && request.column == null && request.query?.trim();
+  if (!byName && request.action !== 'diagnostics' && request.action !== 'symbols') {
     const line = text.split(/\r?\n/)[position.line];
     if (!line || !Number.isInteger(position.character) || position.character < 0 || position.character >= line.length) {
       throw new Error('Use a valid 1-based line and column on the target identifier.');
@@ -147,13 +189,17 @@ export async function inspectWithLsp(root: string, file: string, request: CodeQu
     } }>('initialize', {
       processId: process.pid, rootUri, workspaceFolders,
       capabilities: { workspace: { workspaceFolders: true, configuration: true }, general: { positionEncodings: ['utf-16'] },
-        textDocument:{callHierarchy:{dynamicRegistration:false}} },
+        textDocument:{callHierarchy:{dynamicRegistration:false},documentSymbol:{hierarchicalDocumentSymbolSupport:true}} },
     });
     await connection.sendNotification('initialized', {});
     await connection.sendNotification('workspace/didChangeConfiguration', { settings: {} });
     await connection.sendNotification('textDocument/didOpen', { textDocument: { uri, languageId: language, version: 1, text } });
     const textDocument = { uri };
     const action = request.action;
+    if (byName) {
+      const outline = await connection.sendRequest<Entry[] | null>('textDocument/documentSymbol',{textDocument});
+      Object.assign(position,symbolPosition(outline ?? [], file, byName, text.split(/\r?\n/)));
+    }
     if (action === 'diagnostics') {
       const items = init.capabilities.diagnosticProvider
         ? (await connection.sendRequest<{ items: Entry[] }>('textDocument/diagnostic', { textDocument })).items
@@ -181,8 +227,13 @@ export async function inspectWithLsp(root: string, file: string, request: CodeQu
       const locations=await connection.sendRequest<Entry[]|null>('textDocument/references',
         {textDocument,position,context:{includeDeclaration:true}});
       const counts=new Map<string,{first:Entry;count:number}>();
+      const references = new Set<string>();
       for(const point of locations??[]){
         if(!point.uri)continue;
+        const start = point.range?.start;
+        const key = JSON.stringify([point.uri,start?.line,start?.character]);
+        if (start && references.has(key)) continue;
+        references.add(key);
         const group=counts.get(point.uri)??{first:point,count:0};
         group.count++;
         counts.set(point.uri,group);
@@ -192,10 +243,15 @@ export async function inspectWithLsp(root: string, file: string, request: CodeQu
     }
     if (action === 'symbols' && request.query) {
       const caps = init.capabilities;
+      const {member,container,needle,score} = symbolSearch(request.query);
+      const rank = (s:Entry) => score(s.name ?? '',(s.location?.uri ?? s.uri ?? uri) === uri);
+      const sort = (entries:Entry[]) => entries.sort((a,b)=>rank(b)-rank(a));
       if (caps.workspaceSymbolProvider || !caps.documentSymbolProvider) {
         try {
-          const symbols = await connection.sendRequest<Entry[] | null>('workspace/symbol', {query: request.query});
-          return format(root, uri, request, symbols ?? [], language);
+          const symbols = await connection.sendRequest<Entry[] | null>('workspace/symbol', {query:member});
+          const hits = (symbols ?? []).filter(s => !container || s.containerName === container);
+          const result = format(root,uri,request,sort(hits),language);
+          if (result.total || !caps.documentSymbolProvider) return result;
         } catch (err) {
           if ((err as {code?:number}).code !== -32601) throw err;
         }
@@ -203,15 +259,17 @@ export async function inspectWithLsp(root: string, file: string, request: CodeQu
       // DocumentSymbol is a tree. Keep matching children of unmatched parents
       // and count only matches before applying the caller's result limit.
       const outline = await connection.sendRequest<Entry[] | null>('textDocument/documentSymbol', {textDocument});
-      const needle = request.query.trim().toLowerCase();
       const matches: Entry[] = [];
-      const pending = [...(outline ?? [])].reverse();
+      const pending = (outline ?? []).map(item=>({item,parent:''})).reverse();
       while (pending.length) {
-        const {children, ...symbol} = pending.pop()!;
-        if (symbol.name?.toLowerCase().includes(needle)) matches.push(symbol);
-        if (children) for (let i=children.length-1;i>=0;i--) pending.push(children[i]);
+        const {item,parent} = pending.pop()!;
+        const {children, ...symbol} = item;
+        const owner = symbol.containerName || parent;
+        if ((!container || owner === container) && symbol.name?.toLowerCase().includes(needle)) matches.push(symbol);
+        const qualified = [owner,symbol.name].filter(Boolean).join('.');
+        if (children) for (let i=children.length-1;i>=0;i--) pending.push({item:children[i],parent:qualified});
       }
-      return format(root, uri, request, matches, language + ' · document only');
+      return format(root, uri, request, sort(matches), language + ' · document only');
     }
     const method = action === 'symbols' ? 'textDocument/documentSymbol'
       : 'textDocument/' + (action === 'implementations' ? 'implementation' : action);

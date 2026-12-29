@@ -35,7 +35,8 @@ export class AgentReports {
     return task;
   }
 
-  restore(workspace: string, live: (id: string) => boolean, accept: (meta: AgentMetaRecord, pending: boolean) => void) {
+  restore(workspace: string, live: (id: string) => boolean, accept: (meta: AgentMetaRecord, pending: boolean) => void,
+    recoverForeground = false) {
     const root = path.resolve(workspace);
     this.root = root;
     return this.enqueue(async () => {
@@ -44,9 +45,18 @@ export class AgentReports {
       for (const meta of records) {
         if (root !== this.root) return;
         const running = meta.status === 'running' || meta.status === 'queued';
-        if ((!meta.background && !meta.interrupted && !running) || !meta.parentToolCallId
+        if (!meta.parentToolCallId
           || typeof meta.workspaceRoot !== 'string' || !meta.workspaceRoot || !this.matches(meta.workspaceRoot)
           || live(meta.agentId)) continue;
+        if (!meta.background && !meta.interrupted && !running) {
+          // Crash between a worker saving its receipt and the parent saving its
+          // tool round. Make prior results inspectable, never redeliver edits.
+          if (recoverForeground) {
+            this.register(meta.agentId,meta.workspaceRoot);
+            accept(meta,false);
+          }
+          continue;
+        }
         if (running) {
           if (!agentOwnerExited(meta)) continue;
           meta.status = 'cancelled';
@@ -84,10 +94,11 @@ export class AgentReports {
       output !== undefined && this.matches(workspaceRoot) ? [{ agentId, toolCallId, output }] : []);
   }
 
-  nextBatch() {
+  nextBatch(delivered?: ReadonlySet<string>) {
     const batch: DrainedBackgroundResult[] = [];
     let remaining = 24000;
     for (const item of this.pending()) {
+      if (delivered?.has(item.agentId)) continue;
       if (batch.length && (item.output.length > remaining || batch.length >= 6)) break;
       batch.push(item);
       remaining -= item.output.length;

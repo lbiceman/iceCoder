@@ -7,6 +7,38 @@ import path from 'node:path';
 import os from 'node:os';
 
 describe('会话消息交付', () => {
+  it('reconciles a large message without uploading it twice or losing the in-memory draft', () => {
+    const box = new ChatOutbox();
+    box.subscribe('room','server');
+    const original = {type:'message' as const,content:'caption',images:['x'.repeat(500000)]};
+    box.enqueue('room',original);
+    const sent = box.nextPacket(true)!;
+    expect(sent.type).toBe('message');
+    box.retry(sent.deliveryId);
+    const check = box.nextPacket(true)!;
+    expect(check.type).toBe('delivery_check');
+    expect(JSON.stringify(check).length).toBeLessThan(200);
+    box.acknowledge({...check,state:'uncertain'});
+    expect(box.nextPacket(true)).toBeUndefined();
+    expect(box.takeUncertain('room')).toMatchObject(original);
+  });
+
+  it('reserves IDs across sessions when escaping text exhausts the persistence limit', () => {
+    let saved = '';
+    const storage = {getItem:()=>saved,setItem:(_:string,v:string)=>{saved=v;},removeItem:()=>{saved='';}};
+    const q = new ChatOutbox(64,storage);
+    for (const session of ['a','b','c']) {
+      q.subscribe(session,'boot');
+      q.enqueue(session,{type:'message',content:session==='a'?'\n'.repeat(90000):'x'.repeat(130900)});
+      q.next();
+    }
+    expect(saved.length).toBeLessThanOrEqual(128*1024);
+    const restored = new ChatOutbox(64,storage);
+    for (const session of ['a','b','c']) {
+      restored.subscribe(session,'boot');
+      expect(restored.nextPacket(true)).toMatchObject({sessionId:session,type:'delivery_check'});
+    }
+  });
   it('重启后只核对编号，查不到回执保留原文且不再自动发出', () => {
     const box = new ChatOutbox();
     box.enqueue('a',{type:'message',content:'保留原文'});
@@ -45,6 +77,55 @@ describe('会话消息交付', () => {
     } finally {
       await fs.rm(root,{recursive:true,force:true,maxRetries:3});
     }
+  });
+  it('falls back to IDs on quota pressure and lets the user recheck without resending',()=>{
+    let record = '';
+    const tab = {getItem:()=>record,setItem:(_key:string,value:string)=>{
+      if (value.length>512) throw Error('quota');
+      record=value;
+    },removeItem:()=>{record='';}};
+    const outbox = new ChatOutbox(4,tab);
+    outbox.subscribe('a','boot');
+    outbox.enqueue('a',{type:'message',content:'private'.repeat(200)});
+    const sent = outbox.next()!;
+    expect(record).toContain(sent.deliveryId);
+    expect(record).not.toContain('private');
+    const restored = new ChatOutbox(4,tab);
+    restored.subscribe('a','new');
+    const probe = restored.nextPacket(true)!;
+    expect(probe.type).toBe('delivery_check');
+    expect(restored.recheck('a')).toBe(false);
+    restored.acknowledge({...probe,state:'uncertain'});
+    expect(restored.nextPacket(true)).toBeUndefined();
+    expect(restored.recheck('b')).toBe(false);
+    expect(restored.recheck('a')).toBe(true);
+    expect(restored.nextPacket(false)).toBeUndefined();
+    expect(restored.nextPacket(true)).toEqual(probe);
+    restored.acknowledge({...probe,state:'accepted'});
+    expect(restored.recheck('a')).toBe(false);
+    expect(record).toBe('');
+  });
+
+  it.each(['accepted','uncertain'] as const)('recovers attachment receipts without retaining or replaying payloads (%s)', state => {
+    let record = '';
+    const tab = {getItem:()=>record,setItem:(_key:string,value:string)=>{record=value;},removeItem:()=>{record='';}};
+    const live = new ChatOutbox(2,tab);
+    live.subscribe('room','boot');
+    live.enqueue('room',{type:'message',content:'private caption',images:['private bytes'],referencePaths:['private path']});
+    const sent = live.next()!;
+    expect(record).not.toContain('private');
+    const restored = new ChatOutbox(2,tab);
+    restored.subscribe('room','newBoot');
+    expect(restored.nextPacket(true)).toEqual({type:'delivery_check',sessionId:'room',
+      serverId:'boot',deliveryId:sent.deliveryId});
+    expect(restored.acknowledge({sessionId:'room',deliveryId:sent.deliveryId,state})).toBe(true);
+    expect(restored.nextPacket(true)).toBeUndefined();
+    expect(restored.takeUncertain('room')).toBeUndefined();
+    if (state === 'uncertain') {
+      expect(restored.snapshot('room')).toMatchObject({uncertain:true,receiptOnly:true});
+      restored.takeUncertain('room',true);
+    }
+    expect(record).toBe('');
   });
   it('刷新仅恢复本标签页待核对的纯文字，保留会话边界，确认后清除', () => {
     let record = '';

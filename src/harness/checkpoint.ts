@@ -1,4 +1,5 @@
-import { bindContinuity, sameWorkspace } from './checkpoint-continuity.js';
+import { bindContinuity, continuityOf, sameWorkspace } from './checkpoint-continuity.js';
+import { inputDigest, verificationReceipt } from './verified-inputs.js';
 import type { UnifiedMessage, ToolCall } from '../llm/types.js';
 import type { LoopState, StopReason } from './types.js';
 import type { TaskStateSnapshot, RepoContextSnapshot } from '../types/runtime-snapshot.js';
@@ -88,6 +89,17 @@ export class TaskCheckpointManager {
 
   async loadProject(): Promise<ProjectCheckpointV3 | null> {
     return this.store.load();
+  }
+
+  /** A user or another process may edit the workspace while the model is
+   * drafting its answer. Reuse the saved scan, never rebase a prior pass. */
+  async matchesVerification(state: VerificationRuntimeState): Promise<boolean> {
+    if (!this.workspaceRoot) return false;
+    const saved = await this.store.load();
+    if (!saved || saved.extensions.recoveredPrevious || !sameWorkspace(saved,this.workspaceRoot)) return false;
+    const baseline = continuityOf(saved)?.inputs;
+    if (!baseline?.digest || baseline.receipt !== verificationReceipt(state)) return false;
+    return await inputDigest(this.workspaceRoot,baseline.checkpoint) === baseline.digest;
   }
 
   toActiveCheckpoint(project: ProjectCheckpointV3): TaskCheckpoint | null {

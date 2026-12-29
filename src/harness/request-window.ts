@@ -5,19 +5,21 @@ import { buildMessagesForLlm } from './harness-api-messages.js';
 import { userRequestText } from './harness-message-utils.js';
 import { taskConstraints } from './task-constraints.js';
 import { fitMemoryPrompt } from './memory-recall-view.js';
-import { parseMemoryPrompt } from './memory-prompt-budget.js';
-import { isMemoryPrompt } from './memory-prompt-budget.js';
+import { isMemoryPrompt, parseMemoryPrompt } from './memory-prompt-budget.js';
 
 interface WindowInput {
   messages: UnifiedMessage[];
   tools: ToolDefinition[];
   blocks: string[];
   sessionContext?: string | null;
+  turnContext?: string | null;
   recall?: string;
   asksMemory?: boolean;
   window: number;
   output: number;
   calibration: number;
+  /** Remaining per-run input + output, independent of the model window. */
+  remaining?: number;
 }
 
 const REDUCED_HISTORY = '[System] Earlier history was omitted to fit this request. Verify missing details before acting.';
@@ -73,10 +75,12 @@ function reduceHistory(messages: UnifiedMessage[], excess: number, window: numbe
 /** Keep a useful output allowance under pressure. Count the final, normalized wire view. */
 export function fitRequestWindow(input: WindowInput) {
   const { messages, tools, blocks, window, calibration } = input;
+  const remaining = Math.max(0, Math.floor(input.remaining ?? Infinity));
   const maxOutput = Math.max(1, Math.floor(input.output));
   const floor = Math.min(maxOutput, Math.max(1, Math.min(2048, Math.ceil(window * 0.09))));
-  const view = (history: UnifiedMessage[]) => buildMessagesForLlm(history, {
+  const view = (history: UnifiedMessage[], recall?: string) => buildMessagesForLlm(history, {
     blocks, sessionContext: input.sessionContext,
+    turnContext: [input.turnContext, recall].filter(Boolean).join('\n\n'),
   });
   const toolCost = estimateToolsTokens(tools);
   const calibrationRatio = Math.max(1, calibration);
@@ -106,14 +110,15 @@ export function fitRequestWindow(input: WindowInput) {
     ? estimateMessagesTokens(normalized) + toolCost : check.estimatedTokens;
   let sentMemory = '';
   if (recall) {
-    const remaining = available - estimated - 8;
+    // A discretionary injection must not crowd out the reply at the end
+    // of a metered run. Do not shrink the canonical history for cost limits.
+    const recallSpace = Math.min(available, Math.floor((remaining - Math.min(floor, 512)) / calibrationRatio))
+      - estimated - 8;
     const parsed = parseMemoryPrompt(recall);
-    if (parsed && remaining > 0) {
-      const candidate = fitMemoryPrompt(parsed.items, parsed.method, remaining).prompt;
+    if (parsed && recallSpace > 0) {
+      const candidate = fitMemoryPrompt(parsed.items, parsed.method, recallSpace).prompt;
       if (candidate) {
-        const projected = buildMessagesForLlm(history, {
-          blocks: [candidate, ...blocks], sessionContext: input.sessionContext,
-        });
+        const projected = view(history, candidate);
         const cost = estimateMessagesTokens(projected) + toolCost;
         if (cost <= available) {
           normalized = projected;
@@ -124,8 +129,9 @@ export function fitRequestWindow(input: WindowInput) {
     }
   }
   const totalTokens = Math.ceil(estimated * check.calibration);
-  const maxTokens = Math.max(floor, Math.min(maxOutput, window - totalTokens));
-  const limitTokens = window - maxTokens;
+  const windowOutput = Math.max(floor, Math.min(maxOutput, window - totalTokens));
+  const maxTokens = Math.min(windowOutput, Math.max(0, remaining - totalTokens));
+  const limitTokens = window - windowOutput;
   return {
     normalized, maxTokens, removed, sentMemory, toolCost,
     budget: { ...check, estimatedTokens: estimated, totalTokens, limitTokens,

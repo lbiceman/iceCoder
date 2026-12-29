@@ -9,6 +9,10 @@ import { realpathSync, statSync } from 'node:fs';
 import { parentPort, workerData } from 'node:worker_threads';
 import type { CodeQuery, CodeLocation } from './code-intelligence.js';
 
+// Node's native TypeScript worker does not rewrite relative .js imports.
+const {symbolSearch}: typeof import('./symbol-search.js') =
+  await import(import.meta.url.endsWith('.ts') ? './symbol-search.ts' : './symbol-search.js');
+
 const root: string = workerData.root;
 const host = ts.sys;
 const inside = (file: string) => {
@@ -129,11 +133,12 @@ function query(request: CodeQuery) {
   function findSymbols(name: string, exact: boolean) {
     // TypeScript's fuzzy matcher may discard qualified names even when the
     // returned item has the exact container. Match that field ourselves.
-    const dot = name.lastIndexOf('.');
-    const container = name.slice(0, dot);
-    const member = name.slice(dot + 1);
-    return service.getNavigateToItems(member, undefined, exact && file ? file : undefined, true, true)
-      .filter(hit => (dot < 0 || hit.containerName === container) && (!exact || hit.name === member));
+    const {container,member,score} = symbolSearch(name);
+    const hits = service.getNavigateToItems(member, undefined, exact && file ? file : undefined, true, true)
+      .filter(hit => (!container || hit.containerName === container) && (!exact || hit.name === member));
+    if (exact) return hits;
+    return hits.map(hit => ({hit, rank:score(hit.name,!!file && path.relative(file,hit.fileName)==='')}))
+      .sort((a,b)=>b.rank-a.rank).map(row=>row.hit);
   }
   const location = (name: string, start: number, label?: string, primary = true) => {
     const src = program.getSourceFile(name);

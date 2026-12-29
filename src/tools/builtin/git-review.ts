@@ -15,14 +15,25 @@ export { GitWorkspaceError } from './git-review-errors.js';
 import { GitWorkspaceError, gitErrorMessage, type GitLocale } from './git-review-errors.js';
 import { git, digest, changed, requireRoot } from './git-review-runner.js';
 
-/** Read only the summary for the welcome page. Avoid building patches and index hashes. */
-export async function reviewOverview(root: string) {
+/** One porcelain snapshot for the home page and delivery polling. Keep
+ * full staged diffs and index hashes on the review/edit path only. */
+export async function deliveryStatus(root: string) {
   await requireRoot(root);
-  const [branch, changes] = await Promise.all([
-    git(root, ['branch', '--show-current']),
-    git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '-uall']),
-  ]);
-  return { branch: branch.trim() || 'HEAD', changed: changes.split('\0').filter(Boolean).length };
+  const raw = await git(root, ['--no-optional-locks','status','--porcelain=v2','-z',
+    '--branch','--no-ahead-behind','--no-renames','-uall']);
+  let head = '', branch = '', changed = 0;
+  for (const row of raw.split('\0')) {
+    if (row.startsWith('# branch.oid ')) head = row.slice(13);
+    else if (row.startsWith('# branch.head ')) branch = row.slice(14);
+    else if (row && !row.startsWith('# ')) changed++;
+  }
+  return {branch: !branch || branch === '(detached)' ? 'HEAD' : branch,
+    head: head === '(initial)' ? '' : head, changed, revision:digest(raw)};
+}
+
+export async function reviewOverview(root: string) {
+  const {branch,changed} = await deliveryStatus(root);
+  return {branch,changed};
 }
 
 export async function reviewStatus(root: string) {

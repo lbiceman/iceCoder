@@ -1,0 +1,9 @@
+{
+  "name": "icecoder-mcp-semantic",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@huggingface/tokenizers": "0.3.0",
+    "onnxruntime-node": "1.22.0"
+  }
+}

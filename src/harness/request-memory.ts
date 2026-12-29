@@ -1,9 +1,9 @@
-import { getMemoryDecayStatus } from '../memory/file-memory/memory-age.js';
+import { getMemoryDecayStatus, retirementReason } from '../memory/file-memory/memory-age.js';
 import type { MemoryHeader } from '../memory/file-memory/types.js';
 import { updateRecallMetadata } from '../memory/file-memory/memory-recall.js';
 import type { UnifiedMessage } from '../llm/types.js';
 import { isMemoryPrompt, parseMemoryPrompt, memoryPromptBudget } from './memory-prompt-budget.js';
-import { buildStructuredMemoryItems, fitMemoryPrompt } from './memory-recall-view.js';
+import { buildStructuredMemoryItems, currentMemoryNames, fitMemoryPrompt } from './memory-recall-view.js';
 import type { HarnessStepEvent } from './types.js';
 import { relatedTopics, topicScore } from '../memory/file-memory/memory-topic.js';
 import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
@@ -32,7 +32,7 @@ export async function projectMemory(
     row.tags?.some(tag => topics.has(tag.replace(/^[^:]+:/,'').toLowerCase()));
   const items = (match?.items ?? []).filter(item => {
     const row = current.get(item.filename);
-    if (!row || row.mtimeMs !== item.mtimeMs) return false;
+    if (!row || row.mtimeMs !== item.mtimeMs || retirementReason(row)) return false;
     // Semantic selections have already passed the contextual relevance gate.
     return !match?.method.includes('pre-LLM') || relevant(row);
   });
@@ -49,9 +49,21 @@ export async function projectMemory(
       .map(row => ({row, score:topicScore(topics,row)})).sort((a,b)=>b.score-a.score)[0];
     if (best && best.score >= 3) explicit.push(best.row);
   }
-  const pinned = await buildStructuredMemoryItems(explicit, []);
+  const [valid, pinned] = await Promise.all([
+    currentMemoryNames([...matched].map(name => current.get(name)!)),
+    buildStructuredMemoryItems(explicit, []),
+  ]);
   const method = match?.method ?? 'workspace';
-  const { prompt } = fitMemoryPrompt([...items, ...pinned], method, memoryPromptBudget(window));
+  const priority = (filename: string) => {
+    const source = current.get(filename);
+    return Number(source?.level === 'hard_rule' && source.evidenceStrength === 'explicit');
+  };
+  // The UI and recall accounting use the source headers. Do not send a
+  // duplicate explanation of type/confidence or internal counters on every turn.
+  const candidates = [...items.filter(item => valid.has(item.filename)), ...pinned]
+    .sort((a,b) => priority(b.filename) - priority(a.filename))
+    .map(({reason,recallCount,...item}) => item);
+  const { prompt } = fitMemoryPrompt(candidates, method, memoryPromptBudget(window));
   const result: RequestMemory = { query, prompt };
   if (!prompt) {
     record?.([]);
@@ -59,8 +71,9 @@ export async function projectMemory(
   }
   result.confirm = accepted => {
     const selected = parseMemoryPrompt(accepted)?.items ?? [];
-    const names = new Set(selected.map(item => item.filename));
-    const sources = rows.filter(row => names.has(row.filename));
+    const names = new Set(selected.filter(item => current.get(item.filename)?.mtimeMs === item.mtimeMs)
+      .map(item => item.filename));
+    const sources = rows.filter(row => names.has(row.filename) && !retirementReason(row));
     record?.(sources);
     if (!sources.length) {
       onStep?.({type: 'memory_event', memoryKind: 'recall_skipped', memoryDetail: '本次请求空间不足，已省略召回记忆'});

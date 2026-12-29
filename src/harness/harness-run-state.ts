@@ -121,6 +121,11 @@ export interface HarnessRunState {
   /** Unconfirmed effects from a previous process, distinct from the current tool batch. */
   interruptedEffects?: string[];
   interruptedTargets?: string[];
-  observedAfterInterruption?: boolean;
   deliveryCheckIssued?: boolean;
+  /** Only renew a team delivery reminder after measurable progress. */
+  remindedTeamJobs?: number;
+  /** Bounded, run-local evidence while draining multiple batches of worker results. */
+  priorWorkerReports?: string;
+  /** Failed disk acknowledgements remain pending for the next run only. */
+  deliveredWorkers?: Set<string>;
 }

@@ -6,7 +6,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { appendToolDelta, finishToolStream, type ToolFragment } from './stream-tool-calls.js';
+import { appendToolDelta, finishToolStream, incompleteToolStream, type ToolFragment } from './stream-tool-calls.js';
 import OpenAI from 'openai';
 import type {
   ContentBlock,
@@ -418,6 +418,9 @@ export class OpenAIAdapter implements ProviderAdapter {
             watchdog.markActivity();
             const delta = chunk.choices?.[0]?.delta;
             const chunkFinishReason = chunk.choices?.[0]?.finish_reason;
+            // Usage-only trailers are legal, additional tool fragments after
+            // a terminal frame are not. Never dispatch a filtered batch.
+            if (finishReason && delta?.tool_calls?.length) throw incompleteToolStream();
 
             if (delta) {
               // Handle regular content
@@ -442,6 +445,9 @@ export class OpenAIAdapter implements ProviderAdapter {
             }
 
             if (chunkFinishReason) {
+              if (toolCalls.size && !['stop','tool_calls','function_call','length'].includes(chunkFinishReason)) {
+                throw incompleteToolStream();
+              }
               finishReason = this.mapFinishReason(chunkFinishReason);
             }
 
@@ -827,6 +833,8 @@ export class OpenAIAdapter implements ProviderAdapter {
     const messageAny = message as unknown as Record<string, unknown>;
     const reasoningContent = this.extractMessageReasoningContent(messageAny);
 
+    if (message?.tool_calls?.length && choice?.finish_reason &&
+        !['stop','tool_calls','function_call','length'].includes(choice.finish_reason)) throw incompleteToolStream();
     const toolCalls = this.parseToolCalls(message?.tool_calls);
 
     const cacheSlice = extractPromptCacheFromChatUsage(response.usage ?? null);

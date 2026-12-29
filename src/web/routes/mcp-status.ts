@@ -138,7 +138,7 @@ export function createMcpStatusRouter(
   });
 
   // Preview the current configured catalog. This route never activates or executes tools.
-  router.post('/servers/:name/search', (req: Request, res: Response): void => {
+  router.post('/servers/:name/search', async (req: Request, res: Response): Promise<void> => {
     const query = req.body?.query;
     if (typeof query !== 'string' || !query.trim() || query.length > 4096) {
       res.status(400).json({ success: false, error: 'Expected a search query of 1–4096 characters' });
@@ -150,7 +150,7 @@ export function createMcpStatusRouter(
       return;
     }
     const tools = mcpManager.getRegisteredTools().map(t => t.definition);
-    const { ranked } = createMcpSearch(tools)(query.trim(), server);
+    const { ranked } = await createMcpSearch(tools).hybrid(query.trim(), server);
     res.json({ success: true, matches: ranked.map(t => t.name) });
   });
 

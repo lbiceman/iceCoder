@@ -146,6 +146,58 @@ function executorFor(
 }
 
 describe('Harness D-prime stop loop', () => {
+  it.each(['grep','glob','search_skills','read_skill'])('keeps evidence through the executor for repeated %s reads',async name=>{
+    const root = await workspace();
+    const body = 'workspace inspection result\n'.repeat(70);
+    const instance = harness(root,async()=>({success:true,output:body}),undefined,[tool(name)]);
+    const lookup = (id:string)=>calls([{id,name,arguments:{query:'term'}}]);
+    const model = chat([lookup('r1'),lookup('r2'),final('done')]);
+    const result = await instance.run('Check the item twice.',model);
+    const last = vi.mocked(model).mock.calls[2][0].filter(m=>m.role==='tool');
+    expect(last[0].content).toBe(body);
+    expect(last[1].content).toContain('Same successful result');
+    expect(result.messages.filter(m=>m.role==='tool').map(m=>m.content)).toEqual([body,body]);
+  });
+
+  it.each([false,true])('does not let an unrelated write or a read conceal a missing deliverable (repair=%s)',async repair=>{
+    const root = await workspace();
+    await fs.writeFile(path.join(root,'a.txt'),'original');
+    const command = executorFor(root,()=>({success:true,output:'ok'}),[]);
+    const run = harness(root,async (name,args)=>{
+      if (name==='write_file' && args.content==='first attempt') return {success:false,output:'',error:'conflict'};
+      return command(name,args);
+    });
+    const write = (id:string,file:string,content:string)=>calls([{id,name:'write_file',arguments:{path:file,content}}]);
+    const model = chat([
+      write('first','a.txt','first attempt'),write('second','b.txt','saved'),final('b.txt saved, all done'),
+      calls([{id:'read',name:'read_file',arguments:{path:'a.txt'}}]),
+      ...(repair?[write('repair','./a.txt','corrected')]:[]),final('all done'),
+    ]);
+    const result = await run.run('Update a.txt and b.txt.',model);
+    expect(result.completionStatus).toBe(repair?'completed':'failed');
+    expect(await fs.readFile(path.join(root,'a.txt'),'utf8')).toBe(repair?'corrected':'original');
+    expect(await fs.readFile(path.join(root,'b.txt'),'utf8')).toBe('saved');
+    if(!repair)expect(result.content).toMatch(/write failed.*a\.txt/i);
+    expect(model).toHaveBeenCalledTimes(repair?6:5);
+  });
+
+  it.each(['unchanged','changed','explicit'])('rechecks completed command evidence at delivery (%s)',async mode=>{
+    const root = await workspace({packageTest:true});
+    const sessions = await workspace();
+    const commands:string[] = [];
+    const run = harness(root,executorFor(root,()=>({success:true,output:'all green'}),commands),sessions);
+    let turn = 0;
+    const result = await run.run(mode === 'explicit' ? '实现功能。完成条件：必须运行 `npm test`。' : '实现功能',async()=>{
+      if (++turn === 1) return calls([{id:'write',name:'write_file',arguments:{path:'file.ts',content:'const a=1'}}]);
+      if (turn === 2) return calls([{id:'test',name:'run_command',arguments:{command:'npm test'}}]);
+      if (mode !== 'unchanged') await fs.writeFile(path.join(root,'file.ts'),'const a=2');
+      return final('已通过');
+    });
+    expect(commands).toEqual(mode === 'changed' ? ['npm test','npm test'] : ['npm test']);
+    expect(result.completionStatus).toBe(mode === 'explicit' ? 'paused' : 'completed');
+    if (mode === 'explicit') expect(result.content).toContain('未重复执行');
+  });
+
   it('runs a stale runtime-default plan once and returns the original body without another LLM call', async () => {
     const root = await workspace({ packageTest: true });
     const commands: string[] = [];
@@ -249,6 +301,7 @@ describe('Harness D-prime stop loop', () => {
     expect(result.completionStatus).toBe('failed');
     expect(result.completionReason).toBe('verification_failed');
     expect(result.content).toContain('第二次结束提议');
+    expect(result.messages.at(-1)?.content).toBe(result.content);
     expect(result.content).toMatch(/npm test/);
     expect(result.content).toMatch(/exit code 2/i);
     const saved = JSON.parse(await fs.readFile(

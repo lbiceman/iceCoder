@@ -20,6 +20,7 @@ type Reply = { id: number; error?: string; value?: CodeResponse };
 interface Workspace {
   worker: Worker;
   pending: Map<number, (reply: Reply) => void>;
+  queued: Map<string, Set<(reply: Reply) => void>>;
   timer?: NodeJS.Timeout;
 }
 
@@ -50,7 +51,7 @@ function getService(root: string) {
     workerData: { root }, execArgv: dev ? ['--import', 'tsx'] : [],
     resourceLimits: { maxOldGenerationSizeMb: 640 },
   });
-  const scope: Workspace = { worker, pending: new Map() };
+  const scope: Workspace = { worker, pending: new Map(), queued: new Map() };
   live.set(root, scope);
   worker.on('message', (reply: Reply) => scope.pending.get(reply.id)?.(reply));
   worker.on('error', err => close(root, scope, (err as Error).message));
@@ -89,25 +90,49 @@ export async function inspectCode(root: string, request: CodeQuery, signal?: Abo
 function inspectTypeScript(base: string, request: CodeQuery, signal?: AbortSignal): Promise<CodeResponse> {
   signal?.throwIfAborted();
   const scope = getService(base);
-  if (scope.pending.size >= 12) throw new Error('Too many pending language queries.');
+  // Only share requests waiting for the current filesystem burst. Once
+  // dispatched, a new query must observe any edits made during the first one.
+  const key = JSON.stringify([request.action,request.path,request.query,request.line,request.column,request.limit]);
+  let group = scope.queued.get(key);
+  if (!group && scope.pending.size >= 12) throw new Error('Too many pending language queries.');
+  if (group && group.size >= 12) throw new Error('Too many pending language queries.');
   clearTimeout(scope.timer);
-  return new Promise((resolve, reject) => {
+  if (!group) {
+    const listeners = group = new Set<(reply: Reply) => void>();
+    scope.queued.set(key, listeners);
     const id = ++counter;
     const timer = setTimeout(() => close(base, scope, 'Language service timed out.'), 25000);
-    const abort = () => scope.pending.get(id)?.({ id, error: 'Query cancelled.' });
-    signal?.addEventListener('abort', abort, { once: true });
-    scope.pending.set(id, ({ value, error }) => {
+    scope.pending.set(id, reply => {
       clearTimeout(timer);
-      signal?.removeEventListener('abort', abort);
       scope.pending.delete(id);
+      for (const done of listeners) done(reply);
       if (!scope.pending.size && live.get(base) === scope) {
         scope.timer = setTimeout(() => close(base, scope, 'Idle'), 60000);
         scope.timer.unref();
       }
-      if (value) resolve(value);
-      else reject(new Error(error || 'No language service response.'));
     });
-    scope.worker.postMessage({ id, request });
+    const snapshot = {...request};
+    setTimeout(() => {
+      scope.queued.delete(key);
+      if (!scope.pending.has(id)) return;
+      if (!listeners.size) return scope.pending.get(id)?.({id,error:'Query cancelled.'});
+      try { scope.worker.postMessage({ id, request:snapshot }); }
+      catch (err) { scope.pending.get(id)?.({id,error:(err as Error).message}); }
+    }, 2);
+  }
+  const listeners = group;
+  return new Promise((resolve, reject) => {
+    const abort = () => {
+      listeners.delete(done);
+      reject(new Error('Query cancelled.'));
+    };
+    const done = ({value,error}:Reply) => {
+      signal?.removeEventListener('abort',abort);
+      if (value) resolve(listeners.size > 1 ? structuredClone(value) : value);
+      else reject(new Error(error || 'No language service response.'));
+    };
+    listeners.add(done);
+    signal?.addEventListener('abort',abort,{once:true});
   });
 }
 
@@ -115,7 +140,7 @@ export function createCodeIntelligenceTool(root: string): RegisteredTool {
   return {
     definition: {
       name: 'code_intelligence',
-      description: 'Find symbols by query or outline a file. For definition, references, implementations, hover, callers, callees or impact use an exact JS/TS query (optional declaration path), or path + 1-based line/column. Other languages require a file and available LSP. Run diagnostics by path. Use grep for plain text or fallback.',
+      description: 'Find symbols or outline a file. For definition, references, implementations, hover, callers, callees or impact use an exact query (Class.method) or path + 1-based line/column. Outside JS/TS provide the declaration file and an available LSP. Diagnostics by path. Grep for plain text.',
       parameters: {
         type: 'object',
         properties: {
