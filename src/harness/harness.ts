@@ -50,7 +50,8 @@ import { TaskCheckpointManager } from './checkpoint.js';
 import { RuntimeTelemetry, SUB_AGENT_TELEMETRY_LIMITS } from './runtime-telemetry.js';
 import { CheckpointEngine } from './checkpoint-engine.js';
 import { emitLightweightSnapshotBoundary } from './checkpoint-snapshot.js';
-import { ensureTaskTool, stripTaskTool } from './agents/task-tool.js';
+import { ensureTaskTool, stripTaskTool, TASK_TOOL_NAME } from './agents/task-tool.js';
+import { isPermissionInquiry } from './agents/agent-merge.js';
 import { shouldDeferMcp, McpDiscoveryExecutor, scopeMcpCatalog } from '../mcp/tool-discovery.js';
 import { AgentAwareToolExecutor } from './agents/agent-tool-executors.js';
 import { WriteLeaseRegistry } from '../core/workspace-coordinator.js';
@@ -557,6 +558,11 @@ export class Harness {
     phases.tools.lockedWorkspaceRoot = lockedWorkspaceRoot;
     phases.tools.referenceReads = referenceReads;
     const spawner = this.config.agentSpawner;
+    // Delegation itself is allowed. The child inherits the original request
+    // even if the model omits the observation flag or changes its target.
+    if (!this.config.agentScope && isPermissionInquiry(plainUserText)) {
+      phases.tools.observationOnly = call => !spawner || call.name !== TASK_TOOL_NAME;
+    }
     let delegationConfig = this.config;
     if (spawner) {
       spawner.beginParentRun();

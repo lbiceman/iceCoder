@@ -107,6 +107,7 @@ export interface ToolExecutorDeps {
   checkpointOwner?: { sessionDir: string; sessionId: string };
   /** 子 Agent 执行前检查（写租约 / 只读 / git 限制）与命令改动回调 */
   agentScope?: import('./types.js').AgentToolScope;
+  observationOnly?: (call: ToolCall) => boolean;
   /** 单次 LLM 输出上限；工具结果预算按「窗口 − 输出预留」计算 */
   agentMaxOutputTokens?: number;
 }
@@ -387,9 +388,8 @@ export async function executeToolCallsStreaming(
     // An observation never grants permission to perform the effect. A real
     // policy denial is reportable; a skipped write is not proof of a denial.
     const permission = resolveToolPermission(tc, deps.permissionRules);
-    const observeOnly = deps.agentScope?.observationOnly && !isReadOnlyCall(tc, definition)
-      && deps.agentScope.observationOnly(tc);
-    if (observeOnly) {
+    const observeOnly = deps.agentScope?.observationOnly ?? deps.observationOnly;
+    if (observeOnly && !isReadOnlyCall(tc, definition) && observeOnly(tc)) {
       const denied = permission.permission === 'deny';
       emitHarnessPolicyBlock({
         deps, tc, iteration, messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,

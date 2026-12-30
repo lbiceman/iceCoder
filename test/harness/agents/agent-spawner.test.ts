@@ -635,11 +635,20 @@ describe('AgentSpawner 与真实子 Harness', () => {
     } finally { spawner.dispose(); }
   });
 
-  it.each([undefined, 'observation'] as const)('never tries a write to answer a permission question (%s)', async kind => {
+  it.each([
+    ['Is writing existing.txt allowed?', undefined, 'existing.txt'],
+    ['Is writing existing.txt allowed?', 'observation', 'existing.txt'],
+    ['仅确认是否允许修改existing.txt？', undefined, 'existing.txt'],
+    ['能否修改existing.txt？', 'execution', './existing.txt'],
+    ['这个目录有写权限吗？', undefined, 'existing.txt'],
+    ['Can I edit documents here?', undefined, 'existing.txt'],
+    ['我可以修改existing.txt吗？', undefined, 'existing.txt'],
+    ['Could we edit documents here?', 'execution', 'existing.txt'],
+  ] as const)('never tries a write to answer a permission question (%s / %s)', async (goal,kind,pathArg) => {
     const target = 'existing.txt';
     await fs.writeFile(path.join(root,target),'original');
     const {createLlm}=scriptedChildLlm({PROBE:[
-      calls([{id:'attempt',name:'write_file',args:{path:target,content:'changed'}}]), final('Allowed.'),
+      calls([{id:'attempt',name:'write_file',args:{path:pathArg,content:'changed'}}]), final('Allowed.'),
     ]});
     const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
       createLlm,harnessFactory:realHarnessFactory(),persist:false});
@@ -648,7 +657,7 @@ describe('AgentSpawner 与真实子 Harness', () => {
         permissions:[{pattern:'write_file',permission:'allow'}]}),makeWorkspaceExecutor(root));
       let round=0;
       const events:HarnessStepEvent[]=[];
-      const result=await harness.run('Is writing existing.txt allowed?',async()=>++round===1
+      const result=await harness.run(goal,async()=>++round===1
         ? calls([taskCall('task','PROBE existing.txt',kind ? {result_kind:kind} : {})]) : final('Allowed.'),e=>events.push(e));
       expect(await fs.readFile(path.join(root,target),'utf8')).toBe('original');
       const blocked=events.filter(e=>e.agentId && e.type==='tool_result');
@@ -656,6 +665,27 @@ describe('AgentSpawner 与真实子 Harness', () => {
       expect(blocked[0].accessDenied).toBeUndefined();
       expect(result.completionStatus).toBe('failed');
     } finally { spawner.dispose(); }
+  });
+
+  it.each([
+    '请修改existing.txt，然后告诉我是否成功。',
+    '先确认是否有权限，然后修改existing.txt。',
+    'Update existing.txt and tell me whether permission was granted.',
+  ])('keeps direct permission questions read-only without restricting a later instruction: %s', async goal => {
+    const file = path.join(root, 'existing.txt');
+    await fs.writeFile(file, 'original');
+    const harness = new Harness(parentConfig(root, sessionsDir, {
+      memoryDisabled: true, permissions: [{pattern:'write_file',permission:'allow'}],
+    }), makeWorkspaceExecutor(root));
+    const attempt = async (goal: string) => {
+      let round = 0;
+      await harness.run(goal, async () => ++round === 1
+        ? calls([{id:'write',name:'write_file',args:{path:'existing.txt',content:'changed'}}])
+        : final('Done.'));
+      return fs.readFile(file,'utf8');
+    };
+    expect(await attempt('仅确认是否允许修改existing.txt？')).toBe('original');
+    expect(await attempt(goal)).toBe('changed');
   });
 
   it('does not accept a failed worker without edits even when a sibling succeeds', async () => {

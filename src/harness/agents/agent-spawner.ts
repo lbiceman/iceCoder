@@ -40,7 +40,7 @@ import type {
 } from '../types.js';
 import type { ShellMandatoryConfirmRequest } from '../harness-permission-runtime.js';
 import { findBlockedSubAgentGitSubcommand, formatSubAgentGitBlockMessage } from './agent-git-policy.js';
-import { isObservationGoal, mentionsTarget, type AgentEvidenceRecord, type AgentTaskOutcome } from './agent-merge.js';
+import { isObservationGoal, isPermissionInquiry, mentionsTarget, type AgentEvidenceRecord, type AgentTaskOutcome } from './agent-merge.js';
 import { buildSubAgentSystemPrompt } from './agent-prompts.js';
 import {
   AGENT_REPORT_PREVIEW_CHARS,
@@ -898,10 +898,11 @@ export class AgentSpawner {
   // ─── 写租约 / 只读 / git 限制 ───
 
   private createScope(run: AgentRun, userRequest?: string): AgentToolScope {
+    const readOnly = run.resultKind === 'observation' || (!!userRequest && isPermissionInquiry(userRequest));
     return {
       agentId: run.agentId,
       observationOnly(call) {
-        if (run.resultKind === 'observation') return true;
+        if (readOnly) return true;
         const subject = operationSubject(call.arguments, true);
         return !!userRequest && !!subject && isObservationGoal(userRequest, subject);
       },

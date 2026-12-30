@@ -39,6 +39,29 @@ export interface AgentTaskOutcome {
 }
 
 const quotes: Record<string, string> = { '"': '"', "'": "'", '`': '`', '“': '”', '‘': '’' };
+const clauseBoundary = /[,，;；。！!\n]|\.(?=\s|$)/u;
+const capability = /能否|可否|是否可以|能不能|可不可以|\b(?:can|may) (?:i|we)\b/iu;
+const questionStart = /^(?:is|are|may|can|would|could)\b/iu;
+const userAsSubject = /^(?:我|(?:[a-z]+\s+)?(?:i|we)\b)/iu;
+const access = ([name]: string[]) => name === 'permission' || name === 'allowed';
+
+/** Decide the write boundary from the user's request, before seeing any tool
+ * arguments. A separate execution instruction still needs normal handling. */
+export function isPermissionInquiry(request: string): boolean {
+  if (!capability.test(request) && !hasInformationGoal(request)) return false;
+  let inquiry = false;
+  for (const clause of request.split(clauseBoundary)) {
+    if (!clause.trim()) continue;
+    // A question attached to a later report does not cancel an earlier action.
+    const lead = clause.trim().split(/\b(?:and|then)\b|然后|接着|并且/iu, 1)[0];
+    const {nouns, verbs} = parseQuery(clause);
+    // Asking about the user's own action does not delegate it to the agent.
+    const question = hasInformationGoal(lead) || questionStart.test(lead);
+    if (capability.test(lead) || (question && (userAsSubject.test(lead) || nouns.some(access)))) inquiry = true;
+    else if (verbs.some(verb => writeActions.includes(verb))) return false;
+  }
+  return inquiry;
+}
 
 /** Keep literal targets intact. A suffix of another path is not the requested operation. */
 export function mentionsTarget(text: string, target: string): boolean {
@@ -62,7 +85,7 @@ export function isObservationGoal(request: string, {target, wholeOperation}: Ope
   if (!mentionsTarget(request, target)) return false;
   const subject = '\uFFFC';
   const clauses = request.replaceAll(subject, ' ').replaceAll(target, subject)
-    .split(/[,，;；。！!\n]|\.(?=\s|$)/u);
+    .split(clauseBoundary);
   let observed = false;
   for (const clause of clauses) {
     const index = clause.indexOf(subject);
@@ -77,11 +100,9 @@ export function isObservationGoal(request: string, {target, wholeOperation}: Ope
     // inspect it. A later "explain what happened" says nothing about that.
     const prefix = clause.slice(0, index).trim();
     const lead = parseQuery(prefix);
-    const access = ([name]: string[]) => name === 'permission' || name === 'allowed';
     const inquiry = hasInformationGoal(prefix);
-    const scoped = wholeOperation || inquiry || lead.nouns.some(access)
-      || /^(?:is|are|may|can|would|could)\b/iu.test(prefix);
-    const asksAccess = /能否|可否|是否可以|\bcan (?:i|we)\b/iu.test(prefix)
+    const scoped = wholeOperation || inquiry || lead.nouns.some(access) || questionStart.test(prefix);
+    const asksAccess = capability.test(prefix)
       || (scoped && nouns.some(access) && hasInformationGoal(text));
     if (effects.length > 1 || (effects.length && !asksAccess)) return false;
     if (!asksAccess && !(prefix ? inquiry || lead.inspecting : hasInformationGoal(text))) return false;
