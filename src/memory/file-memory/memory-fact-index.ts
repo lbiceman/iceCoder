@@ -313,7 +313,19 @@ function splitIntoFacts(body: string): string[] {
       continue;
     }
 
-    const segments = line.split(/(?<=[。；;.!！?？])\s*/);
+    // An ASCII period inside a path, domain, version or dotfile is not a
+    // sentence boundary. Keep punctuation inside inline code intact as well.
+    const segments: string[] = [];
+    let start = 0;
+    let inCode = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (ch === '`') inCode = !inCode;
+      if (inCode || (!'。；！？'.includes(ch) && !(';.?!'.includes(ch) && /\s/.test(line[i + 1] ?? '')))) continue;
+      segments.push(line.slice(start, i + 1));
+      start = i + 1;
+    }
+    segments.push(line.slice(start));
     const pieces: string[] = [];
     for (const seg of segments) {
       const trimmed = seg.trim();

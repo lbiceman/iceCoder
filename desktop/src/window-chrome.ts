@@ -6,6 +6,16 @@
 
 export type WindowCommand = 'minimize' | 'toggle-maximize' | 'close';
 
+export type EditCommand = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'delete' | 'selectAll';
+
+/** 用原生编辑命令保留撤销栈、剪贴板格式和粘贴事件，禁止任意方法调用。 */
+export function applyEditCommand(target: Pick<import('electron').WebContents, EditCommand>, command: unknown): void {
+  switch (command) {
+    case 'undo': case 'redo': case 'cut': case 'copy': case 'paste': case 'delete': case 'selectAll':
+      target[command]();
+  }
+}
+
 export interface WindowCommandTarget {
   isDestroyed(): boolean;
   isMaximized(): boolean;
@@ -106,6 +116,15 @@ function escapeHtml(value: string): string {
     .replace(/"/g, '&quot;');
 }
 
+/** Electron 32 在 Windows 上从 data: 切到本地 HTTP 后会沿用启动页的拖动区。
+ * 在初始空文档中绘制启动页，让主页面接管后能重新上报实际布局。
+ */
+export async function loadStartupDocument(win: import('electron').BrowserWindow, appName: string): Promise<void> {
+  await win.loadURL('about:blank');
+  const html = JSON.stringify(startupDocumentHtml(appName));
+  await win.webContents.executeJavaScript(`document.open(); document.write(${html}); document.close();`);
+}
+
 /** 服务起来之前的启动页。没有系统标题栏，所以这里也要能拖、能关。 */
 export function startupDocumentHtml(appName: string, options?: { controls?: boolean }): string {
   const name = escapeHtml(appName);
@@ -122,7 +141,8 @@ export function startupDocumentHtml(appName: string, options?: { controls?: bool
 <style>
   html,body{height:100%}
   body{margin:0;background:#0e0f12;color:#e6e8ee;font:14px system-ui,sans-serif;display:flex;flex-direction:column;height:100vh;overflow:hidden;-webkit-app-region:no-drag}
-  .window-caption{height:30px;display:flex;align-items:stretch;justify-content:flex-end;flex-shrink:0;background:#0e0f12;-webkit-app-region:drag}
+  .window-caption{height:${WINDOW_CAPTION_HEIGHT}px;display:flex;flex-shrink:0;background:#0e0f12;-webkit-app-region:no-drag}
+  .window-caption-drag{flex:1;-webkit-app-region:drag}
   .loading{flex:1}
   .window-caption-controls{display:flex;-webkit-app-region:no-drag}
   .window-caption-btn{width:42px;height:100%;border:0;padding:0;background:transparent;color:#c8cad3;display:inline-flex;align-items:center;justify-content:center;-webkit-app-region:no-drag}
@@ -136,7 +156,7 @@ export function startupDocumentHtml(appName: string, options?: { controls?: bool
   .dot{width:10px;height:10px;border:2px solid #f2f2f3;border-top-color:transparent;border-radius:50%;animation:spin .8s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
 </style></head><body>
-<header class="window-caption">${buttons}</header>
+<header class="window-caption"><div class="window-caption-drag" aria-hidden="true"></div>${buttons}</header>
 <div class="loading"><span class="dot"></span><span>正在启动 ${name}…</span></div>
 <script>
 (function () {
@@ -155,9 +175,8 @@ export function startupDocumentHtml(appName: string, options?: { controls?: bool
     btn.classList.toggle('is-maximized', !!on);
     btn.setAttribute('aria-label', on ? '还原' : '最大化');
   }
-  var cap = document.querySelector('.window-caption');
-  if (cap) cap.addEventListener('dblclick', function (e) {
-    if (e.target && e.target.closest && e.target.closest('.window-caption-controls')) return;
+  var cap = document.querySelector('.window-caption-drag');
+  if (cap) cap.addEventListener('dblclick', function () {
     api.windowToggleMaximize();
   });
   if (typeof api.windowGetChromeState === 'function') {

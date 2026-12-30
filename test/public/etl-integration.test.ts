@@ -207,6 +207,7 @@ async function loadChatPageObserver(): Promise<Page> {
       on: (type: string, handler: (data: unknown) => void) => { handlers[type] = handler; },
       connect: () => {},
       isConnected: () => true,
+      sendMessage: () => true,
       isProcessing: () => processing,
       setProcessing: (value: boolean) => { processing = value; },
       startSyncPolling: () => {},
@@ -869,7 +870,7 @@ describe('ETL 真实 Observer 链路', () => {
         chaptersAfter: nodes.length,
         previousCollapsed: nodes[0] ? !nodes[0].classList.contains('is-selected') : false,
         currentExpanded: !!document.querySelector('.etl-chapter-node.is-current.is-selected'),
-        parkedNodes: document.querySelectorAll('#etl-panel-flow > #etl-round-timeline .etl-round-node').length,
+        parkedNodes: document.querySelectorAll('#etl-panel-flow #etl-round-timeline .etl-round-node').length,
         restoreInFlow: !!document.querySelector('#etl-panel-flow .etl-snapshot-restore-btn'),
         prefixHint: document.querySelector('#etl-round-prefix-hint')?.textContent || '',
       };
@@ -940,6 +941,25 @@ describe('ETL 真实 Observer 链路', () => {
     });
     expect(result).toBe('1分30秒');
     await page.close();
+  });
+
+  it.each([
+    ['paused','operation_pending','paused'],
+    ['completed_unverified','verification_failed','failed'],
+    ['completed_unverified','verification_plan_unavailable','unverified'],
+    ['completed','verification_passed','done'],
+  ])('最终回合按实际验收结果显示状态 %s %s', async (completionStatus,completionReason,visual) => {
+    const page = await loadChatPageObserver();
+    const badge = await page.evaluate(({completionStatus,completionReason})=>{
+      const emit = (window as any).__emitWs;
+      emit('connected',{features:{executionPlan:true}});
+      (document.querySelector('#chat-input') as HTMLTextAreaElement).value='检查修改';
+      (document.querySelector('#btn-send') as HTMLButtonElement).click();
+      emit('step',{step:{type:'thinking',iteration:1}});
+      emit('step',{step:{type:'final',iteration:1,stopReason:'model_done',completionStatus,completionReason}});
+      return document.querySelector('#etl-round-timeline .etl-round-node .etl-round-badge')?.className;
+    },{completionStatus,completionReason});
+    expect(badge).toContain('status-'+visual);
   });
 
   it('执行流按模型轮次纵向展示动作、耗时与结构化原因且不泄露 thinking 正文', async () => {
@@ -1411,12 +1431,12 @@ describe('ETL 真实 Observer 链路', () => {
       const afterExpand = round ? round.classList.contains('is-expanded') : null;
       if (row instanceof HTMLElement) row.click();
       const afterCollapse = round ? round.classList.contains('is-expanded') : null;
-      const parked = document.querySelector('#etl-panel-flow > #etl-round-timeline');
+      const parked = document.querySelector('#etl-panel-flow #etl-round-timeline');
       const chapterRow = current && current.querySelector('.etl-chapter-row');
       if (chapterRow instanceof HTMLElement) chapterRow.click();
       const afterChapterClick = {
         currentSelected: !!document.querySelector('.etl-chapter-node.is-current.is-selected'),
-        flowNodes: document.querySelectorAll('#etl-panel-flow > #etl-round-timeline .etl-round-node').length,
+        flowNodes: document.querySelectorAll('#etl-panel-flow #etl-round-timeline .etl-round-node').length,
       };
       return {
         before,

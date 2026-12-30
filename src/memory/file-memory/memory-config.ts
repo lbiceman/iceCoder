@@ -34,7 +34,7 @@ export const DEFAULT_ENTRYPOINT_NAME = 'MEMORY.md';
 
 /** 解析用户记忆目录绝对路径（尊重 ICE_USER_MEMORY_DIR） */
 export function resolveUserMemoryDir(): string {
-  return path.resolve(process.env.ICE_USER_MEMORY_DIR ?? DEFAULT_USER_MEMORY_DIR);
+  return path.resolve(process.env.ICE_USER_MEMORY_DIR?.trim() || path.join(getRuntimeDataDir(), 'user-memory'));
 }
 
 /** 统一归档根目录：`{dataDir}/memory-evicted` */
@@ -571,10 +571,15 @@ export const MIN_EXTRACTION_CONFIDENCE = 0.6;
 /** 推断类 user 偏好写盘最低置信度（非 feedback） */
 export const INFERRED_PREFERENCE_MIN_CONFIDENCE = 0.75;
 
-/** 每会话最多成功 Extract 次数；与主代理长期记忆写盘共用配额 */
+/** 默认自动提取次数。用户主动保存的项目主题另计。 */
 export const SESSION_MAX_SUCCESSFUL_EXTRACTS = 1;
 
-/** 每会话 Extract 写盘条数上限 */
+export function autoExtractionLimit(): number {
+  const raw = process.env.ICE_AUTO_MEMORY_LIMIT?.trim();
+  return raw && /^\d+$/.test(raw) ? Math.min(10, Number(raw)) : SESSION_MAX_SUCCESSFUL_EXTRACTS;
+}
+
+/** 每次后台提取最多写入的主题数 */
 export const SESSION_MAX_EXTRACT_WRITES = 1;
 
 /** 单次 Extract 最多处理的消息分块数 */

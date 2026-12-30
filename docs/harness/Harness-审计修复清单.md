@@ -218,7 +218,7 @@
   - **修复说明**：按 `&&` / `|` / `;` 和引号拆段，并展开 `bash -c`、`pwsh -Command`、`cmd /c`、`env` / `npx` 以及 `git.exe` 完整路径。`echo "git commit"` 这种引用不拦。
 
 - [x] **36. 写租约表进程级单例跨会话串扰**
-  - **修复说明**：删掉进程级单例。每个 `AgentSpawner` 自带一张 `WriteLeaseRegistry`，也可以从外面传入。Web 侧本来就是每个会话一个 spawner。
+  - 每个 `AgentSpawner` 独立持有和释放自己的租约。同一服务进程内，`workspace-coordinator` 按真实路径协调写入，多个会话写同一文件会收到冲突提示。不同工作树中的同名文件可以并行写入。
 
 - [x] **37. `run_command` 改文件不受租约约束**
   - **修复说明**：命令后的工作区 diff 若碰到其他 Agent 持有的租约，这次命令记为失败，并在工具结果里写明被谁占用。

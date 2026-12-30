@@ -670,6 +670,15 @@ export const ChatCommands = (() => {
   return {
     init,
     setAgentCommands,
+    paletteCommands() {
+      return [...getSlashCommands(), ...getTildeCommands()].map(cmd => ({
+        value: cmd.prefix + cmd.name,
+        description: cmd.description || t(cmd.descKey),
+      }));
+    },
+    runLocal(value) {
+      if (getTildeCommands().some(cmd => cmd.prefix + cmd.name === value)) applyTargetFn?.(value);
+    },
     refreshAgents,
     getAgentCommands() { return agentCommands.slice(); },
     setAnchor,

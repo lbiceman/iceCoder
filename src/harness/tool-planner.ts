@@ -30,11 +30,14 @@ export function buildToolPlan(
   return { intent, recommendedFlow: flow, suggestedTools };
 }
 
-export function formatToolPlan(plan: ToolPlan): string {
+export function formatToolPlan(plan: ToolPlan, available?: readonly { name: string }[]): string {
+  const names = available && new Set(available.map(tool => tool.name));
+  const suggested = plan.suggestedTools.filter(name => !names || names.has(name));
+  if (!suggested.length) return '';
   const lines = [
     '[Runtime Tool Planner]',
     `Intent: ${plan.intent}`,
-    `Suggested tools (call these first when relevant): ${plan.suggestedTools.join(', ')}`,
+    `Suggested tools (call these first when relevant): ${suggested.join(', ')}`,
     'Recommended flow:',
     ...plan.recommendedFlow.map((step, index) => `${index + 1}. ${step}`),
   ];

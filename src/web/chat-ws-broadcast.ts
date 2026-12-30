@@ -83,12 +83,40 @@ export function getSubscribedSessionId(ws: WebSocket): string | undefined {
   return wsToSubscribedSession.get(ws);
 }
 
-export function addChatClient(ws: WebSocket): void {
+// Counters belong to the socket, never the session: excluded senders, tab
+// switches and targeted approvals must not introduce gaps for other clients.
+const sequences = new WeakMap<WebSocket, number>();
+const closing = new WeakSet<WebSocket>();
+const MAX_BACKLOG = 4 * 1024 * 1024;
+
+function sendFrame(ws: WebSocket, body: string) {
+  if (ws.readyState !== WebSocket.OPEN || closing.has(ws)) return;
+  const drop = () => {
+    closing.add(ws);
+    try { ws.terminate(); } catch { /* already closed */ }
+  };
+  // Reconnect with a fresh running-turn snapshot rather than dropping a partial
+  // delta or retaining an unbounded stream behind a stalled TCP connection.
+  if (ws.bufferedAmount > MAX_BACKLOG) return drop();
+  try {
+    const previous = sequences.get(ws);
+    if (previous !== undefined && body.startsWith('{') && body.endsWith('}')) {
+      const seq = previous + 1;
+      sequences.set(ws, seq);
+      body = body.slice(0,-1) + (body.length > 2 ? ',' : '') + '"frameSeq":' + seq + '}';
+    }
+    ws.send(body);
+  } catch { drop(); }
+}
+
+export function addChatClient(ws: WebSocket, sequenced = false): void {
+  if (sequenced) sequences.set(ws, 0);
   chatClients.add(ws);
 }
 
 export function removeChatClient(ws: WebSocket): void {
   chatClients.delete(ws);
+  sequences.delete(ws);
 }
 
 export function isWsSubscribedTo(ws: WebSocket, sessionId: string): boolean {
@@ -133,18 +161,7 @@ function attachSessionId(sessionId: string, data: unknown): unknown {
  * 否则 F5 / 移动端扫码 / 切页面后新连上的 WS 将收不到当前任务进度。
  */
 export function broadcastToSession(sessionId: string, data: unknown): void {
-  const set = sessionSubscribers.get(sessionId);
-  if (!set || set.size === 0) return;
-  const body = JSON.stringify(attachSessionId(sessionId, data));
-  for (const ws of set) {
-    if (ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(body);
-      } catch (err) {
-        console.debug('[chat-ws] broadcastToSession 发送失败:', err instanceof Error ? err.message : err);
-      }
-    }
-  }
+  broadcastToSessionExcept(sessionId, data);
 }
 
 /** 向 session 订阅者广播，可排除发送方（多端同步时发送端已有乐观 UI） */
@@ -154,38 +171,21 @@ export function broadcastToSessionExcept(
   except?: WebSocket,
 ): void {
   const set = sessionSubscribers.get(sessionId);
-  if (!set || set.size === 0) return;
+  if (!set?.size) return;
   const body = JSON.stringify(attachSessionId(sessionId, data));
-  for (const ws of set) {
-    if (except && ws === except) continue;
-    if (ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(body);
-      } catch (err) {
-        console.debug('[chat-ws] broadcastToSessionExcept 发送失败:', err instanceof Error ? err.message : err);
-      }
-    }
-  }
+  for (const ws of set) if (ws !== except) sendFrame(ws, body);
 }
 
 /** 向订阅者发送已序列化的 bg_task_update JSON（BgTaskPusher 回调） */
 export function broadcastBgTaskJson(sessionId: string, jsonBody: string): void {
   const set = sessionSubscribers.get(sessionId);
   if (!set || set.size === 0) return;
-  for (const ws of set) {
-    if (ws.readyState === WebSocket.OPEN) {
-      try {
-        ws.send(jsonBody);
-      } catch (err) {
-        console.debug('[chat-ws] broadcastBgTaskJson 发送失败:', err instanceof Error ? err.message : err);
-      }
-    }
-  }
+  for (const ws of set) sendFrame(ws, jsonBody);
 }
 
 export function sendJSON(ws: WebSocket, data: unknown): void {
   if (ws.readyState === WebSocket.OPEN) {
-    ws.send(JSON.stringify(data));
+    sendFrame(ws, JSON.stringify(data));
   }
 }
 
@@ -194,19 +194,15 @@ export function broadcastSessionRunState(payload: {
   sessionId: string;
   phase: 'running' | 'done' | 'error' | 'idle';
   stopReason?: string;
+  completionStatus?: string;
+  completionReason?: string;
 }): void {
   sendToAllChatClients(JSON.stringify(payload));
 }
 
 export function sendToAllChatClients(jsonBody: string): void {
   for (const client of chatClients) {
-    if (client.readyState === WebSocket.OPEN) {
-      try {
-        client.send(jsonBody);
-      } catch {
-        /* ignore */
-      }
-    }
+    sendFrame(client, jsonBody);
   }
 }
 
@@ -223,13 +219,7 @@ export function broadcastSessionUpdated(
   const notifyAll = Boolean(meta?.title);
   for (const client of chatClients) {
     if (!notifyAll && client === except) continue;
-    if (client.readyState === WebSocket.OPEN) {
-      try {
-        client.send(payload);
-      } catch {
-        /* ignore */
-      }
-    }
+    sendFrame(client, payload);
   }
 }
 

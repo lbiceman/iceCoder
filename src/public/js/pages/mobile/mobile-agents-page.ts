@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from '../../i18n.ts';
 /**
  * 移动端代理页：复用 AgentsPage。

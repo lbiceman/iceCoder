@@ -1,38 +1,15 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-
+import { describe, expect, it } from 'vitest';
 import {
   classifyShellCollabCommandRisk,
   collectShellCommandSegments,
   normalizeShellCommand,
-  resetShellCollabCommandRiskCache,
   splitCompoundShellCommands,
 } from '../../src/tools/shell-collab-command-risk.js';
-import { DEFAULT_SHELL_BLACKLIST_PATTERNS } from '../../src/tools/shell-sandbox.js';
 
 describe('shell-collab-command-risk', () => {
-  let configPath: string;
-
-  beforeEach(() => {
-    resetShellCollabCommandRiskCache();
-    const dir = mkdtempSync(join(tmpdir(), 'ice-shell-risk-'));
-    configPath = join(dir, 'config.json');
-    writeFileSync(
-      configPath,
-      JSON.stringify({ providers: [], shellBlacklist: DEFAULT_SHELL_BLACKLIST_PATTERNS }, null, 2),
-      'utf-8',
-    );
-  });
-
-  afterEach(() => {
-    resetShellCollabCommandRiskCache();
-  });
-
-  it('T28: matches default configurable patterns', () => {
+  it('T28: matches destructive commands', () => {
     for (const command of ['rm -rf /tmp/x', 'git reset --hard', 'DROP TABLE users']) {
-      const risk = classifyShellCollabCommandRisk(command, { configPath });
+      const risk = classifyShellCollabCommandRisk(command);
       expect(risk, command).not.toBeNull();
       expect(risk?.risk).toBe('mandatory_confirm');
       expect(risk?.matchedPattern).toBeTruthy();
@@ -40,24 +17,18 @@ describe('shell-collab-command-risk', () => {
     }
   });
 
-  it('T37: returns null when command does not match configured patterns', () => {
-    writeFileSync(
-      configPath,
-      JSON.stringify({ providers: [], shellBlacklist: ['rm\\s+-rf'] }, null, 2),
-      'utf-8',
-    );
-    resetShellCollabCommandRiskCache();
+  it('T37: returns null when command does not match a destructive action', () => {
 
-    expect(classifyShellCollabCommandRisk('chmod 755 file', { configPath })).toBeNull();
-    expect(classifyShellCollabCommandRisk('systemctl status nginx', { configPath })).toBeNull();
+    expect(classifyShellCollabCommandRisk('chmod 755 file')).toBeNull();
+    expect(classifyShellCollabCommandRisk('systemctl status nginx')).toBeNull();
   });
 
   it('T33: detects nested and compound commands', () => {
-    const nested = classifyShellCollabCommandRisk('bash -c "git reset --hard"', { configPath });
+    const nested = classifyShellCollabCommandRisk('bash -c "git reset --hard"');
     expect(nested).not.toBeNull();
     expect(nested?.matchedPattern).toMatch(/git/);
 
-    const compound = classifyShellCollabCommandRisk('echo ok && rm -rf /tmp/x', { configPath });
+    const compound = classifyShellCollabCommandRisk('echo ok && rm -rf /tmp/x');
     expect(compound).not.toBeNull();
     expect(compound?.matchedPattern).toMatch(/rm/);
   });
@@ -89,13 +60,7 @@ describe('shell-collab-command-risk', () => {
     expect(segments.some(s => /git reset --hard/i.test(s))).toBe(true);
   });
 
-  it('empty shellBlacklist disables configurable confirm only', () => {
-    writeFileSync(
-      configPath,
-      JSON.stringify({ providers: [], shellBlacklist: [] }, null, 2),
-      'utf-8',
-    );
-    resetShellCollabCommandRiskCache();
-    expect(classifyShellCollabCommandRisk('rm -rf /tmp/x', { configPath })).toBeNull();
+  it('keeps deletion prompts independent of the isolation switch', () => {
+    expect(classifyShellCollabCommandRisk('rm -rf /tmp/x')?.risk).toBe('mandatory_confirm');
   });
 });

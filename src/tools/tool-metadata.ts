@@ -50,6 +50,18 @@ export type ToolTag =
  * 为每个内置工具定义行为特征。
  */
 export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
+  search_mcp_tools: {
+    name: 'search_mcp_tools', isConcurrencySafe: false, isReadOnly: true,
+    isDestructive: false, maxResultSizeChars: 4000, tags: [],
+  },
+  search_skills: {
+    name: 'search_skills', isConcurrencySafe: true, isReadOnly: true,
+    isDestructive: false, maxResultSizeChars: 8000, tags: ['search'],
+  },
+  read_skill: {
+    name: 'read_skill', isConcurrencySafe: true, isReadOnly: true,
+    isDestructive: false, maxResultSizeChars: 14000, tags: ['file_read'],
+  },
   // ── 子 Agent：同一回复里的多个 task 并行跑；写冲突由写租约隔离 ──
   task: {
     name: 'task',
@@ -68,6 +80,10 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
     maxResultSizeChars: 20_000,
     tags: [],
   },
+  agent_team: {
+    name:'agent_team', isConcurrencySafe:false, isReadOnly:false,
+    isDestructive:false, maxResultSizeChars:16000, tags:[],
+  },
 
   // ── 文件操作 ──
   read_file: {
@@ -77,6 +93,10 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
     isDestructive: false,
     maxResultSizeChars: 22_000,
     tags: ['file_read'],
+  },
+  remember_project: {
+    name: 'remember_project', isConcurrencySafe: false, isReadOnly: false,
+    isDestructive: false, maxResultSizeChars: 600, tags: [],
   },
   write_file: {
     name: 'write_file',
@@ -125,6 +145,22 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
     isReadOnly: true,
     isDestructive: false,
     maxResultSizeChars: 24_000,
+    tags: ['search', 'file_read'],
+  },
+  review_changes: {
+    name: 'review_changes',
+    isConcurrencySafe: true,
+    isReadOnly: true,
+    isDestructive: false,
+    maxResultSizeChars: 16_000,
+    tags: ['search', 'file_read'],
+  },
+  code_intelligence: {
+    name: 'code_intelligence',
+    isConcurrencySafe: true,
+    isReadOnly: true,
+    isDestructive: false,
+    maxResultSizeChars: 16_000,
     tags: ['search', 'file_read'],
   },
   grep: {
@@ -179,6 +215,14 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
   },
 
   // ── 网络 ──
+  browser: {
+    name: 'browser',
+    isConcurrencySafe: false,
+    isReadOnly: false,
+    isDestructive: true,
+    maxResultSizeChars: 12000,
+    tags: ['network'],
+  },
   fetch_url: {
     name: 'fetch_url',
     isConcurrencySafe: true,
@@ -369,6 +413,14 @@ export function getToolMetadata(toolName: string): ToolMetadata {
     maxResultSizeChars: 30000,
     tags: [],
   };
+}
+
+/** Both collection and prompt assembly must agree which results need
+ * proof of success. Exclude remote tools and stateful discovery. */
+export function isReusableLocalRead(toolName:string, chars:number): boolean {
+  if (chars < 512) return false;
+  const info = getToolMetadata(toolName);
+  return info.isReadOnly && info.tags.some(tag => tag === 'search' || tag === 'file_read');
 }
 
 /**

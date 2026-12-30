@@ -1,3 +1,7 @@
+import { recordRequestBudget } from './request-budget-snapshot.js';
+import { fitRequestWindow } from './request-window.js';
+import { readEffectiveContextWindowTokens } from './context-window-tier.js';
+import { resolveBudgetCalibration } from './context-budget-guard.js';
 import type { UnifiedMessage, ToolDefinition } from '../llm/types.js';
 import type { CheckpointDeps } from './harness-checkpoint.js';
 import { recordTelemetrySummary, saveTaskCheckpoint } from './harness-checkpoint.js';
@@ -27,7 +31,11 @@ import type {
 } from './completion-state.js';
 
 export interface StopHandlerDeps extends CheckpointDeps, ResilienceBridgeDeps {
+  sessionId?: string;
+  agentScope?: import('./types.js').HarnessConfig['agentScope'];
+  sessionContext?: string | null;
   loopController: LoopController;
+  agentMaxOutputTokens?: number;
 }
 
 export interface HandleHarnessStopArgs {
@@ -41,6 +49,8 @@ export interface HandleHarnessStopArgs {
   runtimeState?: HarnessRunState;
   /** 给定时直接作为最终回复，不再请求模型总结（上下文可能已不可用）。 */
   finalContent?: string;
+  /** Preserve the last durable record if a write failed or a newer writer won. */
+  checkpointWriteFailed?: boolean;
 }
 
 /**
@@ -67,7 +77,7 @@ export async function handleHarnessStop(
     runtimeState.completionStatus = completionStatus;
     runtimeState.completionReason = completionReason;
   }
-  await saveTaskCheckpoint(
+  if (!args.checkpointWriteFailed) await saveTaskCheckpoint(
     deps,
     checkpointStatusForCompletion(completionStatus),
     resolveCheckpointUserGoal(runtimeState, ''),
@@ -102,9 +112,9 @@ export async function handleHarnessStop(
     };
   }
 
-  if (reason === 'token_budget') {
+  if (!args.finalContent && (reason === 'token_budget' || reason === 'timeout')) {
     const finalContent = [
-      '任务因 token 预算耗尽而暂停，尚未确认完成。',
+      reason === 'timeout' ? '任务已达到运行时限，尚未确认完成。' : '任务因 token 预算耗尽而暂停，尚未确认完成。',
       `已执行 ${state.currentRound} 轮、${state.totalToolCalls} 次工具调用。`,
       '请拆分任务或发起新会话后重试。',
     ].join('\n');
@@ -174,19 +184,41 @@ export async function handleHarnessStop(
   }
 
   // 其他原因：请求 LLM 总结
-  logger.llmCall();
-  messages.push({
-    role: 'user',
-    content: 'Please provide a final summary answer based on the tool call results above.',
+  const { normalized: summaryMessages, budget, maxTokens, sentMemory, removed, toolCost } = fitRequestWindow({
+    messages: [...messages, {
+      role: 'user',
+      content: 'Please provide a final summary answer based on the tool call results above.',
+    }],
+    sessionContext: deps.sessionContext, recall: runtimeState?.requestMemory?.prompt,
+    blocks: [], tools: [], output: Math.min(2048, deps.agentMaxOutputTokens ?? 2048),
+    window: readEffectiveContextWindowTokens(),
+    remaining: deps.loopController.getRemainingTokenBudget?.(),
+    calibration: resolveBudgetCalibration(deps.loopController.getLiveApiPromptTokens(), runtimeState?.lastSentEstimatedTokens),
   });
-
   let finalContent = '';
-  try {
+  const accountForSummary = (usage: import('../llm/types.js').LLMResponse['usage']) => {
+    runtimeState?.requestMemory?.confirm?.(sentMemory);
+    if (deps.sessionId && !deps.agentScope) recordRequestBudget(deps.sessionId, {
+      window: readEffectiveContextWindowTokens(), input: budget.totalTokens, output: maxTokens, removed, toolCost,
+    }, sentMemory, !!runtimeState?.requestMemory?.prompt, runtimeState?.requestEpoch);
+    const input = usage?.inputTokens ?? 0;
+    const output = usage?.outputTokens ?? 0;
+    deps.loopController.recordTokenUsage(input, output);
+    Object.assign(state, deps.loopController.getState());
+    const sumLog = buildLlmRoundLogFields(summaryMessages, usage);
+    logger.llmResponseFinal(sumLog.usage, sumLog.meta);
+  };
+  if (!maxTokens) {
+    finalContent = '剩余 Token 预算不足，已跳过最终总结。请核对上方的执行结果。';
+  } else try {
+    if (budget.overflowTokens) throw new Error('Summary exceeds the context window');
+    deps.loopController.budget?.estimates.set(summaryMessages,budget.totalTokens);
+    logger.llmCall();
     // 优先使用流式调用，让前端实时看到总结内容
     if (streamFn) {
       const streamFilter = new AssistantVisibleStreamFilter();
       const reasoningSanitizer = new ReasoningSystemTagStreamFilter();
-      const finalResponse = await streamFn(messages, (chunk, done) => {
+      const finalResponse = await streamFn(summaryMessages, (chunk, done) => {
         dispatchStreamChunkToStep(
           chunk,
           done,
@@ -195,7 +227,7 @@ export async function handleHarnessStop(
           onStep,
           reasoningSanitizer,
         );
-      }, { tools: [] });
+      }, { tools: [], maxTokens });
       const tail = streamFilter.flush();
       if (tail.thinking) {
         onStep?.({ type: 'reasoning_stream_delta', iteration: state.currentRound, delta: tail.thinking });
@@ -208,13 +240,11 @@ export async function handleHarnessStop(
         onStep?.({ type: 'stream_delta', iteration: state.currentRound, delta: tail.visible });
       }
       finalContent = resolveSalvagedLlmResponse(finalResponse).content ?? finalResponse.content;
-      const sumLog = buildLlmRoundLogFields(messages, finalResponse.usage);
-      logger.llmResponseFinal(sumLog.usage, sumLog.meta);
+      accountForSummary(finalResponse.usage);
     } else {
-      const finalResponse = await chatFn(messages, { tools: [] });
+      const finalResponse = await chatFn(summaryMessages, { tools: [], maxTokens });
       finalContent = resolveSalvagedLlmResponse(finalResponse).content ?? finalResponse.content;
-      const sumLog = buildLlmRoundLogFields(messages, finalResponse.usage);
-      logger.llmResponseFinal(sumLog.usage, sumLog.meta);
+      accountForSummary(finalResponse.usage);
     }
   } catch (err) {
     // 最终总结调用失败，用最后一条 assistant 消息作为回复

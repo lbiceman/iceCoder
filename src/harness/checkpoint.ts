@@ -1,3 +1,5 @@
+import { bindContinuity, continuityOf, sameWorkspace } from './checkpoint-continuity.js';
+import { inputDigest, verificationReceipt } from './verified-inputs.js';
 import type { UnifiedMessage, ToolCall } from '../llm/types.js';
 import type { LoopState, StopReason } from './types.js';
 import type { TaskStateSnapshot, RepoContextSnapshot } from '../types/runtime-snapshot.js';
@@ -50,6 +52,8 @@ export interface TaskCheckpoint {
 
 export interface TaskCheckpointUpdate {
   status: TaskCheckpointStatus;
+  pendingEffects?: string[];
+  pendingTargets?: string[];
   userGoal: string;
   taskState: TaskStateSnapshot;
   repoContext: RepoContextSnapshot;
@@ -75,6 +79,8 @@ export interface TaskCheckpointUpdate {
 export class TaskCheckpointManager {
   readonly checkpointPath: string;
   private readonly store: ProjectCheckpointStore;
+  workspaceRoot?: string;
+  team?: import('./agents/team-board.js').TeamBoard;
 
   constructor(sessionDir: string, sessionId = 'default') {
     this.store = new ProjectCheckpointStore({ sessionDir, sessionId });
@@ -85,8 +91,20 @@ export class TaskCheckpointManager {
     return this.store.load();
   }
 
+  /** A user or another process may edit the workspace while the model is
+   * drafting its answer. Reuse the saved scan, never rebase a prior pass. */
+  async matchesVerification(state: VerificationRuntimeState): Promise<boolean> {
+    if (!this.workspaceRoot) return false;
+    const saved = await this.store.load();
+    if (!saved || saved.extensions.recoveredPrevious || !sameWorkspace(saved,this.workspaceRoot)) return false;
+    const baseline = continuityOf(saved)?.inputs;
+    if (!baseline?.digest || baseline.receipt !== verificationReceipt(state)) return false;
+    return await inputDigest(this.workspaceRoot,baseline.checkpoint) === baseline.digest;
+  }
+
   toActiveCheckpoint(project: ProjectCheckpointV3): TaskCheckpoint | null {
     const checkpoint = projectToLegacyCheckpoint(project);
+    if (project.extensions.recoveredPrevious === true) return { ...checkpoint, status: 'paused' };
     if (checkpoint.status === 'failed') return null;
     if (checkpoint.status === 'completed') {
       if (!checkpointHasPendingWork(project)) return null;
@@ -108,7 +126,9 @@ export class TaskCheckpointManager {
     update: TaskCheckpointUpdate,
     decorate?: (project: ProjectCheckpointV3) => ProjectCheckpointV3,
   ): Promise<TaskCheckpoint> {
-    const existingProject = await this.store.load();
+    const durable = await this.store.load();
+    const existingProject = durable && this.workspaceRoot && !sameWorkspace(durable, this.workspaceRoot)
+      ? null : durable;
     const now = new Date().toISOString();
     const completionFacts = CompletionFactsView.fromCompletionSnapshot({
       conditions: update.completion?.conditions ?? existingProject?.completion.conditions ?? [],
@@ -126,9 +146,15 @@ export class TaskCheckpointManager {
       completionFacts,
     );
     const projectCheckpoint = decorate ? decorate(built) : built;
-    if (!this.store.isPersistBlocked()) {
-      await this.store.save(projectCheckpoint);
+    if (this.team) {
+      const board=this.team.snapshot();
+      if (board) projectCheckpoint.extensions.teamBoard=board;
+      else delete projectCheckpoint.extensions.teamBoard;
     }
+    if (durable && !existingProject) projectCheckpoint.snapshotMeta.sequence = durable.snapshotMeta.sequence;
+    if (this.workspaceRoot) await bindContinuity(projectCheckpoint, this.workspaceRoot, update.pendingEffects ?? [], existingProject, this.checkpointPath, update.pendingTargets);
+    if (this.store.isPersistBlocked()) throw new Error('Checkpoint blocked by an active tool batch');
+    await this.store.save(projectCheckpoint);
     return view;
   }
 
@@ -378,7 +404,7 @@ function inferNextSuggestedStep(
   completionFacts: CompletionFactsView,
 ): string | undefined {
   if (status === 'completed') return 'Task completed; no resume action required.';
-  const testTargets = engineeringTestTargetPaths(taskState.filesChanged);
+  const testTargets = engineeringTestTargetPaths([...taskState.filesChanged, ...(taskState.verificationPaths ?? [])]);
   if (
     testTargets.length > 0
     && completionFacts.verificationSignal().status !== 'passed'

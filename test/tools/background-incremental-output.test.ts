@@ -1,5 +1,6 @@
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -252,44 +253,32 @@ describe('BackgroundTaskManager — getRunningSummary + markSummaryEmitted', () 
   });
 
   it('newLinesSinceLastSummary reflects output delta', async () => {
-    writeFileSync(
-      join(workDir, 'output3.cjs'),
-      `
-const { existsSync } = require('node:fs');
-const sleep = (ms) => new Promise(r => setTimeout(r, ms));
-(async () => {
-  for (let i = 1; i <= 4; i++) console.log("burst " + i);
-  while (!existsSync('summary-release.signal')) await sleep(25);
-  for (let i = 5; i <= 10; i++) console.log("burst " + i);
-  while (!existsSync('summary-finish.signal')) await sleep(25);
-})();
-`,
-      'utf-8',
-    );
-    const r = mgr.spawn('node output3.cjs', 30_000);
-    await waitForOutput(mgr, r.taskId, /burst 4/);
+    // Use a real process with explicit backpressure between bursts. This isolates
+    // the summary cursor from shell startup, file polling and asynchronous tree kills.
+    const child = spawn(process.execPath, ['-e', 'process.stdin.pipe(process.stdout)'], {
+      cwd: workDir, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const {taskId} = mgr.adopt(child, {command:'echo bursts', hardTimeoutMs:30_000});
+    const summary = () => mgr.getRunningSummary({onlyDirtyOrDue:true,intervalMs:0})
+      .find(s => s.taskId === taskId);
+    try {
+      child.stdin.write('burst 1\nburst 2\nburst 3\nburst 4\n');
+      await waitForOutput(mgr, taskId, /burst 4/);
+      expect(summary()).toMatchObject({totalOutputLines:4,newLinesSinceLastSummary:4});
+      mgr.markSummaryEmitted([taskId]);
+      expect(summary()?.newLinesSinceLastSummary).toBe(0);
 
-    const first = mgr.getRunningSummary({ onlyDirtyOrDue: true, intervalMs: 1 });
-    const firstSummary = first.find((s) => s.taskId === r.taskId);
-    expect(firstSummary).toBeDefined();
-    const firstCount = firstSummary!.newLinesSinceLastSummary;
-    expect(firstCount).toBeGreaterThan(0);
-
-    mgr.markSummaryEmitted([r.taskId]);
-
-    writeFileSync(join(workDir, 'summary-release.signal'), 'release', 'utf-8');
-    await waitForOutput(mgr, r.taskId, /burst 10/);
-
-    const second = mgr.getRunningSummary({ onlyDirtyOrDue: true, intervalMs: 1 });
-    const secondSummary = second.find((s) => s.taskId === r.taskId);
-    expect(secondSummary).toBeDefined();
-    expect(secondSummary!.newLinesSinceLastSummary).toBeGreaterThan(0);
-    // emit 后 lastEmittedTotalCache 重置；第二次只算 emit 之后的新增
-    expect(secondSummary!.newLinesSinceLastSummary).toBeLessThanOrEqual(secondSummary!.totalOutputLines);
-
-    writeFileSync(join(workDir, 'summary-finish.signal'), 'finish', 'utf-8');
-    mgr.kill(r.taskId);  // 清理
-  }, 15_000);
+      child.stdin.write('burst 5\nburst 6\nburst 7\nburst 8\nburst 9\nburst 10\n');
+      await waitForOutput(mgr, taskId, /burst 10/);
+      expect(summary()).toMatchObject({totalOutputLines:10,newLinesSinceLastSummary:6});
+      mgr.markSummaryEmitted([taskId]);
+      expect(summary()?.newLinesSinceLastSummary).toBe(0);
+      child.stdin.end();
+      await waitForTaskStatus(mgr, taskId, 'completed');
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+  }, 30_000);
 });
 
 describe('BackgroundTaskManager — formatRunningSummaryBlock', () => {

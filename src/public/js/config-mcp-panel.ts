@@ -1,5 +1,7 @@
 // @ts-nocheck
 import { t } from './i18n.ts';
+import { bindMcpSearch } from './mcp-search-preview.ts';
+import { bindMcpPackage } from './views/mcp-package.ts';
 /**
  * 配置页 — MCP 配置面板（左服务器列表 + 右详情 / 工具表 / JSON 编辑）。
  */
@@ -418,11 +420,13 @@ export const McpConfigPanel = (() => {
   function bindConfigEditor(detailEl) {
     const textarea = detailEl.querySelector('#mcp-config-editor');
     if (!textarea) return;
-    textarea.addEventListener('input', () => {
+    const changed = () => {
       configDirty = true;
       const errEl = detailEl.querySelector('#mcp-config-error');
       if (errEl) errEl.textContent = '';
-    });
+    };
+    textarea.addEventListener('input', changed);
+    detailEl.querySelector('#mcp-server-name')?.addEventListener('input', changed);
   }
 
   function removeDraftServer(name) {
@@ -618,7 +622,9 @@ export const McpConfigPanel = (() => {
 
     bindActionButtons(detailEl, srv);
     bindToolsToggle(detailEl);
+    bindMcpSearch(detailEl, srv.name);
     bindConfigEditor(detailEl);
+    bindMcpPackage(detailEl, isDraft);
     bindDeleteButton(detailEl, srv);
     bindSaveButton(detailEl, srv);
 
@@ -632,7 +638,7 @@ export const McpConfigPanel = (() => {
     setConfigTextarea(detailEl, t('common.loading'));
     fetchServerConfig(srv.name, (err, fullConfig) => {
       loadingConfig = false;
-      if (!container || selectedName !== srv.name) return;
+      if (!container || selectedName !== srv.name || configDirty || !detailEl.isConnected) return;
       const currentDetail = getDetailElForServer(srv.name);
       if (!currentDetail) return;
       if (err) {
@@ -705,10 +711,19 @@ export const McpConfigPanel = (() => {
     addDraftServer();
   }
 
-  function reloadData() {
+  function reloadData(poll = false) {
     if (!container) return;
     fetchStatus((err, body) => {
       if (!container) return;
+      // In the compact layout the editor is a child of the list. Rebuilding
+      // that list on a 15s poll destroys the draft, caret and server name.
+      if (configDirty || (poll && container.querySelector('#mcp-config-editor:focus, #mcp-server-name:focus'))) {
+        if (!err) {
+          servers = body.servers || [];
+          updateDetailStatusOnly();
+        }
+        return;
+      }
       if (err) {
         const listEl = container.querySelector('#mcp-server-list');
         const detailEl = container.querySelector('#mcp-detail');
@@ -720,15 +735,15 @@ export const McpConfigPanel = (() => {
         }
         return;
       }
+      if (poll && container.querySelector('.mcp-search input:is(:focus, :not(:placeholder-shown))')) {
+        servers = body.servers || [];
+        updateDetailStatusOnly();
+        return;
+      }
       applyStatusBody(body);
 
-      if (configDirty) {
-        renderList();
-        updateDetailStatusOnly();
-      } else {
-        loadingConfig = false;
-        renderAll();
-      }
+      loadingConfig = false;
+      renderAll();
     });
   }
 
@@ -755,7 +770,7 @@ export const McpConfigPanel = (() => {
 
   function startPolling() {
     stopPolling();
-    pollTimer = setInterval(reloadData, 15000);
+    pollTimer = setInterval(() => reloadData(true), 15000);
   }
 
   function stopPolling() {

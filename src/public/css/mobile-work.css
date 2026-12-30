@@ -62,14 +62,6 @@
   max-width: 100%;
 }
 
-.mobile-work-dashboard .chat-welcome-header {
-  margin-bottom: 20px;
-}
-
-.mobile-work-dashboard .chat-welcome-title {
-  font-size: 20px;
-}
-
 .mobile-work-dashboard .chat-welcome-stats {
   display: grid;
   grid-template-columns: 1fr 1fr;

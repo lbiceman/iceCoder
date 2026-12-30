@@ -4,6 +4,8 @@
  * 后台启动成功不等于命令执行成功；只有前台终态或后台 check 终态
  * 才能供验收、失败连续计数等下游使用。
  */
+import path from 'node:path';
+import { parseLeadingCdCommand } from '../tools/shell-cd-parser.js';
 import { stripVTControlCharacters } from 'node:util';
 
 export type RunCommandResultClassification =
@@ -29,6 +31,13 @@ const ISOLATED_BARE_RUNNERS = new Set([
   'php', 'composer', 'ruby', 'java', 'rake', 'bundle',
 ]);
 
+/** A response for another process is not a receipt for this request. */
+export function mismatchedRunCommandId(args: Record<string, unknown>, parsed: Record<string, unknown> | null) {
+  const requested = args.task_id ?? args.taskId;
+  const reported = parsed?.taskId ?? parsed?.task_id;
+  return typeof requested === 'string' && reported != null && requested.trim() !== String(reported).trim();
+}
+
 export function classifyRunCommandResult(
   args: Record<string, unknown> | undefined | null,
   rawOutput: string,
@@ -46,7 +55,7 @@ export function classifyRunCommandResult(
 
   if (action === 'check' || action === 'list' || action === 'stop') {
     const parsed = safeParseJson(rawOutput);
-    if (!parsed) return null;
+    if (!parsed || mismatchedRunCommandId(normalizedArgs, parsed)) return null;
     const label = typeof parsed.label === 'string' ? parsed.label : '';
     const responseCommand = typeof parsed.command === 'string' && parsed.command.trim()
       ? parsed.command.trim()
@@ -55,6 +64,7 @@ export function classifyRunCommandResult(
     const exitCode = typeof parsed.exitCode === 'number' ? parsed.exitCode : undefined;
     if (!responseCommand) return null;
     if (status === 'completed') {
+      if (!toolSuccess) return { kind:'background_failed', command:responseCommand, exitCode, statusLabel:'check_failed' };
       return exitCode !== undefined && exitCode !== 0
         ? {
             kind: 'background_failed',
@@ -146,6 +156,27 @@ export function normalizeAcceptanceCommandKey(command: string): string {
     .toLowerCase();
 
   return normalizeExecutableIdentity(key);
+}
+
+/** Exact terminal evidence, scoped to the command's working directory. */
+export function verificationEvidenceKeys(rawCommand: string, root: string, succeeded: boolean): string[] {
+  const key = (raw: string) => {
+    const prefix = parseLeadingCdCommand(raw);
+    const dir = path.resolve(root, prefix?.cdPath || '.');
+    // Do not strip a pipeline (its exit code belongs to the last command), path or case-sensitive arguments.
+    const body = (prefix?.remainder || raw).trim().replace(/\s2>&1\s*$/i, '').trim();
+    return { dir, body };
+  };
+  const run = key(rawCommand);
+  const encode = (body: string) => (process.platform === 'win32' ? run.dir.toLowerCase() : run.dir) + '\0' + body;
+  const exact = encode(run.body);
+  // Only a successful, simple && chain attests to each segment. A failing chain
+  // cannot identify which segment failed. Fall back to a dedicated check.
+  if (!succeeded || !run.body.includes('&&') ||
+    /[;|"'$\x60()\r\n#]|(?:^|\s)(?:cd|pushd|popd|exit|return|rem)(?:\s|$)/i.test(run.body)
+    || /&/.test(run.body.replace(/&&|2>&1/g, ''))) return [exact];
+  const segments = run.body.split(/\s*&&\s*/).map(s => s.replace(/\s2>&1\s*$/i, '').trim());
+  return [exact, ...segments.map(encode)];
 }
 
 /** 文件路径、公式和自然语言不是可执行验收命令。 */

@@ -74,6 +74,7 @@ export class StreamingToolExecutor {
       ? (chunk: string) => { this.onToolOutput!(toolCall.id, toolCall.name, chunk); }
       : undefined;
 
+    const batch = this.completedResults;
     const executePromise = (async (): Promise<StreamingToolResult> => {
       // 如果工具不是并行安全的，等待所有之前的工具完成
       if (!isConcurrencySafe(toolCall.name)) {
@@ -82,6 +83,7 @@ export class StreamingToolExecutor {
 
       let result: ToolResult;
       try {
+        this.abortSignal?.throwIfAborted();
         result = await this.toolExecutor.executeTool(toolCall, outputCallback, this.abortSignal);
       } catch (err) {
         // 兜底：ToolExecutor 内部异常不应该发生，但防御性处理
@@ -99,7 +101,7 @@ export class StreamingToolExecutor {
         durationMs,
       };
 
-      this.completedResults.push(streamingResult);
+      if (batch === this.completedResults) batch.push(streamingResult);
       return streamingResult;
     })();
 
@@ -121,12 +123,14 @@ export class StreamingToolExecutor {
 
     if (this.abortSignal) {
       // 与 abortSignal 竞争：信号触发时提前返回
-      await Promise.race([
-        this.waitForAll(),
-        new Promise<void>(resolve => {
-          this.abortSignal!.addEventListener('abort', () => resolve(), { once: true });
-        }),
-      ]);
+      let stop!: () => void;
+      const aborted = new Promise<void>(resolve => { stop = resolve; });
+      this.abortSignal.addEventListener('abort', stop, { once: true });
+      try {
+        await Promise.race([this.waitForAll(), aborted]);
+      } finally {
+        this.abortSignal.removeEventListener('abort', stop);
+      }
     } else {
       await this.waitForAll();
     }

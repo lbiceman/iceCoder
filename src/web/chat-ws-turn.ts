@@ -9,8 +9,10 @@ import { randomUUID } from 'node:crypto';
 import { isSafeIntentMessageId } from '../harness/intent-checkpoint-store.js';
 import type { WebSocket } from 'ws';
 import { Harness } from '../harness/harness.js';
+import { runWithContextWindow } from '../harness/context-window-tier.js';
 import { buildTotalTokenUsageWithContext } from '../harness/context-usage-display.js';
 import { evaluateIncompleteTaskStopHook } from '../harness/incomplete-task-stop-hook.js';
+import { describeTaskStopNotice, joinStopNotice } from '../harness/task-stop-notice.js';
 import type { HarnessConfig, StopReason } from '../harness/types.js';
 import type { Orchestrator } from '../core/orchestrator.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
@@ -20,22 +22,14 @@ import { resolveSessionHarnessToolContext } from '../session/session-tool-policy
 import {
   selectToolsForOffering,
   lazyToolOfferingLogEnabled,
-  DEFERRED_TOOLS,
-  buildAvailableDocToolsContext,
   isLazyOfferedTool,
 } from '../tools/tool-offering-selector.js';
 import { addSessionReferenceReads } from '../harness/session-workspace-store.js';
-import { loadMemoryPrompt } from '../memory/file-memory/index.js';
+import { buildTurnContext } from '../prompts/turn-context.js';
 import { resolveFileReferences } from './routes/upload.js';
 import { shouldDisableRuntimeTools } from '../prompts/load-chat-prompt.js';
-import { applyRuntimeModePrompt } from '../prompts/runtime-mode-prompt.js';
-import { annotateContextForActiveAgent, applyAgentPrompt } from '../prompts/agent-prompt.js';
-import { fenceSkillsUnderAgent, filterToolsByNames } from '../agents/agent-profile.js';
+import { fenceSkillsUnderAgent } from '../agents/agent-profile.js';
 import { resolveActiveAgentForTurn } from './chat-ws-agent.js';
-import {
-  alignPromptWithAvailableTools,
-  harnessOverlayToContextFields,
-} from '../prompts/prompt-assembler.js';
 import {
   getHarnessMaxRoundsFromEnv,
   getHarnessTimeoutMsFromEnv,
@@ -94,7 +88,6 @@ import {
 } from './chat-ws-broadcast.js';
 import { createShellMandatoryConfirmHandler, createToolConfirmHandler } from './chat-ws-confirm.js';
 import { broadcastAgentStep, createWebAgentSpawner } from './chat-ws-agents.js';
-import { CHECK_AGENT_TOOL_NAME, TASK_TOOL_NAME } from '../harness/agents/task-tool.js';
 import { rebindBgTaskPusher } from './chat-ws-bg-tasks.js';
 import {
   appendMessages,
@@ -180,6 +173,12 @@ export interface HandleChatMessageInput {
   reasoningEffort?: ReasoningEffort;
   /** Harness 本轮的最终文本（出错时即错误描述），供定时任务回写失败原因。 */
   onFinalContent?: (content: string) => void;
+  /** 循环停因和收尾原因，供会话状态和失败通知使用。 */
+  onStopped?: (info: {
+    stopReason?: StopReason;
+    completionStatus?: string;
+    completionReason?: string;
+  }) => void;
   /** 定时任务：跳过收尾硬状态门禁。 */
   skipCompletionGate?: boolean;
 }
@@ -272,8 +271,9 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   };
 
   await rebindBgTaskPusher(runSessionId);
-  const llmAdapter = orchestrator.getLLMAdapter();
-  let toolDefs = toolRegistry.getDefinitions();
+  const liveAdapter = orchestrator.getLLMAdapter();
+  const llmAdapter = liveAdapter.snapshotForTurn?.() ?? liveAdapter;
+  const pinnedModel = llmAdapter.getTurnModel?.();
 
   const { text: resolvedMessage, filePaths, imageUrls } = resolveFileReferences(message);
 
@@ -285,7 +285,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   }
   harnessMessageText = skillRegistry.applyCreationGuideIfNeeded(harnessMessageText, resolvedMessage);
 
-  const supportsVision = await resolveDefaultSupportsVision(MAIN_CONFIG_PATH);
+  const supportsVision = pinnedModel?.supportsVision ?? await resolveDefaultSupportsVision(MAIN_CONFIG_PATH);
 
   const apiImageUrls = inlineImages.filter(isSessionImageApiUrl);
   const rawDataUrls = inlineImages.filter((img) => !isSessionImageApiUrl(img));
@@ -338,19 +338,24 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     }
   }
 
+  const runtimeToolsDisabled = shouldDisableRuntimeTools();
+  const shellCollabActiveForTurn = await resolveShellCollabActive(runSessionId, SESSIONS_DIR);
+  const activeUserAgent = shellCollabActiveForTurn || process.env.ICE_EVAL_MODE === '1'
+    ? null : await resolveActiveAgentForTurn(runSessionId);
+  // 文本和视觉模型共用同一条已处理的用户请求。
   const { content: userMessageContent, harnessUserMessage: builtHarnessUserMessage } =
     buildUserMessageWithImages({
-      userText: harnessMessageText,
+      userText: activeUserAgent ? fenceSkillsUnderAgent(harnessMessageText, activeUserAgent.name) : harnessMessageText,
       filePaths,
       imageAbsolutePaths,
       imageDataUrls: supportsVision ? visionDataUrls : [],
       supportsVision,
+      allowedTools: runtimeToolsDisabled ? [] : shellCollabActiveForTurn ? ['read_file'] : activeUserAgent?.tools,
     });
-
   let harnessUserMessage = builtHarnessUserMessage;
-
+  const allowDirectBrowser = !runtimeToolsDisabled && !shellCollabActiveForTurn && !activeUserAgent;
   const fbs = getFileBrowserState(runSessionId);
-  const opensBrowser = detectFileBrowserOpen(message);
+  const opensBrowser = allowDirectBrowser && detectFileBrowserOpen(message);
   if (opensBrowser) {
     fbs.active = true;
     fbs.lastBrowsedPath = null;
@@ -410,8 +415,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   const resolvedForDirect =
     typeof userMessageContent === 'string' ? userMessageContent : resolvedMessage;
 
-  const shellCollabActiveForTurn = await resolveShellCollabActive(runSessionId, SESSIONS_DIR);
-  if (!shellCollabActiveForTurn) {
+  if (allowDirectBrowser) {
     const direct = await tryDirectFileBrowserTurn({
       toolExecutor,
       resolvedText: resolvedForDirect,
@@ -453,7 +457,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   }
 
   if (
-    fbs.lastBrowsedPath
+    allowDirectBrowser && fbs.lastBrowsedPath
     && typeof harnessUserMessage === 'string'
     && looksLikeFileAnalysisIntent(message)
   ) {
@@ -467,7 +471,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   const skipPermissionChecks = await readSkipPermissionChecksFromMainConfig(MAIN_CONFIG_PATH);
   const enableSubAgents = await readEnableSubAgentsFromMainConfig(MAIN_CONFIG_PATH);
   const verificationExemptDirs = await readVerificationExemptDirsFromMainConfig(MAIN_CONFIG_PATH);
-  const modelMeta = await resolveDefaultChatModelMeta(MAIN_CONFIG_PATH);
+  const modelMeta = pinnedModel ?? await resolveDefaultChatModelMeta(MAIN_CONFIG_PATH);
   const usedModel = typeof modelMeta?.modelName === 'string' ? modelMeta.modelName.trim() : '';
 
   const workspaceMessage = stripReferencePathLinesForWorkspaceLock(message, explicitReferencePaths);
@@ -481,25 +485,12 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     fileParser: orchestrator.getFileParser(),
     llmAdapter,
     mcpManager,
+    agentToolNames: runtimeToolsDisabled ? [] : activeUserAgent?.tools,
   });
-  toolDefs = sessionToolCtx.toolDefs;
-  const runtimeToolsDisabled = shouldDisableRuntimeTools();
   const unattended = isSessionUnattended(runSessionId);
-  toolDefs = await applyUseWindowsToolOffering(toolDefs, MAIN_CONFIG_PATH, { unattended });
-  const activeUserAgent = runtimeToolsDisabled ? null : await resolveActiveAgentForTurn(runSessionId);
-  if (activeUserAgent) {
-    toolDefs = filterToolsByNames(toolDefs, activeUserAgent.tools);
-  }
-  const agentTaskEnabled = enableSubAgents
-    && !runtimeToolsDisabled
-    && sessionToolCtx.enableAgentTask
-    && (!activeUserAgent || activeUserAgent.tools.includes('task'));
-  const promptToolNames = runtimeToolsDisabled
-    ? []
-    : [
-        ...toolDefs.map((tool) => tool.name),
-        ...(agentTaskEnabled ? [TASK_TOOL_NAME, CHECK_AGENT_TOOL_NAME] : []),
-      ];
+  let toolDefs = runtimeToolsDisabled ? []
+    : await applyUseWindowsToolOffering(sessionToolCtx.toolDefs, MAIN_CONFIG_PATH, { unattended });
+  const agentTaskEnabled = enableSubAgents && sessionToolCtx.enableAgentTask;
   const effectiveWorkspace = sessionToolCtx.effectiveWorkspaceRoot;
   const runToolExecutor = sessionToolCtx.toolExecutor;
   trackIntentCheckpointCapture(runSessionId, (async () => {
@@ -513,6 +504,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       });
       const userUi = uiMessages.find((m) => m.id === userMsgId);
       await captureIntentCheckpoint({
+        protectExternalEdits: true,
         sessionDir: SESSIONS_DIR,
         sessionId: runSessionId,
         messageId: userMsgId,
@@ -540,10 +532,9 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     }
   })());
   const assembled = await loadAssembledPrompt(effectiveWorkspace);
-  const harnessDynamic = harnessOverlayToContextFields(assembled);
 
   const offeringResult = activeUserAgent
-    ? { tools: toolDefs, activated: new Set<string>(), reasons: [] as string[] }
+    ? { tools: toolDefs, activated: new Set(toolDefs.map(tool => tool.name)), reasons: [] as string[] }
     : selectToolsForOffering(toolDefs, {
         userMessage: harnessMessageText,
         uploadedFilePaths: filePaths,
@@ -558,28 +549,6 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     console.log(`[lazy-tools] session=${runSessionId.slice(0, 8)} reasons=${offeringResult.reasons.join(',')}`);
   }
 
-  const toolAlignedAssembled = alignPromptWithAvailableTools(
-    assembled,
-    promptToolNames,
-  );
-  const modeAssembled = applyRuntimeModePrompt(toolAlignedAssembled, {
-    toolsDisabled: runtimeToolsDisabled,
-    shellCollabActive: sessionToolCtx.shellCollabActive,
-  });
-  const effectiveAssembled = applyAgentPrompt(modeAssembled, activeUserAgent);
-  if (activeUserAgent && harnessDynamic.userContext) {
-    harnessDynamic.userContext = annotateContextForActiveAgent(harnessDynamic.userContext);
-  }
-  if (activeUserAgent && typeof harnessUserMessage === 'string') {
-    harnessUserMessage = fenceSkillsUnderAgent(harnessUserMessage, activeUserAgent.name);
-  }
-  const mcpRuntimeContext = sessionToolCtx.mcpRuntimeContext;
-  const docToolsContext = sessionToolCtx.shellCollabActive || runtimeToolsDisabled
-    ? {}
-    : buildAvailableDocToolsContext(
-        [...offeringResult.activated].filter((n) => DEFERRED_TOOLS.has(n)),
-      );
-  const mergedSystemContext = { ...docToolsContext, ...mcpRuntimeContext };
   const runNoteId = getRunningTurn(runSessionId)?.runId;
   if (runNoteId != null) {
     setActiveAlsoRun(runSessionId, runNoteId);
@@ -594,22 +563,21 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   }
 
   const harnessConfig: HarnessConfig = {
-    context: {
-      systemPrompt: effectiveAssembled.systemPrompt,
-      tools: runtimeToolsDisabled ? [] : toolDefs,
-      memoryPrompt: sessionToolCtx.shellCollabActive && !runtimeToolsDisabled
-        ? undefined
-        : await loadMemoryPrompt(
-            { memoryDir: MEMORY_DIR },
-            { readOnly: runtimeToolsDisabled },
-          ) ?? undefined,
-      ...harnessDynamic,
-      ...(Object.keys(mergedSystemContext).length > 0 ? { systemContext: mergedSystemContext } : {}),
-    },
+    skillContext: sessionToolCtx.skillContext,
+    context: await buildTurnContext({
+      modelLimits: modelMeta ?? undefined,
+      assembled, tools: toolDefs, toolsDisabled: runtimeToolsDisabled,
+      agent: activeUserAgent, subAgents: agentTaskEnabled,
+      workspaceRoot: effectiveWorkspace, memoryDir: MEMORY_DIR,
+      shellCollabActive: sessionToolCtx.shellCollabActive,
+      mcpRuntimeContext: sessionToolCtx.mcpRuntimeContext,
+    }),
     loop: {
       maxRounds: getHarnessMaxRoundsFromEnv(),
       timeout: getHarnessTimeoutMsFromEnv(),
       tokenBudget: getHarnessTokenBudget(),
+      maxContextTokens: modelMeta?.maxContextTokens,
+      compactionCap: modelMeta?.compactionCap,
       maxOutputTokens: modelMeta?.maxOutputTokens,
       signal: abortController.signal,
     },
@@ -617,11 +585,15 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       { pattern: 'fs_operation', permission: 'confirm', reason: 'File system operations require confirmation' },
       ...(unattended ? [windowsDesktopUnattendedDenyRule()] : []),
     ],
-    skipPermissionChecks,
+    skipPermissionChecks: !unattended && skipPermissionChecks,
     compactionThreshold: 40,
     compactionKeepRecent: 10,
     compactionEnableLLMSummary: true,
     memoryDir: MEMORY_DIR,
+    // Only user-authored text can authorize persistence. Exclude filename markers and expanded skills.
+    memoryUserText: message.replace(/\[file:[a-f0-9-]+\][^\r\n]*/gi, '').trim(),
+    memoryDisabled: sessionToolCtx.shellCollabActive || process.env.ICE_EVAL_MODE === '1',
+    onMemoryNotice: notice => broadcastToSession(runSessionId, { type: 'memory_notice', notices: [notice] }),
     fileMemoryManager: sessionToolCtx.shellCollabActive
       ? undefined
       : getGlobalFileMemoryManager() ?? undefined,
@@ -638,15 +610,13 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
   // 若上一轮仍有后台子 Agent 在跑，复用同一个 spawner，让它们跨轮存活。
   const priorSpawner = sessionAgentSpawners.get(runSessionId);
   const agentSpawner = agentTaskEnabled
-    ? (priorSpawner && priorSpawner.hasBackgroundWork()
-        ? priorSpawner
-        : createWebAgentSpawner({
-            sessionId: runSessionId,
-            messageId: userMsgId,
-            llmAdapter,
-            reasoningEffort,
-            harnessFactory: (config, executor) => new Harness(config, executor),
-          }))
+    ? createWebAgentSpawner({
+        sessionId: runSessionId,
+        messageId: userMsgId,
+        llmAdapter,
+        reasoningEffort,
+        harnessFactory: (config, executor) => new Harness(config, executor),
+      }, priorSpawner)
     : undefined;
   if (agentSpawner) {
     harnessConfig.agentSpawner = agentSpawner;
@@ -676,7 +646,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       (msgs, opts) => llmAdapter.chat(msgs, {
         usageSource: 'chat',
         ...opts,
-        signal: abortController.signal,
+        signal: opts.signal ?? abortController.signal,
         sessionId: runSessionId,
         ...(reasoningEffort ? { reasoningEffort } : {}),
       }),
@@ -772,7 +742,7 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
       (msgs, callback, opts) => llmAdapter.stream(msgs, callback, {
         usageSource: 'chat',
         ...opts,
-        signal: abortController.signal,
+        signal: opts.signal ?? abortController.signal,
         sessionId: runSessionId,
         ...(reasoningEffort ? { reasoningEffort } : {}),
       }),
@@ -784,6 +754,14 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     }
 
     let turnAgentMsgId: string | undefined;
+    const visibleContent = joinStopNotice(
+      result.content,
+      describeTaskStopNotice({
+        stopReason: result.loopState.stopReason,
+        completionStatus: result.completionStatus,
+        completionReason: result.completionReason,
+      }),
+    );
     if (!isSessionTombstoned(runSessionId)) {
       setCachedMessages(runSessionId, result.messages);
       await flushStructuredSessionToDisk(SESSIONS_DIR, runSessionId, result.messages);
@@ -834,8 +812,8 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
           : {}),
       };
 
-      if (result.content) {
-        sessionEntries.push({ ...agentBubble, content: result.content });
+      if (visibleContent) {
+        sessionEntries.push({ ...agentBubble, content: visibleContent });
         turnAgentMsgId = agentMsgId;
       } else if (toolTraceBatch.length > 0) {
         sessionEntries.push({
@@ -859,13 +837,8 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
 
     broadcastToSession(runSessionId, { type: 'stream_end' });
 
-    const extractionNotices = harness.flushExtractionNotices();
-    if (extractionNotices.length > 0) {
-      broadcastToSession(runSessionId, { type: 'memory_notice', notices: extractionNotices });
-    }
-
-    if (result.content) {
-      broadcastToSession(runSessionId, { type: 'response', content: result.content });
+    if (visibleContent) {
+      broadcastToSession(runSessionId, { type: 'response', content: visibleContent });
     }
     if (result.loopState.stopReason === 'user_abort') {
       broadcastToSession(runSessionId, { type: 'info', message: '任务已被用户中断' });
@@ -874,16 +847,22 @@ export async function handleChatMessage(input: HandleChatMessageInput): Promise<
     }
     broadcastToSession(runSessionId, {
       type: 'tokenUsage',
-      ...buildTotalTokenUsageWithContext(result.messages, harnessConfig.context.tools ?? [], {
-        lastInputTokens: result.loopState.lastInputTokens,
-        lastOutputTokens: result.loopState.lastOutputTokens,
-      }),
+      ...runWithContextWindow(modelMeta?.maxContextTokens, modelMeta?.compactionCap, () =>
+        buildTotalTokenUsageWithContext(result.messages, harnessConfig.context.tools ?? [], {
+          lastInputTokens: result.loopState.lastInputTokens,
+          lastOutputTokens: result.loopState.lastOutputTokens,
+        })),
       totalInputTokens: result.loopState.totalInputTokens,
       totalOutputTokens: result.loopState.totalOutputTokens,
       ...(turnAgentMsgId ? { messageId: turnAgentMsgId } : {}),
       ...(usedModel ? { usedModel } : {}),
     });
     stopReason = result.loopState.stopReason;
+    input.onStopped?.({
+      stopReason: result.loopState.stopReason,
+      completionStatus: result.completionStatus,
+      completionReason: result.completionReason,
+    });
     input.onFinalContent?.(result.content);
   } finally {
     clearInterval(pulseTimer);

@@ -101,4 +101,6 @@ desktop/_electron_tmp/
 /desktop/assets/icon.png
 /desktop/assets/icon.ico
 
-# 公开发布安装包纳入版本库：releases/windows/*.exe、releases/npm/*.tgz
+# 公开发布安装包：releases/npm/*.tgz 纳入版本库；
+# Windows 安装包走 LFS，配额有限，不纳入版本库（需要时本地构建）
+releases/windows/*.exe

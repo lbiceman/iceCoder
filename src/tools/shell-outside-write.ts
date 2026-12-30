@@ -50,6 +50,7 @@ export interface FindOutsideWorkspaceWritesOptions {
   cwd: string;
   workspaceRoot: string;
   env?: NodeJS.ProcessEnv;
+  includeTemp?: boolean;
 }
 
 interface WalkState {
@@ -57,7 +58,7 @@ interface WalkState {
   cwdKnown: boolean;
   env: NodeJS.ProcessEnv;
   workspaceReal: string;
-  tempReal: string;
+  tempReal?: string;
   outside: Set<string>;
   unresolved: Set<string>;
   seen: Set<string>;
@@ -78,7 +79,7 @@ export function findOutsideWorkspaceWrites(
     cwdKnown: true,
     env,
     workspaceReal: realpathOfNearestExisting(path.resolve(options.workspaceRoot)),
-    tempReal: realpathOfNearestExisting(path.resolve(os.tmpdir())),
+    tempReal: options.includeTemp ? undefined : realpathOfNearestExisting(path.resolve(os.tmpdir())),
     outside,
     unresolved,
     seen: new Set(),
@@ -214,7 +215,7 @@ function noteTarget(raw: string, cwd: string, cwdKnown: boolean, state: WalkStat
 function isAllowedWrite(absPath: string, realTarget: string, state: WalkState): boolean {
   if (resolveMemoryRootForPath(absPath) || resolveMemoryRootForPath(realTarget)) return true;
   if (isUnderRoot(realTarget, state.workspaceReal)) return true;
-  return isUnderRoot(realTarget, state.tempReal);
+  return !!state.tempReal && isUnderRoot(realTarget, state.tempReal);
 }
 
 type ResolvedCommandPath =

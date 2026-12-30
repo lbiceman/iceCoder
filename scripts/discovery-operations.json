@@ -1,0 +1,38 @@
+{
+  "infrastructure": [
+    {"name":"mcp_observability_search_logs","description":"Search application logs by service and timestamp","zh":"检索支付服务昨晚的日志","en":"Look up application logs for checkout"},
+    {"name":"mcp_observability_list_alert_rules","description":"List alert rules for a monitoring project","zh":"帮我罗列现在项目里的告警规则","en":"Which alert rules have we configured?"},
+    {"name":"mcp_observability_delete_alert_rule","description":"Delete an alert rule","zh":"把刚才设置的告警规则删掉","en":"Remove this alert rule"},
+    {"name":"mcp_registry_list_packages","description":"List packages in a project registry","zh":"显示这个项目下所有软件包","en":"Which packages can I install from this registry?"},
+    {"name":"mcp_registry_publish_package","description":"Publish a new package version","zh":"把这个软件包发出去","en":"Ship a new package build"},
+    {"name":"mcp_storage_get_object_metadata","description":"Inspect object metadata in a storage bucket","zh":"查询存储对象的元数据","en":"Get metadata for a stored object"},
+    {"name":"mcp_storage_download_object","description":"Download an object to a local file","zh":"下载对象到本地","en":"Fetch this bucket object to disk"},
+    {"name":"mcp_storage_upload_object","description":"Upload a file to a storage bucket","zh":"上传文件到指定的存储桶","en":"Put my local file into an object bucket"},
+    {"name":"mcp_calendar_find_meeting","description":"Search meetings on the calendar","zh":"找一下日历上这周的会议","en":"Find calendar meetings scheduled for Friday"},
+    {"name":"mcp_calendar_cancel_meeting","description":"Cancel a scheduled meeting","zh":"把明天上午的会议取消掉","en":"Stop a scheduled meeting"},
+    {"name":"mcp_identity_list_roles","description":"List roles assigned to a user","zh":"看一下这个用户拥有哪些角色","en":"Show all roles for this user"},
+    {"name":"mcp_identity_get_role_permissions","description":"Read permissions granted by a role","zh":"这个角色有哪些权限","en":"Which permissions does this role grant?"},
+    {"name":"mcp_cluster_list_pods","description":"List pods in a cluster","zh":"列出集群中的所有 Pod","en":"Show every pod in the cluster"},
+    {"name":"mcp_cluster_restart_container","description":"Restart a container belonging to a pod","zh":"把该容器重新启动一下","en":"Reboot one container in this pod"},
+    {"name":"mcp_chat_find_channels","description":"Search team chat channels by name","zh":"按名字查找聊天频道","en":"Find a team channel by name"},
+    {"name":"mcp_chat_send_notification","description":"Send a notification to a chat channel","zh":"发一条通知到团队频道","en":"Send this channel a notification"}
+  ],
+  "operations": [
+    {"name":"mcp_flags_get_rollout","description":"Read the current rollout percentage of a feature flag in an environment.","en":"What percentage of users have the new checkout feature flag enabled?","zh":"查看新版结账功能开关的灰度比例","readOnly":true,"zhAlt":"帮我看看新功能现在放量到多少了"},
+    {"name":"mcp_flags_set_rollout","description":"Change the rollout percentage of a feature flag for an environment.","en":"Change the checkout feature rollout to 20 percent.","zh":"把结账功能的灰度比例调整到百分之二十","readOnly":false,"zhAlt":"把灰度放量调到 10%"},
+    {"name":"mcp_queue_inspect_depth","description":"Get the current number of pending messages in a queue.","en":"How many messages are waiting in the email queue?","zh":"查邮件队列里积压了多少条消息","readOnly":true,"zhAlt":"邮件的消息队列还有多少没处理"},
+    {"name":"mcp_queue_purge_messages","description":"Remove all pending messages from a queue.","en":"Clear all pending messages from the stale import queue.","zh":"清空旧导入队列里所有待处理的消息","readOnly":false,"zhAlt":"把消息队列里等着处理的全都清掉"},
+    {"name":"mcp_dns_list_records","description":"List the DNS records for a hosted domain.","en":"Show the DNS records configured on the domain.","zh":"查看域名的 DNS 解析记录","readOnly":true,"zhAlt":"域名下面都有哪些解析项"},
+    {"name":"mcp_dns_create_record","description":"Create a DNS record for a hosted domain.","en":"Add a new DNS CNAME for the docs host.","zh":"新增一条文档站的 DNS 别名记录","readOnly":false,"zhAlt":"给网站域名加一条 CNAME"},
+    {"name":"mcp_backups_list_snapshots","description":"List available database backup snapshots with creation dates.","en":"Which backup snapshots of the billing database exist?","zh":"列出账单数据库已有的备份快照","readOnly":true,"zhAlt":"看看数据库有什么快照可以用"},
+    {"name":"mcp_backups_restore_snapshot","description":"Restore a database from a selected backup snapshot.","en":"Restore the staging database from yesterday’s snapshot.","zh":"用昨天的快照恢复测试数据库","readOnly":false,"zhAlt":"从最近一次备份还原数据库"},
+    {"name":"mcp_registry_get_manifest","description":"Read the manifest for a tagged container image.","en":"Show the manifest of the container image tagged stable.","zh":"读取 stable 标签对应的容器镜像清单","readOnly":true,"zhAlt":"查看这个镜像的 manifest"},
+    {"name":"mcp_registry_delete_tag","description":"Delete a container image tag in the registry.","en":"Remove the obsolete tag from this container image.","zh":"删除容器镜像的旧标签","readOnly":false,"zhAlt":"去掉旧的镜像标签"},
+    {"name":"mcp_hooks_list_deliveries","description":"List recent webhook deliveries with response codes for a repository.","en":"Show the latest webhook deliveries and their status codes.","zh":"查看仓库最近的 Webhook 投递记录和响应码","readOnly":true,"zhAlt":"列出仓库钩子最近的投递历史"},
+    {"name":"mcp_hooks_redeliver","description":"Retry delivery of a selected repository webhook event.","en":"Resend yesterday’s failed webhook delivery.","zh":"重新投递昨天失败的 Webhook 事件","readOnly":false,"zhAlt":"重发失败的 webhook 回调"},
+    {"name":"mcp_oncall_get_schedule","description":"Read the current on-call rotation schedule for a service.","en":"Who is on call for the payments service tonight?","zh":"查询支付服务今晚的值班人员","readOnly":true,"zhAlt":"今晚支付这边谁当班"},
+    {"name":"mcp_oncall_override_shift","description":"Override a shift in the on-call rotation schedule.","en":"Replace the on-call engineer for tomorrow’s shift.","zh":"替换明天排班表中的值班工程师","readOnly":false,"zhAlt":"明天的值班换一个人"},
+    {"name":"mcp_metrics_get_dashboard","description":"Retrieve a monitoring dashboard by its name.","en":"Open the latency dashboard in our monitoring system.","zh":"查看监控系统的延迟仪表盘","readOnly":true,"zhAlt":"打开服务监控面板看看"},
+    {"name":"mcp_metrics_create_dashboard","description":"Create a monitoring dashboard with charts.","en":"Make a new monitoring dashboard for database performance.","zh":"新建数据库性能监控仪表盘","readOnly":false,"zhAlt":"给数据库建一个新的监控看板"}
+  ]
+}

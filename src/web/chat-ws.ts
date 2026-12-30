@@ -14,6 +14,9 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'http';
 import { URL } from 'url';
+import { loadSessionIndex } from './session-index-store.js';
+import { isSafeSessionId } from './session-id-guard.js';
+import { attachWorkspaceTerminals, closeWorkspaceTerminals } from './workspace-terminal.js';
 import { getSession, markSessionConnected } from './routes/remote.js';
 import { readFirstSessionIdFromIndex, registerSessionListLiveSync } from './routes/sessions.js';
 import type { Orchestrator } from '../core/orchestrator.js';
@@ -30,6 +33,8 @@ import { clearPendingNotesForSession } from '../session/pending-note.js';
 import { clearHarnessRuntimeState } from '../harness/harness-runtime-registry.js';
 import { clearIntentCheckpointTurnsForSession } from '../harness/intent-checkpoint-turn-snapshot.js';
 import { releaseProjectCheckpointWriteState } from '../harness/project-checkpoint-store.js';
+import { bumpSessionContextWriteEpoch } from '../harness/session-context-write-gate.js';
+import { forgetSessionMemoryRuntime } from '../harness/session-memory-runtime.js';
 import { resetSessionLongTermMemoryWriteCaps } from '../memory/file-memory/memory-write-pipeline.js';
 import {
   addChatClient,
@@ -37,7 +42,6 @@ import {
   broadcastTunnelReady,
   clearBroadcastState,
   getMcpReadySnapshot,
-  getSubscribedSessionId,
   getTunnelReadySnapshot,
   removeChatClient,
   sendJSON,
@@ -48,6 +52,7 @@ import {
 import { detachBgTaskPusher, rebindBgTaskPusher, unwireBgTasksDiskSync, buildBgTasksForSession } from './chat-ws-bg-tasks.js';
 import { clearAllConfirms, purgeSessionConfirms, replayPendingConfirmsToWs } from './chat-ws-confirm.js';
 import { createInboundMessageHandler } from './chat-ws-inbound.js';
+import { deliveryServerId } from './chat-delivery.js';
 import { notifyTaskQueueUpdated } from './chat-ws-loop.js';
 import {
   buildConnectedPayloadExtras,
@@ -104,6 +109,7 @@ export { notifyTaskQueueUpdated };
  * 若删的是 active session，调用方应先 `switch_session` 到其它会话。
  */
 export function purgeSessionRuntimeCaches(sessionId: string): void {
+  closeWorkspaceTerminals(sessionId);
   purgeSessionMaps(sessionId);
   clearHarnessRuntimeState(sessionId);
   // 先杀 shell 子进程（前台 + 后台），再 abort harness，避免 abort 收尾期间命令仍在跑。
@@ -115,9 +121,13 @@ export function purgeSessionRuntimeCaches(sessionId: string): void {
   try { disposeBackgroundTaskManagerForSession(sessionId); } catch { /* ignore */ }
   unwireBgTasksDiskSync(sessionId);
   void clearSessionBgTasks(SESSIONS_DIR, sessionId).catch(() => {});
-  try { void getTaskQueueManager(SESSIONS_DIR).clearSession(sessionId); } catch { /* ignore */ }
+  void getTaskQueueManager(SESSIONS_DIR).clearSession(sessionId).catch(err => {
+    console.warn('[chat-ws] Failed to clear session queue', sessionId, err);
+  });
   clearPendingNotesForSession(sessionId);
   releaseProjectCheckpointWriteState(SESSIONS_DIR, sessionId);
+  bumpSessionContextWriteEpoch(sessionId);
+  forgetSessionMemoryRuntime(sessionId);
   resetSessionLongTermMemoryWriteCaps(sessionId);
   void deleteSessionImagesCache(sessionId).catch(() => {});
 }
@@ -144,6 +154,7 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
   startStructuredCacheEviction();
 
   const wss = new WebSocketServer({ noServer: true });
+  attachWorkspaceTerminals(server, SESSIONS_DIR, options.isSetupRequired);
 
   server.on('upgrade', (request, socket, head) => {
     try {
@@ -183,93 +194,85 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
   });
 
   wss.on('connection', async (ws: WebSocket, request) => {
-    await ensureActiveSessionBootstrapped();
-
-    let isRemote = false;
+    // Older clients may send during bootstrap. Apply stream backpressure until
+    // the subscription and inbound listener exist instead of dropping frames.
+    ws.pause();
+    ws.on('error', err => console.debug('[chat-ws] WebSocket 连接错误:', err.message));
     try {
-      const reqUrl = new URL(request.url || '', 'http://localhost');
-      isRemote = Boolean(reqUrl.searchParams.get('token'));
-    } catch (err) {
-      console.warn('[chat-ws] remote session detect skipped:', err);
-    }
+      await ensureActiveSessionBootstrapped();
 
-    // 扫码连接只订阅列表第一项，不改进程级聚焦，避免打断 PC 正在看的会话流式。
-    const subscribeSid = isRemote
-      ? await readFirstSessionIdFromIndex()
-      : getActiveSessionId();
+      let isRemote = false;
+      let sequenced = false;
+      let resume: string | null = null;
+      try {
+        const reqUrl = new URL(request.url || '', 'http://localhost');
+        sequenced = reqUrl.searchParams.get('seq') === '1';
+        const token = reqUrl.searchParams.get('token');
+        isRemote = Boolean(token);
+        const remote = token ? getSession(token) : undefined;
+        if (token && !remote) { ws.close(1008, 'Remote link expired'); return; }
+        resume = reqUrl.searchParams.get('resume') || remote?.chatSessionId || null;
+      } catch (err) {
+        console.warn('[chat-ws] remote session detect skipped:', err);
+      }
 
-    addChatClient(ws);
-    subscribeWsToSession(ws, subscribeSid);
-    void rebindBgTaskPusher(subscribeSid).catch(() => {});
-    startChatRuntimePrewarm();
-    ws.once('close', () => {
-      removeChatClient(ws);
-      unsubscribeWsFromAll(ws);
-    });
+      // 手机只订阅目标会话，不改变桌面聚焦。旧链接仍可回退至列表第一项。
+      const canResume = resume && isSafeSessionId(resume) && !isSessionTombstoned(resume)
+        && (await loadSessionIndex()).some(s => s.id === resume);
+      const subscribeSid = canResume && resume ? resume : isRemote
+        ? await readFirstSessionIdFromIndex()
+        : getActiveSessionId();
 
-    const features = { executionPlan: true };
-    const sid = getSubscribedSessionId(ws) || subscribeSid;
-    const runningTurn = snapshotRunningTurn(sid);
-    const runtimeExtras = await buildConnectedPayloadExtras(sid);
-    const bgTasks = await buildBgTasksForSession(sid);
-    const [shellCollabExtras, agentModeExtras] = await Promise.all([
-      buildShellCollabWsExtras(sid),
-      buildAgentModeWsExtras(sid),
-    ]);
-    const mcpReadySnapshot = getMcpReadySnapshot();
-    const tunnelReadySnapshot = getTunnelReadySnapshot();
-    const sessionRunStates = buildSessionRunStatesSnapshot();
-    try {
-      const [meta, workspace] = await Promise.all([
-        resolveDefaultChatModelMeta(),
-        resolveSessionWorkspacePayload(sid),
+      if (ws.readyState !== WebSocket.OPEN) return;
+      startChatRuntimePrewarm();
+      const sid = subscribeSid;
+      const [runtimeExtras, bgTasks, shellCollabExtras, agentModeExtras, meta, workspace] = await Promise.all([
+        buildConnectedPayloadExtras(sid), buildBgTasksForSession(sid),
+        buildShellCollabWsExtras(sid), buildAgentModeWsExtras(sid),
+        resolveDefaultChatModelMeta().catch(() => undefined),
+        resolveSessionWorkspacePayload(sid).catch(() => ({workspaceRoot: DEFAULT_WORK_DIR, defaultWorkDir: DEFAULT_WORK_DIR})),
       ]);
+      if (ws.readyState !== WebSocket.OPEN) return;
+      // Take the live snapshot and attach the stream in one synchronous turn.
+      // A delta delivered during bootstrap must not precede its older snapshot.
+      const runningTurn = snapshotRunningTurn(sid);
+      const mcpReadySnapshot = getMcpReadySnapshot();
+      const tunnelReadySnapshot = getTunnelReadySnapshot();
+      addChatClient(ws, sequenced);
+      ws.once('close', () => {
+        removeChatClient(ws);
+        unsubscribeWsFromAll(ws);
+      });
       sendJSON(ws, {
         type: 'connected',
         message: '连接成功',
-        features,
+        features: { executionPlan: true, deliveryServerId, deliveryCheck: true,
+          ...(resume && !canResume ? { resumeUnavailable:true } : {}) },
         activeSessionId: sid,
-        sessionRunStates,
+        sessionRunStates: buildSessionRunStatesSnapshot(),
         ...(meta ? { modelContext: meta } : {}),
-        ...workspace,
-        ...shellCollabExtras,
-        ...agentModeExtras,
+        ...workspace, ...shellCollabExtras, ...agentModeExtras,
         ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
         ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
         ...(runningTurn ? { runningTurn } : {}),
-        bgTasks,
-        ...runtimeExtras,
+        bgTasks, ...runtimeExtras,
       });
-    } catch {
-      sendJSON(ws, {
-        type: 'connected',
-        message: '连接成功',
-        features,
-        activeSessionId: sid,
-        sessionRunStates,
-        workspaceRoot: DEFAULT_WORK_DIR,
-        defaultWorkDir: DEFAULT_WORK_DIR,
-        ...shellCollabExtras,
-        ...agentModeExtras,
-        ...(mcpReadySnapshot ? { mcpReady: mcpReadySnapshot } : {}),
-        ...(tunnelReadySnapshot ? { tunnelReady: tunnelReadySnapshot } : {}),
-        ...(runningTurn ? { runningTurn } : {}),
-        bgTasks,
-        ...runtimeExtras,
+      subscribeWsToSession(ws, sid);
+      void rebindBgTaskPusher(sid).catch(() => {});
+      if (runningTurn?.isProcessing) {
+        sendJSON(ws, { type: 'status', status: 'processing', sessionId: sid });
+      }
+      replayPendingConfirmsToWs(ws, sid);
+
+      ws.on('message', (data) => {
+        void inbound(ws, data);
       });
+    } catch (error) {
+      console.warn('[chat-ws] 会话初始化失败', error);
+      ws.close(1011, 'Initialization failed');
+    } finally {
+      ws.resume();
     }
-    if (runningTurn?.isProcessing) {
-      sendJSON(ws, { type: 'status', status: 'processing', sessionId: sid });
-    }
-    replayPendingConfirmsToWs(ws, sid);
-
-    ws.on('message', (data) => {
-      void inbound(ws, data);
-    });
-
-    ws.on('error', (err) => {
-      console.debug('[chat-ws] WebSocket 连接错误:', err instanceof Error ? err.message : err);
-    });
   });
 }
 
@@ -277,6 +280,7 @@ export function attachChatWebSocket(server: Server, options: ChatWSOptions): voi
  * 清理聊天系统资源（优雅关闭时调用）。
  */
 export function cleanupChatResources(): void {
+  closeWorkspaceTerminals();
   try { stopAllShellWork('app shutdown'); } catch { /* ignore */ }
   detachBgTaskPusher();
   clearRuntimeOnShutdown();

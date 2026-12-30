@@ -14,6 +14,7 @@ export function toolExecutionUserHint(toolName: string): string {
     run_command: '正在执行命令…',
     fs_operation: '正在操作文件或目录…',
     fetch_url: '正在请求 URL…',
+    browser: '正在操作侧边栏浏览器…',
     web_search: '正在联网搜索…',
     git: '正在执行 git…',
     browse_directory: '正在浏览目录…',
@@ -53,6 +54,10 @@ export function buildLlmRoundLogFields(
 export function isRetryableError(error: unknown): boolean {
   // 用户主动中断不重试 — 否则 Stop 后还会等指数退避 sleep
   if (isAbortError(error)) return false;
+  const status = (error as { status?: unknown } | null)?.status;
+  if (typeof status === 'number' && status >= 400) {
+    return status === 408 || status === 409 || status === 429 || status >= 500 && status < 600;
+  }
   if (error instanceof Error) {
     const msg = error.message.toLowerCase();
     // 网络错误（含 OpenAI / MiniMax 等流式 SDK 在 socket 断开时抛出的 "Connection error."）
@@ -63,9 +68,9 @@ export function isRetryableError(error: unknown): boolean {
       || msg.includes('connection error') || msg.includes('connection reset')
       || msg.includes('connection closed') || msg.includes('connection aborted')) return true;
     // 限流
-    if (msg.includes('rate limit') || msg.includes('429') || msg.includes('too many requests')) return true;
+    if (msg.includes('rate limit') || /\b429\b/.test(msg) || msg.includes('too many requests')) return true;
     // 服务端错误
-    if (msg.includes('500') || msg.includes('502') || msg.includes('503') || msg.includes('overloaded')) return true;
+    if (/\b(?:408|500|502|503|504|529)\b/.test(msg) || msg.includes('overloaded')) return true;
   }
   return false;
 }

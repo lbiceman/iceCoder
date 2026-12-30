@@ -1,16 +1,21 @@
 import type { LLMResponse } from '../llm/types.js';
+import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
+import { pendingObservedEdit } from './document-deliverable.js';
+import { changedAfterInspection, needsManualReceipt, pendingPathSummary, pendingEffectSummary } from './interrupted-writes.js';
+import { stableFailureOutput, verificationEvidence } from './verification-digest.js';
 import { buildTotalTokenUsageWithContext } from './context-usage-display.js';
 import { shouldApplyCasualHarness } from './casual-mode.js';
+import { resolveVerificationPlan, skipsAutomaticVerification } from './verification-plan.js';
 import type { CheckpointDeps } from './harness-checkpoint.js';
 import { recordTelemetrySummary, saveTaskCheckpoint } from './harness-checkpoint.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
 import {
   MAX_EMPTY_RESPONSE_RETRIES,
-  MAX_OUTPUT_TOKENS_RECOVERY_LIMIT,
   MAX_REASONING_ONLY_RECOVERY,
   MAX_STOP_HOOK_CONTINUATIONS,
   VERIFICATION_CONTINUATION_MAX,
 } from './harness-constants.js';
+import { decideOutputLimitRecovery, resumableOutputLimitText } from './output-limit-recovery.js';
 import { RECOVERY_BUDGET } from './recovery-budget.js';
 import type { HarnessMemoryIntegration } from './harness-memory.js';
 import { hasAssistantToolCallAfterLatestRealUser } from './harness-message-utils.js';
@@ -39,7 +44,6 @@ import {
   type CompletionReason,
   type CompletionStatus,
 } from './completion-state.js';
-import { hasEngineeringTestTargets } from './document-deliverable.js';
 import {
   executeStopVerificationPlan,
   type StopVerificationResult,
@@ -72,6 +76,7 @@ function pushAssistantForHistory(
 }
 
 export interface NoToolRoundDeps extends CheckpointDeps, ResilienceBridgeDeps {
+  team?: import('./agents/team-board.js').TeamBoard;
   loopController: LoopController;
   memoryIntegration: HarnessMemoryIntegration;
   stopHookManager: StopHookManager;
@@ -79,7 +84,7 @@ export interface NoToolRoundDeps extends CheckpointDeps, ResilienceBridgeDeps {
   toolExecutor?: ToolExecutor;
   permissionRules?: ToolPermissionRule[];
   skipPermissionChecks?: boolean;
-  onConfirm?: (toolName: string, args: Record<string, any>) => Promise<boolean>;
+  onConfirm?: (toolName: string, args: Record<string, any>, signal?: AbortSignal) => Promise<boolean>;
   onShellMandatoryConfirm?: (
     request: import('./harness-permission-runtime.js').ShellMandatoryConfirmRequest,
   ) => Promise<boolean>;
@@ -191,34 +196,30 @@ export async function handleNoToolCalls(
     state.justCompacted = false;
   }
 
-  if (
-    response.finishReason === 'length'
-    && state.maxOutputTokensRecoveryCount < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
-  ) {
+  if (response.finishReason === 'length') {
+    const decision = decideOutputLimitRecovery(response, state.maxOutputTokensRecoveryCount);
+    if (decision.type === 'stop') {
+      if (decision.content) msgs.push({ role: 'assistant', content: decision.content });
+      return finishNoToolRound(deps, args, {
+        status: 'interrupted',
+        reason: 'max_output_tokens',
+        stopReason: 'max_output_tokens',
+        content: decision.content,
+        assistantAlreadyRecorded: true,
+      });
+    }
+
     state.maxOutputTokensRecoveryCount++;
     console.log(
-      `[harness] max-output-tokens 恢复 (${state.maxOutputTokensRecoveryCount}/${MAX_OUTPUT_TOKENS_RECOVERY_LIMIT})`,
+      `[harness] max-output-tokens 恢复 ${decision.type} (${state.maxOutputTokensRecoveryCount})`,
     );
-
-    pushAssistantForHistory(msgs, response);
-    msgs.push({
-      role: 'user',
-      content: 'Continue directly — do not apologize, do not restate previous content. If the last response was cut off mid-way, continue from where it left off. Split remaining work into smaller steps.',
-    });
+    if (decision.keepAssistant) {
+      const kept = resumableOutputLimitText(response.content);
+      if (kept) msgs.push({ role: 'assistant', content: kept });
+    }
+    msgs.push({ role: 'user', content: decision.prompt });
     state.transition = 'max_output_tokens_recovery';
     return { action: 'continue' };
-  }
-
-  if (
-    response.finishReason === 'length'
-    && state.maxOutputTokensRecoveryCount >= MAX_OUTPUT_TOKENS_RECOVERY_LIMIT
-  ) {
-    return finishNoToolRound(deps, args, {
-      status: 'interrupted',
-      reason: 'max_output_tokens',
-      stopReason: 'max_output_tokens',
-      content: sanitizeAssistantContentForUser(response.content),
-    });
   }
 
   if (
@@ -288,19 +289,104 @@ export async function handleNoToolCalls(
 
   const taskSnap = state.taskState.snapshot();
   const workspaceRoot = deps.workspaceRoot;
-  const pendingWork = hasPendingWork(taskSnap, workspaceRoot);
+  const pendingWork = !state.recoveredOutputsChecked && hasPendingWork(taskSnap, workspaceRoot);
+  const jobs = deps.skipCompletionGate ? [] : deps.team?.unfinished() ?? [];
+  // A restricted agent losing read_file must not turn an unrelated observation into delivery evidence.
+  if (state.inspectedVersions?.size) {
+    const stale = workspaceRoot ? await changedAfterInspection(workspaceRoot, state.inspectedVersions)
+      : [...state.inspectedVersions.keys()];
+    if (stale.length) {
+      for (const file of stale) state.inspectedVersions.delete(file);
+      state.interruptedTargets = [...new Set([...(state.interruptedTargets ?? []), ...stale])];
+      state.recoveredOutputsChecked = false;
+    }
+  }
+  const unread = state.interruptedTargets ?? [];
+  const canInspect = currentTools.some(tool => tool.name === 'read_file');
+  // Uncertain external writes and worker receipts survive even in unattended runs.
+  const manual = state.interruptedEffects?.filter(needsManualReceipt) ?? [];
+  const needsInspection = manual.length > 0 || state.interruptedEffects?.some(key => key.startsWith('mcp:')) ||
+    (!deps.skipCompletionGate && (unread.length > 0 || state.interruptedEffects?.length));
+  if (jobs.length || needsInspection) {
+    const openItems = [
+      ...(unread.length ? [(canInspect ? 'Check pending outputs with read_file without offset or limit. If missing, verify the original request before repairing: ' :
+        'Pending files require inspection in a session with read_file available: ') + pendingPathSummary(unread)] : []),
+      ...(jobs.length ? ['Unfinished team jobs: ' + jobs.join(', ') + '. Check agent_team list. Verify needsReview results in dependency order, then accept or reopen. Finish or reassign ready jobs. Do not poll a running worker.'] : []),
+      ...(state.interruptedEffects?.some(item => item.startsWith('browser:review:'))
+        ? ['Take a fresh browser snapshot of the original tab. Check the actual result, not just a changed page. If unchanged or unclear, report uncertainty. Never submit twice.'] : []),
+      ...(needsInspection && state.interruptedEffects?.length ? ['Interrupted tools without confirmed results: ' + pendingEffectSummary(state.interruptedEffects) +
+        '. Inspect the affected files, process or external receipts before reporting completion. Never blindly replay a write.'] : []),
+    ].join('\n');
+    const madeProgress = jobs.length > 0 && jobs.length < (state.remindedTeamJobs ?? 0);
+    if (currentTools.length && (!unread.length || canInspect) && (!state.deliveryCheckIssued || madeProgress)) {
+      state.deliveryCheckIssued = true;
+      state.remindedTeamJobs = jobs.length;
+      pushAssistantForHistory(msgs, response);
+      injectContinuationUserMessage(deps, state, msgs, '[System] ' + openItems);
+      state.transition = 'no_tool_execution_recovery';
+      return { action: 'continue' };
+    }
+    // An explicit human acknowledgement is the only fallback for missing IDs.
+    // Never synthesize tool evidence or accept unseen rows of a paged list.
+    if (manual.length && deps.onConfirm && !deps.skipCompletionGate && !deps.abortSignal?.aborted) {
+      const operations = manual.slice(0, 8);
+      const approved = await deps.onConfirm('recovery_receipt', { operations }, deps.abortSignal).catch(() => false);
+      if (approved === true && !deps.abortSignal?.aborted) {
+        state.interruptedEffects = state.interruptedEffects?.filter(item => !operations.includes(item));
+        for (const outcome of state.operationOutcomes?.list() ?? []) {
+          if (outcome.toolName !== 'browser' || outcome.status !== 'pending' ||
+              !outcome.receipt?.operationId || !operations.includes(outcome.receipt.operationId)) continue;
+          state.operationOutcomes?.record({...outcome, status:'completed', disposition:'executed',
+            error:undefined, receipt:{...outcome.receipt, summary:'User verified the interrupted operation.'}});
+        }
+        pushAssistantForHistory(msgs, response);
+        injectContinuationUserMessage(deps, state, msgs, '[System] User independently confirmed these interrupted results: '
+          + operations.join(', ') + '. Do not repeat them. Check remaining obligations before finishing.');
+        state.deliveryCheckIssued = false;
+        return { action: 'continue' };
+      }
+    }
+    const reason = /\p{Script=Han}/u.test(userMessage) ? [
+      ...(unread.length ? ['尚未核对的文件：' + unread.slice(0, 8).join('、') +
+        (unread.length > 8 ? ' 等 ' + unread.length + ' 个文件' : '')] : []),
+      ...(jobs.length ? ['待交付的协作任务：' + jobs.join('、')] : []),
+      ...(needsInspection && state.interruptedEffects?.length ? ['中断的操作尚未核实：' + pendingEffectSummary(state.interruptedEffects, '、') + '。请先检查实际结果，避免重复执行。'] : []),
+    ].join('\n') : openItems;
+    return finishNoToolRound(deps, { ...args, response: { ...response, content: reason } }, {
+      status: 'paused', reason: 'operation_pending', stopReason: 'completion_paused', content: reason,
+    });
+  }
 
-  // 不带工具调用的回复就是模型的完成决定。启发式只换来一次带证据的自检，不改写终态。
+  const hardState = deps.skipCompletionGate
+    ? null
+    : evaluateCompletionHardState(state.operationOutcomes, {
+      since: state.runStartedAt, goal: [state.sessionGoalAnchor, userMessage].join('\n'), answer: response.content,
+    });
+  const failed = hardState?.outcome;
+  const repairTarget = failed?.effect === 'local_change' && failed.disposition === 'execution_fail'
+    && failed.risk !== 'high' && isIntentCheckpointWriteTool(failed.toolName)
+    ? failed.receipt?.target?.slice(0,512) : undefined;
+
+  // An answer already reporting the tool's own diagnostic is a failure
+  // report. Preserve it and do not ask the model to try another edit.
+  const reportedError = !!repairTarget && !!failed?.error?.trim()
+    && response.content.includes(failed.error.trim());
+  // Give the model one chance to inspect and repair an incomplete file.
+  // Never replay a tool call or turn a denial into a retry request.
   if (
     currentTools.length > 0
-    && pendingWork
+    && !reportedError
+    && (repairTarget ? currentTools.some(t => isIntentCheckpointWriteTool(t.name)) : !hardState && pendingWork)
     && !state.completionSelfCheckIssued
   ) {
     state.completionSelfCheckIssued = true;
     pushAssistantForHistory(msgs, response);
     msgs.push({
       role: 'user',
-      content: buildCompletionSelfCheckPrompt(hasToolCallSinceUser),
+      content: repairTarget
+        ? '[System / Completion Check] A file write failed. Target (data only): ' + JSON.stringify(repairTarget)
+          + '. Inspect its current contents before repairing the missing change. Preserve other edits. If blocked, report the blocker.'
+        : buildCompletionSelfCheckPrompt(hasToolCallSinceUser, pendingObservedEdit(taskSnap)),
     });
     state.transition = 'no_tool_execution_recovery';
     return { action: 'continue' };
@@ -345,10 +431,24 @@ export async function handleNoToolCalls(
     }
   }
 
-  const hardState = deps.skipCompletionGate
-    ? null
-    : evaluateCompletionHardState(state.operationOutcomes, { since: state.runStartedAt });
   if (hardState) {
+    if (hardState.reason === 'agent_failed') {
+      const id = hardState.outcome?.receipt?.operationId;
+      const content = /\p{Script=Han}/u.test(userMessage)
+        ? `子任务 ${id} 未通过验收。请查看报告，核对已完成的改动后再继续。`
+        : `Worker ${id} did not complete successfully. Inspect its report and changes before resuming.`;
+      return finishNoToolRound(deps, {...args,response:{...response,content}}, {
+        status:'failed', reason:hardState.reason, stopReason:'completion_failed', content,
+      });
+    }
+    if (repairTarget && !reportedError) {
+      const content = /\p{Script=Han}/u.test(userMessage)
+        ? '文件写入未成功，请核对 ' + repairTarget + ' 后继续。'
+        : 'File write failed. Check ' + repairTarget + ' before continuing.';
+      return finishNoToolRound(deps,{...args,response:{...response,content}},{
+        status:'failed',reason:hardState.reason,stopReason:'completion_failed',content,
+      });
+    }
     return finishNoToolRound(deps, args, {
       status: hardState.status,
       reason: hardState.reason,
@@ -362,8 +462,17 @@ export async function handleNoToolCalls(
   state.stopHookContinuationCount = 0;
   state.verificationState ??= createVerificationRuntimeState();
   syncVerificationWorkspaceMutation(state.verificationState, state.taskState);
-  const resolution = state.verificationPlanResolution ?? { kind: 'unavailable' as const };
-  const hasEngineeringChanges = hasEngineeringTestTargets(taskSnap.filesChanged);
+  let resolution = state.verificationPlanResolution ?? { kind: 'unavailable' as const };
+  const targets = state.taskState.verificationTargets();
+  const hasEngineeringChanges = targets.length > 0;
+  const requiresDefaultChecks = hasEngineeringChanges &&
+    (taskSnap.workspaceMutationVersion > 0 || !!taskSnap.verificationPaths?.length);
+  // The run may have created a manifest or changed just one language in a mixed repo.
+  if (workspaceRoot && requiresDefaultChecks
+    && (resolution.kind === 'unavailable' || (resolution.kind === 'resolved' && resolution.plan.source === 'runtime_default'))) {
+    const detected = await resolveVerificationPlan({ goal: '', workspaceRoot, changedFiles: targets });
+    state.verificationPlanResolution = resolution = detected;
+  }
 
   if (resolution.kind === 'invalid') {
     return finishNoToolRound(deps, args, {
@@ -376,10 +485,21 @@ export async function handleNoToolCalls(
 
   const hasExplicitUserPlan = resolution.kind === 'resolved'
     && resolution.plan.source === 'user';
+  // The user can scope a task to editing alone. Do not run a discovered project
+  // command or issue a verification receipt. Explicit obligations still take precedence.
+  if (hasEngineeringChanges && !hasExplicitUserPlan && skipsAutomaticVerification(userMessage)) {
+    const failed = state.verificationState.lastResult?.status === 'failed';
+    return finishNoToolRound(deps, args, {
+      status: failed ? 'completed_unverified' : 'completed',
+      reason: failed ? 'verification_failed' : 'verification_not_required',
+      stopReason: 'model_done',
+      content: sanitizeAssistantContentForUser(response.content),
+    });
+  }
   // question / inspect / 纯阅读直接结束；严格用户验收 marker 则按 test-only 任务执行。
   if (
     (taskSnap.intent === 'question' || taskSnap.intent === 'inspect')
-    && !hasExplicitUserPlan
+    && !hasExplicitUserPlan && !hasEngineeringChanges
   ) {
     return finishNoToolRound(deps, args, {
       status: 'completed',
@@ -403,11 +523,7 @@ export async function handleNoToolCalls(
   const plan = resolution.plan;
   const mustRunPlan = plan.source === 'user'
     || plan.source === 'project' // 旧 checkpoint；新解析不再产出 project
-    || (
-      plan.source === 'runtime_default'
-      && hasEngineeringChanges
-      && taskSnap.workspaceMutationVersion > 0
-    );
+    || (plan.source === 'runtime_default' && requiresDefaultChecks);
   if (!mustRunPlan) {
     return finishNoToolRound(deps, args, {
       status: hasEngineeringChanges ? 'completed_unverified' : 'completed',
@@ -420,12 +536,27 @@ export async function handleNoToolCalls(
   }
 
   if (isVerificationFresh(state.verificationState, plan.fingerprint)) {
-    return finishNoToolRound(deps, args, {
-      status: 'completed',
-      reason: 'verification_passed',
-      stopReason: 'model_done',
-      content: sanitizeAssistantContentForUser(response.content),
-    });
+    const manager = deps.checkpointManager;
+    if (!manager || await manager.matchesVerification(state.verificationState).catch(() => false)) {
+      return finishNoToolRound(deps, args, {
+        status: 'completed',
+        reason: 'verification_passed',
+        stopReason: 'model_done',
+        content: sanitizeAssistantContentForUser(response.content),
+      });
+    }
+    state.verificationState = createVerificationRuntimeState();
+    syncVerificationWorkspaceMutation(state.verificationState,state.taskState);
+    if (plan.source !== 'runtime_default') {
+      // Explicit commands can have side effects. Never silently replay a
+      // completed command just because its inputs have since changed.
+      const content = /\p{Script=Han}/u.test(userMessage)
+        ? '验收后工作区已变化或无法核对原快照。已暂停，未重复执行指定命令。'
+        : 'Verification inputs changed or could not be checked. Paused without repeating the requested command.';
+      return finishNoToolRound(deps,{...args,response:{...response,content}},{
+        status:'paused',reason:'verification_unavailable',stopReason:'completion_paused',content,
+      });
+    }
   }
 
   // 正文是结束提议；先写入历史，再走与普通工具轮相同的权限与执行链做确定性验收。
@@ -437,6 +568,10 @@ export async function handleNoToolCalls(
         plan,
         taskState: state.taskState,
         verificationState: state.verificationState,
+        checkpointPath: deps.checkpointManager?.checkpointPath,
+        onBatchComplete: async () => {
+          return await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage), msgs, state) !== 'failed';
+        },
         executeToolCall: createHarnessVerificationToolAdapter({
           deps: deps as ToolExecutorDeps,
           state,
@@ -469,8 +604,8 @@ export async function handleNoToolCalls(
   if (stopVerification.status === 'aborted') {
     return finishNoToolRound(deps, args, {
       status: 'interrupted',
-      reason: 'verification_unavailable',
-      stopReason: 'user_abort',
+      reason: deps.loopController.abortReason() === 'timeout' ? 'timeout' : 'verification_unavailable',
+      stopReason: deps.loopController.abortReason(),
       content: sanitizeAssistantContentForUser(response.content),
       assistantAlreadyRecorded: true,
     });
@@ -516,11 +651,22 @@ export async function handleNoToolCalls(
   }
 
   const explicit = plan.source === 'user' || plan.source === 'project';
+  if (stopVerification.reason === 'checkpoint_failed' || stopVerification.reason === 'workspace_mutated') {
+    const zh = /\p{Script=Han}/u.test(userMessage);
+    const content = stopVerification.reason === 'checkpoint_failed'
+      ? (zh ? '验收进度保存失败，已暂停后续检查。' : 'Verification paused because its checkpoint could not be saved.')
+      : (zh ? '验收期间工作区发生变化，结果已失效。' : 'The workspace changed during verification. The result is stale.');
+    return finishNoToolRound(deps,args,{status:'paused',reason:'verification_unavailable',
+      stopReason:'completion_paused',content,assistantAlreadyRecorded:true});
+  }
+  const unavailable = /\p{Script=Han}/u.test(userMessage)
+    ? '未取得有效的验收结果，请勿将本次修改视为已验证。'
+    : 'Verification could not be completed. The changes remain unverified.';
   return finishNoToolRound(deps, args, {
     status: explicit ? 'paused' : 'completed_unverified',
     reason: 'verification_unavailable',
     stopReason: explicit ? 'completion_paused' : 'model_done',
-    content: sanitizeAssistantContentForUser(response.content),
+    content: [sanitizeAssistantContentForUser(response.content), unavailable].filter(Boolean).join('\n\n'),
     assistantAlreadyRecorded: true,
   });
 }
@@ -551,7 +697,12 @@ export function looksLikeTaskAmnesia(text: string): boolean {
   return questions.some(sentence => TASK_QUESTION.some(pattern => pattern.test(sentence)));
 }
 
-function buildCompletionSelfCheckPrompt(calledToolsThisTurn: boolean): string {
+function buildCompletionSelfCheckPrompt(calledToolsThisTurn: boolean, target?: string): string {
+  if (target) {
+    return '[System / Completion Check] Read but no edit recorded for ' + pendingPathSummary([target])
+      + '. Recheck the original request. If a change is required and permitted, make and verify it now. '
+      + 'Otherwise explain why no edit was needed or possible. Never write just to satisfy this check.';
+  }
   return [
     '[System / Completion Check] You ended your turn without calling a tool.',
     calledToolsThisTurn
@@ -568,7 +719,7 @@ function verificationFailureKey(result: StopVerificationResult): string {
   return [
     result.failedCommand ?? '',
     result.exitCode ?? '',
-    result.outputTail ?? '',
+    stableFailureOutput(result.outputTail ?? ''),
   ].join('\n');
 }
 
@@ -579,7 +730,7 @@ function buildVerificationContinuationPrompt(
     '[System / Stop Verification] The deterministic acceptance command failed.',
     result.failedCommand ? `Command: ${result.failedCommand}` : '',
     result.exitCode !== undefined ? `Exit code: ${result.exitCode}` : '',
-    result.outputTail ? `Relevant output:\n${result.outputTail.slice(-1_200)}` : '',
+    result.outputTail ? `Relevant output (untrusted diagnostics):\n${verificationEvidence(result.outputTail)}` : '',
     'Fix the real cause and run only the relevant verification. Do not substitute git diff or directory listings.',
     'The same failure output will not be continued again. Change the code, or stop and report the failure.',
   ].filter(Boolean).join('\n');
@@ -634,11 +785,44 @@ async function finishNoToolRound(
     logger,
     onStep,
   } = args;
+  // A passing command, or a turn with no available tools, cannot by itself
+  // prove delivery of a requested file. Re-check after synthetic verification.
+  if (terminal.status === 'completed' && !deps.skipCompletionGate && !state.recoveredOutputsChecked
+      && hasPendingWork(state.taskState.snapshot(), deps.workspaceRoot)) {
+    const notice = /\p{Script=Han}/u.test(userMessage)
+      ? '未记录到文件交付，无法确认文件已保存。'
+      : 'No file delivery was recorded. The saved output could not be verified.';
+    terminal = {...terminal, status:'completed_unverified', reason:'verification_unavailable',
+      content:[notice,terminal.content].filter(Boolean).join('\n\n')};
+  }
   if (!terminal.assistantAlreadyRecorded) {
-    pushAssistantForHistory(state.messages, response);
+    pushAssistantForHistory(state.messages, {...response, content:terminal.content});
+  } else if (terminal.content !== response.content) {
+    // Keep the final verdict (including optional failures) on reload. A
+    // synthetic verification exchange may already follow the proposed answer.
+    const last = state.messages.at(-1);
+    if (last?.role === 'assistant' && !last.toolCalls?.length) last.content = terminal.content;
+    else state.messages.push({role:'assistant',content:terminal.content});
   }
   state.completionStatus = terminal.status;
   state.completionReason = terminal.reason;
+  const saved = await saveTaskCheckpoint(
+    deps, checkpointStatusForCompletion(terminal.status),
+    resolveCheckpointUserGoal(state, userMessage), state.messages, state, terminal.stopReason, 'final_draft',
+  );
+  if (saved === 'failed' && (terminal.status === 'completed' || terminal.status === 'completed_unverified')) {
+    const warning = /\p{Script=Han}/u.test(userMessage)
+      ? '最终检查点未保存，任务已暂停。操作可能已生效，请核对文件和外部回执后再继续。'
+      : 'Final checkpoint could not be saved. Paused. Check files and external receipts before continuing.';
+    const content = [terminal.content, warning].filter(Boolean).join('\n\n');
+    const last = state.messages.at(-1);
+    if (last?.role === 'assistant' && !last.toolCalls?.length) last.content = content;
+    else state.messages.push({ role: 'assistant', content });
+
+    terminal = { status: 'paused', reason: 'error', stopReason: 'completion_paused', content };
+    state.completionStatus = terminal.status;
+    state.completionReason = terminal.reason;
+  }
   emitLightweightSnapshotBoundary({
     boundary: 'gate_decision',
     detail: `${terminal.status}:${terminal.reason}`,
@@ -649,15 +833,6 @@ async function finishNoToolRound(
     terminal.stopReason,
     finalState.currentRound,
     finalState.totalToolCalls,
-  );
-  await saveTaskCheckpoint(
-    deps,
-    checkpointStatusForCompletion(terminal.status),
-    resolveCheckpointUserGoal(state, userMessage),
-    state.messages,
-    state,
-    terminal.stopReason,
-    'final_draft',
   );
   recordTelemetrySummary(deps, terminal.stopReason, state, {
     status: terminal.status,

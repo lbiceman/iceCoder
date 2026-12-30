@@ -43,9 +43,9 @@ describe('输入框 @ # 触发与工具栏', () => {
     expect(PAGE_SOURCE).toContain('function stripNextPrefix');
     expect(PAGE_SOURCE).toContain('const appendUserMessageNow = !busyAtSend');
     expect(PAGE_SOURCE).toContain('addOptimistic');
-    expect(PAGE_SOURCE).toContain('sendOpts.images = msgImages');
+    expect(PAGE_SOURCE).toMatch(/enqueueMessage\(msgText,\s*\{[^}]*images:\s*msgImages/);
     expect(PAGE_SOURCE).toContain('waitForPendingImageLoads');
-    expect(PAGE_SOURCE).not.toContain('sendOpts.source = \'explicit\'');
+    expect(PAGE_SOURCE).not.toMatch(/enqueueMessage\(msgText,\s*\{[^}]*source:\s*['"]explicit['"]/);
   });
 
   it('中文后输入 @ 会打开文件选择器', async () => {
@@ -73,6 +73,40 @@ describe('输入框 @ # 触发与工具栏', () => {
     });
     expect(opened).toBe(true);
     await page.close();
+  });
+
+  it('discards a late skill list after session switching and emits a project reference', async () => {
+    const page = await browser.newPage();
+    openPages.add(page);
+    await page.setContent('<textarea id="t"></textarea><div id="anchor"></div>');
+    await page.addScriptTag({ content: DROPDOWN_SOURCE });
+    await page.addScriptTag({ content: SKILLS_SOURCE });
+    const result = await page.evaluate(async () => {
+      const w = window as any;
+      let session = 'one';
+      const pending: Record<string, (body: unknown) => void> = {};
+      w.ChatSession = { getActiveId: () => session };
+      w.fetch = (url: string) => Promise.resolve({ json: () => new Promise(resolve => { pending[url] = resolve; }) });
+      const ta = document.getElementById('t') as HTMLTextAreaElement;
+      w.ChatSkills.setAnchor(document.getElementById('anchor'));
+      const open = async (id: string) => {
+        session = id;
+        ta.value = '#';
+        w.ChatSkills.handleInput(ta.value, ta);
+        await new Promise(resolve => setTimeout(resolve, 0));
+      };
+      await open('one');
+      await open('two');
+      const reply = (id: string) => pending['/api/skills?sessionId=' + id]({
+        success: true, skills: [{ source: 'project', name: id, filename: 'project:' + id + '.md' }],
+      });
+      reply('two');
+      reply('one');
+      await new Promise(resolve => setTimeout(resolve, 10));
+      w.ChatSkills.applySelection(0, ta);
+      return { skills: w.ChatSkills.getSkills().map((s: any) => s.name), text: w.ChatSkills.getComposerText(ta) };
+    });
+    expect(result).toEqual({ skills: ['two'], text: '#project:two.md' });
   });
 
   it('中文后输入 # 会打开技能下拉', async () => {

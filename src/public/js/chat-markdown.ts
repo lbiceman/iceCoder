@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 助手气泡的轻量 Markdown。
  * 只覆盖标题、列表、任务列表、引用、表格、围栏代码、行内代码、粗体、斜体、删除线、链接。
@@ -6,6 +5,9 @@
  */
 
 /* exported ChatMarkdown, renderChatMarkdown */
+
+import { sourceLocation } from './models/source-location.ts';
+import { httpLink, webLinks } from './models/web-links.ts';
 
 function escapeHtml(text) {
   return String(text)
@@ -190,12 +192,20 @@ function matchLink(text, index) {
   if (labelEnd < 0 || text.charAt(labelEnd + 1) !== '(') return null;
   const label = text.slice(index + 1, labelEnd);
   if (!label) return null;
-  const urlEnd = text.indexOf(')', labelEnd + 2);
-  if (urlEnd < 0) return null;
-  const url = text.slice(labelEnd + 2, urlEnd).trim();
-  if (!/^https?:\/\//i.test(url) && !/^mailto:/i.test(url)) return null;
-  if (/[\s<>"']/.test(url)) return null;
-  return { label: label, url: url, end: urlEnd + 1 };
+  let urlEnd = labelEnd + 2;
+  let depth = 1;
+  while (urlEnd < text.length) {
+    if (text[urlEnd] === '(') depth++;
+    if (text[urlEnd] === ')' && --depth === 0) break;
+    urlEnd++;
+  }
+  if (depth) return null;
+  const raw = text.slice(labelEnd + 2, urlEnd).trim();
+  if (/[\s<>"']/.test(raw)) return null;
+  if (/^mailto:/i.test(raw) || httpLink(raw)) return { label, url: raw, end: urlEnd + 1 };
+  const link = webLinks(raw).next().value;
+  if (link && link.index === 0 && link.end === raw.length) return { label, url: link.href, end: urlEnd + 1 };
+  return null;
 }
 
 function linkHtml(url, label) {
@@ -203,55 +213,78 @@ function linkHtml(url, label) {
     + escapeHtml(label) + '</a>';
 }
 
-function matchBareUrl(text, index) {
-  const lower = text.slice(index, index + 8).toLowerCase();
-  if (lower.indexOf('https://') !== 0 && lower.indexOf('http://') !== 0) return null;
-  if (index > 0 && /[A-Za-z0-9_/@]/.test(text.charAt(index - 1))) return null;
-  let end = index;
-  while (end < text.length && !/[\s<>"'`]/.test(text.charAt(end))) end++;
-  let url = text.slice(index, end);
-  while (url.length) {
-    const last = url.charAt(url.length - 1);
-    if (!/[.,;:!?，。、；：！？)）\]】》」』]/.test(last)) break;
-    if (last === ')' || last === '）') {
-      const opens = (url.match(/[（(]/g) || []).length;
-      const closes = (url.match(/[）)]/g) || []).length;
-      if (closes <= opens) break;
-    }
-    url = url.slice(0, -1);
+// User and system messages retain their exact text, including Markdown syntax.
+function textLinks(text: string) {
+  let html = '';
+  let offset = 0;
+  for (const link of webLinks(text)) {
+    html += escapeHtml(text.slice(offset, link.index)) + linkHtml(link.href, link.label);
+    offset = link.end;
   }
-  if (!/^https?:\/\/\S/i.test(url)) return null;
-  return { url: url, end: index + url.length };
+  return offset ? html + escapeHtml(text.slice(offset)) : null;
 }
 
-function renderInline(text) {
+function sourceButton(value) {
+  return '<button type="button" class="msg-source-link"><code>' + escapeHtml(value) + '</code></button>';
+}
+
+// Scan plain prose only. Markdown links, inline code, URLs and fences have their own renderers.
+function renderSourceReferences(text) {
+  if (!text.includes(':') && !/#L/i.test(text)) return null;
+  let html = '';
+  let start = 0;
+  for (const token of text.matchAll(/[^\s()（）【】「」“”。，、！？：；,;]+/gu)) {
+    const value = token[0].replace(/[.!?]$/, '');
+    if (!sourceLocation(value)) continue;
+    html += escapeHtml(text.slice(start, token.index)) + sourceButton(value);
+    start = token.index + value.length;
+  }
+  return start ? html + escapeHtml(text.slice(start)) : null;
+}
+
+function renderInline(text, nested = false) {
+  const links = webLinks(text);
+  let bare = links.next().value;
   let html = '';
   let formatted = false;
   let i = 0;
   const n = text.length;
   while (i < n) {
+    while (bare && bare.index < i) bare = links.next().value;
+    if (bare && bare.index === i) {
+      html += linkHtml(bare.href, bare.label);
+      formatted = true;
+      i = bare.end;
+      continue;
+    }
     if (text.charAt(i) === '`') {
       const end = text.indexOf('`', i + 1);
       if (end > i + 1) {
-        html += '<code>' + escapeHtml(text.slice(i + 1, end)) + '</code>';
+        const value = text.slice(i + 1, end);
+        const link = webLinks(value).next().value;
+        if (link && link.index === 0 && link.end === value.length) {
+          html += '<code>' + linkHtml(link.href, value) + '</code>';
+        } else {
+          html += sourceLocation(value) ? sourceButton(value) : '<code>' + escapeHtml(value) + '</code>';
+        }
         formatted = true;
         i = end + 1;
         continue;
       }
     }
-    if (text.startsWith('**', i)) {
+    if (!nested && text.startsWith('**', i)) {
       const end = text.indexOf('**', i + 2);
       if (end > i + 2) {
-        html += '<strong>' + escapeHtml(text.slice(i + 2, end)) + '</strong>';
+        html += '<strong>' + renderInline(text.slice(i + 2, end), true).html + '</strong>';
         formatted = true;
         i = end + 2;
         continue;
       }
     }
-    if (text.startsWith('~~', i)) {
+    if (!nested && text.startsWith('~~', i)) {
       const end = text.indexOf('~~', i + 2);
       if (end > i + 2) {
-        html += '<del>' + escapeHtml(text.slice(i + 2, end)) + '</del>';
+        html += '<del>' + renderInline(text.slice(i + 2, end), true).html + '</del>';
         formatted = true;
         i = end + 2;
         continue;
@@ -266,15 +299,9 @@ function renderInline(text) {
         continue;
       }
     }
-    const bare = matchBareUrl(text, i);
-    if (bare) {
-      html += linkHtml(bare.url, bare.url);
-      formatted = true;
-      i = bare.end;
-      continue;
-    }
+
     const next = text.charAt(i + 1);
-    if (text.charAt(i) === '*' && next && next !== '*' && next !== ' ' && next !== '\t') {
+    if (!nested && text.charAt(i) === '*' && next && next !== '*' && next !== ' ' && next !== '\t') {
       let end = -1;
       for (let j = i + 2; j < n; j++) {
         const ch = text.charAt(j);
@@ -286,7 +313,7 @@ function renderInline(text) {
         break;
       }
       if (end > i + 1) {
-        html += '<em>' + escapeHtml(text.slice(i + 1, end)) + '</em>';
+        html += '<em>' + renderInline(text.slice(i + 1, end), true).html + '</em>';
         formatted = true;
         i = end + 1;
         continue;
@@ -296,11 +323,13 @@ function renderInline(text) {
     while (j < n) {
       const ch = text.charAt(j);
       if (ch === '`' || ch === '*' || ch === '[' || ch === '~') break;
-      const ahead = text.slice(j, j + 8).toLowerCase();
-      if (ahead.indexOf('https://') === 0 || ahead.indexOf('http://') === 0) break;
+      if (bare && bare.index === j) break;
       j++;
     }
-    html += escapeHtml(text.slice(i, j));
+    const plain = text.slice(i, j);
+    const linked = renderSourceReferences(plain);
+    if (linked) formatted = true;
+    html += linked ?? escapeHtml(plain);
     i = j;
   }
   return { html: html, formatted: formatted };
@@ -418,6 +447,7 @@ export function renderChatMarkdown(src) {
 
 export const ChatMarkdown = {
   render: renderChatMarkdown,
+  textLinks,
 };
 
 if (typeof window !== 'undefined') {

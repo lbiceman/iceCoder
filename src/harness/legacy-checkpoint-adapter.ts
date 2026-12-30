@@ -644,6 +644,7 @@ function sanitizeTask(value: unknown, warnings: string[]): LegacyTaskStateSnapsh
     phase,
     filesRead: validStrings(record.filesRead),
     filesChanged: validStrings(record.filesChanged),
+    ...(Array.isArray(record.verificationPaths) ? {verificationPaths:validStrings(record.verificationPaths)} : {}),
     commandsRun: validStrings(record.commandsRun),
     workspaceMutationVersion: safeWorkspaceMutationVersion(record.workspaceMutationVersion),
     verificationRequired: record.verificationRequired === true,

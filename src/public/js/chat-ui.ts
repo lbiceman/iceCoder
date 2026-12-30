@@ -1,5 +1,9 @@
-// @ts-nocheck
-import { t, intlLocale } from './i18n.ts';
+import { bindThinkingPreviewResize, createThinkingToggleButton, renderThinkingBody, setThinkingBlockCollapsed } from './views/thinking-block.ts';
+import { sessionResource } from './models/session-resource.ts';
+import { createStreamView } from './views/chat-stream.ts';
+import { t } from './i18n.ts';
+import { createMessageActions } from './views/message-actions.ts';
+import { createTokenUsageBar, mountTokenUsageBar } from './views/token-usage.ts';
 /**
  * 聊天 UI 渲染模块
  * 负责：消息渲染、流式输出、工具调用展示、滚动控制、输入框管理
@@ -22,16 +26,6 @@ export const ChatUI = (() => {
   let elInput = null;
   let elSendBtn = null;
 
-  let streamReplyBuffer = '';
-  let streamReasoningBuffer = '';
-  let streamReplyRenderRaf = 0;
-  let streamReplyRenderStrip = null;
-
-  /**
-   * 展开思考块时最多渲染的字数。模型长时间思考时思维链可达数万字，
-   * 一次性铺进 DOM 会严重卡顿，这里只渲染末尾这么多字（折叠逻辑不变）。
-   */
-  const THINKING_EXPAND_MAX_CHARS = 2000;
 
   /** 距底部小于该值时视为「贴底」，新内容会自动跟随滚动 */
   const SCROLL_STICKY_THRESHOLD_PX = 80;
@@ -249,186 +243,6 @@ export const ChatUI = (() => {
     elHistoryWindow.addEventListener('click', elHistoryWindow._toolTraceClickHandler, true);
   }
 
-  const THINKING_PREVIEW_MAX_CHARS = 2000;
-  const THINKING_PREVIEW_SCAN_LINES = 8;
-
-  function normalizeThinkingPreviewLine(raw) {
-    let line = String(raw || '').replace(/[ \t\f\v]+/g, ' ').trim();
-    if (!line) return '';
-    if (/^```[\w.-]*$/.test(line)) return '';
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(line)) return '';
-    line = line.replace(/^(?:#{1,6} |> |[-*+] |\d+[.)] )/, '').trim();
-    line = line.replace(/^`([^`]+)`$/, '$1').trim();
-    return line;
-  }
-
-  /** 取思维链末尾最近一行有内容的文字，供收起态预览。 */
-  function latestThinkingLine(text) {
-    const src = String(text || '');
-    if (!src) return '';
-    let end = src.length;
-    for (let n = 0; n < THINKING_PREVIEW_SCAN_LINES && end > 0; n++) {
-      while (end > 0) {
-        const c = src.charCodeAt(end - 1);
-        if (c === 10 || c === 13 || c === 32 || c === 9) end--;
-        else break;
-      }
-      if (end <= 0) break;
-      let start = end;
-      while (start > 0) {
-        const c = src.charCodeAt(start - 1);
-        if (c === 10 || c === 13) break;
-        start--;
-      }
-      let line = normalizeThinkingPreviewLine(src.slice(start, end));
-      if (line) {
-        if (line.length > THINKING_PREVIEW_MAX_CHARS) {
-          line = line.slice(line.length - THINKING_PREVIEW_MAX_CHARS);
-        }
-        return line;
-      }
-      end = start;
-    }
-    return '';
-  }
-
-  function thinkingToggleLabel(collapsed, previewLine) {
-    if (!collapsed) return t('chat.collapseThinking');
-    if (!previewLine) return t('chat.expandThinking');
-    const snippet = previewLine.length > 80 ? previewLine.slice(-80) : previewLine;
-    return t('chat.expandThinkingDetail', { text: snippet });
-  }
-
-  function syncThinkingToggleA11y(block) {
-    const collapsed = block.classList.contains('is-collapsed');
-    const previewLine = block._thinkingPreviewLine || '';
-    const label = thinkingToggleLabel(collapsed, previewLine);
-    const toggles = block.querySelectorAll('.msg-thinking-toggle');
-    for (let i = 0; i < toggles.length; i++) {
-      toggles[i].setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-      toggles[i].setAttribute('aria-label', label);
-    }
-  }
-
-  /**
-   * 长行把结尾留在可视区。流式输出时，收起态看到的是最新几个字，而不是行首。
-   */
-  function syncThinkingPreviewTitle(preview, line) {
-    if (!preview) return;
-    if (line && preview.classList.contains('is-truncated')) {
-      preview.title = line.length > 240 ? ('…' + line.slice(-240)) : line;
-      return;
-    }
-    preview.removeAttribute('title');
-  }
-
-  function layoutThinkingPreview(block) {
-    if (!block) return;
-    const preview = block.querySelector('.msg-thinking-toggle-header .msg-thinking-preview');
-    if (!preview) return;
-    const line = block._thinkingPreviewLine || '';
-    if (!preview.classList.contains('has-text') || !block.classList.contains('is-collapsed')) {
-      preview.classList.remove('is-truncated');
-      syncThinkingPreviewTitle(preview, line);
-      return;
-    }
-    const textEl = preview.querySelector('.msg-thinking-preview-text');
-    const clip = preview.querySelector('.msg-thinking-preview-clip');
-    if (!textEl || !clip) return;
-    preview.classList.remove('is-truncated');
-    const width = clip.clientWidth;
-    if (width > 0) preview.classList.toggle('is-truncated', textEl.scrollWidth > width + 1);
-    syncThinkingPreviewTitle(preview, line);
-  }
-
-  function updateThinkingPreview(block, fullText) {
-    if (!block) return;
-    const line = latestThinkingLine(fullText);
-    block._thinkingPreviewLine = line;
-    const preview = block.querySelector('.msg-thinking-toggle-header .msg-thinking-preview');
-    if (preview) {
-      const textEl = preview.querySelector('.msg-thinking-preview-text');
-      if (textEl) textEl.textContent = line;
-      preview.classList.toggle('has-text', !!line);
-    }
-    layoutThinkingPreview(block);
-    syncThinkingToggleA11y(block);
-  }
-
-  function bindThinkingPreviewResize(block) {
-    if (!block || block._previewResizeObs || typeof ResizeObserver === 'undefined') return;
-    const obs = new ResizeObserver(() => {
-      const w = block.clientWidth;
-      if (w === block._previewObservedWidth) return;
-      block._previewObservedWidth = w;
-      if (block.classList.contains('is-collapsed')) layoutThinkingPreview(block);
-    });
-    obs.observe(block);
-    block._previewResizeObs = obs;
-  }
-
-  function createThinkingPreview() {
-    const preview = document.createElement('span');
-    preview.className = 'msg-thinking-preview';
-    const mark = document.createElement('span');
-    mark.className = 'msg-thinking-preview-mark';
-    mark.setAttribute('aria-hidden', 'true');
-    const clip = document.createElement('span');
-    clip.className = 'msg-thinking-preview-clip';
-    const text = document.createElement('span');
-    text.className = 'msg-thinking-preview-text';
-    clip.appendChild(text);
-    preview.appendChild(mark);
-    preview.appendChild(clip);
-    return preview;
-  }
-
-  function createThinkingToggleButton(footer) {
-    const label = document.createElement('button');
-    label.type = 'button';
-    label.className = 'msg-label msg-thinking-toggle'
-      + (footer ? ' msg-thinking-toggle-footer' : ' msg-thinking-toggle-header');
-    label.setAttribute('aria-expanded', 'true');
-    label.setAttribute('aria-label', t('chat.collapseThinking'));
-    const labelText = document.createElement('span');
-    labelText.className = 'msg-thinking-toggle-text';
-    labelText.textContent = 'Thinking';
-    label.appendChild(labelText);
-    const labelIcon = document.createElement('span');
-    labelIcon.className = 'msg-thinking-toggle-icon';
-    labelIcon.setAttribute('aria-hidden', 'true');
-    labelIcon.textContent = '▾';
-    label.appendChild(labelIcon);
-    if (!footer) label.appendChild(createThinkingPreview());
-    return label;
-  }
-
-  /**
-   * 把思考正文写入 DOM。超过 THINKING_EXPAND_MAX_CHARS 时只保留末尾一段，
-   * 折叠时由 CSS 隐藏，因此这里的截断只影响展开时的渲染量。
-   */
-  function renderThinkingBody(bodyEl, fullText) {
-    if (!bodyEl) return;
-    const text = fullText || '';
-    const block = bodyEl.closest ? bodyEl.closest('.message-thinking') : null;
-    if (block) updateThinkingPreview(block, text);
-    if (text.length <= THINKING_EXPAND_MAX_CHARS) {
-      bodyEl.textContent = text;
-      return;
-    }
-    const cut = text.length - THINKING_EXPAND_MAX_CHARS;
-    bodyEl.textContent = t('chat.thinkingPrefix', { hidden: cut, shown: THINKING_EXPAND_MAX_CHARS })
-      + text.slice(text.length - THINKING_EXPAND_MAX_CHARS);
-  }
-
-  function setThinkingBlockCollapsed(block, collapsed) {
-    if (!block) return;
-    if (collapsed) block.classList.add('is-collapsed');
-    else block.classList.remove('is-collapsed');
-    syncThinkingToggleA11y(block);
-    layoutThinkingPreview(block);
-  }
-
   /** 思考块头/尾 Thinking 行折叠（尾部真实 DOM，委托在 chat-messages） */
   function setupThinkingToggleDelegation() {
     if (!elMessages) return;
@@ -453,10 +267,17 @@ export const ChatUI = (() => {
 
   let cachedToolCallDiffIndex = null;
   let cachedToolCallDiffIndexRef = null;
-  let cachedTraceDiffIndex = null;
-  let cachedTraceDiffSessionId = null;
-  let cachedSessionWorkspaceRoot = null;
-  let cachedSessionWorkspaceSessionId = null;
+  let displayRevision = 0;
+  const traceDiffs = sessionResource(getActiveSessionIdForApi, async (sid,signal) => {
+    const res = await fetch('/api/sessions/' + encodeURIComponent(sid) + '/tool-trace-diffs', {cache:'no-store',signal});
+    if (!res.ok) throw Error('Trace unavailable');
+    return (await res.json())?.index ?? {};
+  });
+  const workspace = sessionResource(getActiveSessionIdForApi, async (sid,signal) => {
+    const res = await fetch('/api/sessions/workspace/' + encodeURIComponent(sid), {cache:'no-store',signal});
+    if (!res.ok) throw Error('Workspace unavailable');
+    return String((await res.json())?.workspaceRoot || '');
+  });
   let historyDisplayMapCache = null;
 
   function setHistoryDisplayMapCache(displayMap) {
@@ -466,10 +287,9 @@ export const ChatUI = (() => {
   function invalidateToolDisplayCaches() {
     cachedToolCallDiffIndex = null;
     cachedToolCallDiffIndexRef = null;
-    cachedTraceDiffIndex = null;
-    cachedTraceDiffSessionId = null;
-    cachedSessionWorkspaceRoot = null;
-    cachedSessionWorkspaceSessionId = null;
+    displayRevision++;
+    traceDiffs.clear();
+    workspace.clear();
     if (window.ToolDisplayHistory
         && typeof window.ToolDisplayHistory.invalidateStructuredCaches === 'function') {
       window.ToolDisplayHistory.invalidateStructuredCaches();
@@ -483,60 +303,34 @@ export const ChatUI = (() => {
   }
 
   function prefetchToolTraceDiffIndex() {
-    const sid = getActiveSessionIdForApi();
-    if (cachedTraceDiffIndex && cachedTraceDiffSessionId === sid) return;
-    fetch(`/api/sessions/${encodeURIComponent(sid)}/tool-trace-diffs`, { cache: 'no-store' })
-      .then((res) =>  res.ok ? res.json() : { index: {} })
-      .then((data) => {
-        cachedTraceDiffIndex = (data && data.index) ? data.index : {};
-        cachedTraceDiffSessionId = sid;
-        cachedToolCallDiffIndex = null;
-        cachedToolCallDiffIndexRef = null;
-      })
-      .catch(() => {
-        cachedTraceDiffIndex = {};
-        cachedTraceDiffSessionId = sid;
-      });
+    if (!traceDiffs.peek()) traceDiffs.get(() => {
+      cachedToolCallDiffIndex = null;
+      cachedToolCallDiffIndexRef = null;
+    });
   }
 
   function getToolCallDiffIndex() {
     if (!window.ToolDisplayHistory
         || typeof window.ToolDisplayHistory.buildToolCallDiffIndex !== 'function') {
-      return cachedTraceDiffIndex || null;
+      return traceDiffs.peek() || null;
     }
     const structured = getStructuredMessagesLocal();
+    const trace = traceDiffs.peek();
+    if (trace && cachedToolCallDiffIndex && cachedToolCallDiffIndexRef === structured) {
+      return cachedToolCallDiffIndex;
+    }
     const fromStructured = structured.length > 0
       ? window.ToolDisplayHistory.buildToolCallDiffIndex(structured)
       : {};
-    const fromTrace = cachedTraceDiffIndex || {};
+    const fromTrace = trace || {};
     if (!structured.length && !Object.keys(fromTrace).length) return null;
-    if (cachedToolCallDiffIndex && cachedToolCallDiffIndexRef === structured
-        && cachedTraceDiffSessionId === getActiveSessionIdForApi()) {
-      return cachedToolCallDiffIndex;
-    }
     cachedToolCallDiffIndexRef = structured;
     cachedToolCallDiffIndex = { ...fromStructured, ...fromTrace };
     return cachedToolCallDiffIndex;
   }
 
   function getSessionWorkspaceRoot(callback) {
-    const sid = getActiveSessionIdForApi();
-    if (cachedSessionWorkspaceRoot && cachedSessionWorkspaceSessionId === sid) {
-      if (callback) callback(cachedSessionWorkspaceRoot);
-      return;
-    }
-    fetch(`/api/sessions/workspace/${encodeURIComponent(sid)}`, { cache: 'no-store' })
-      .then((res) =>  res.ok ? res.json() : {})
-      .then((data) => {
-        cachedSessionWorkspaceRoot = (data && data.workspaceRoot) ? String(data.workspaceRoot) : '';
-        cachedSessionWorkspaceSessionId = sid;
-        if (callback) callback(cachedSessionWorkspaceRoot);
-      })
-      .catch(() => {
-        cachedSessionWorkspaceRoot = '';
-        cachedSessionWorkspaceSessionId = sid;
-        if (callback) callback('');
-      });
+    workspace.get(callback, () => callback?.(''));
   }
 
   function prefetchSessionWorkspaceRoot() {
@@ -579,7 +373,10 @@ export const ChatUI = (() => {
       if (done) done(null);
       return;
     }
+    const revision = displayRevision;
+    const current = () => revision === displayRevision && getActiveSessionIdForApi() === sid;
     function doFetch(workspaceRoot) {
+      if (!current()) return;
       let qs = `?toolName=${encodeURIComponent(toolName || 'write_file')}`;
       if (toolCallId) qs += `&toolCallId=${encodeURIComponent(toolCallId)}`;
       if (relPath) qs += `&path=${encodeURIComponent(relPath)}`;
@@ -590,6 +387,7 @@ export const ChatUI = (() => {
           return res.json();
         })
         .then((data) => {
+          if (!current()) return;
           if (data && data.diffSource) {
             block._diffSource = data.diffSource;
             done(data.diffSource);
@@ -597,7 +395,7 @@ export const ChatUI = (() => {
             done(null);
           }
         })
-        .catch(() => { done(null); });
+        .catch(() => { if (current()) done(null); });
     }
     getSessionWorkspaceRoot(doFetch);
   }
@@ -986,7 +784,8 @@ export const ChatUI = (() => {
     diffOutsideCloseBound = true;
     document.addEventListener('click', (e) => {
       if (!elMessages) return;
-      const target = e.target;
+      const target = eventTargetElement(e);
+      if (!target) return;
       const inOpenDiff = !!(target.closest && target.closest('.tool-diff-wrap.is-open'));
       const onDiffName = !!(target.closest && target.closest('.tool-name.tool-diff-toggle'));
       if (!inOpenDiff && !onDiffName && elMessages.querySelector('.tool-diff-wrap.is-open')) {
@@ -1080,7 +879,7 @@ export const ChatUI = (() => {
     if (detail) {
       const detailEl = document.createElement('span');
       detailEl.className = 'tool-detail';
-      detailEl.textContent = detail;
+      setMessageText(detailEl, detail);
       el.appendChild(detailEl);
     }
     return el;
@@ -1128,8 +927,8 @@ export const ChatUI = (() => {
     if (window.ToolDisplayHistory && typeof window.ToolDisplayHistory.renderDiffElement === 'function') {
       diffEl = window.ToolDisplayHistory.renderDiffElement(diffSource);
     }
-    if (!diffEl && window.DiffViewer && typeof DiffViewer.renderFromText === 'function') {
-      diffEl = DiffViewer.renderFromText(diffSource, { compact: true });
+    if (!diffEl && window.DiffViewer && typeof window.DiffViewer.renderFromText === 'function') {
+      diffEl = window.DiffViewer.renderFromText(diffSource, { compact: true });
     }
     return diffEl;
   }
@@ -1238,11 +1037,14 @@ export const ChatUI = (() => {
         afterStructuredFetch();
         return;
       }
+      const revision = displayRevision;
+      const sid = getActiveSessionIdForApi();
       window.ChatSession.fetchStructuredMessages((structured) => {
+        if (displayRevision !== revision || sid !== getActiveSessionIdForApi()) return;
         if (structured.length > 0 && window.ToolDisplayHistory
             && typeof window.ToolDisplayHistory.buildToolCallDiffIndex === 'function') {
           const index = window.ToolDisplayHistory.buildToolCallDiffIndex(structured);
-          cachedToolCallDiffIndex = { ...index, ...(cachedTraceDiffIndex || {}) };
+          cachedToolCallDiffIndex = { ...index, ...(traceDiffs.peek() || {}) };
           cachedToolCallDiffIndexRef = structured;
           if (toolCallId && index[toolCallId] && finishMounted(index[toolCallId])) return;
         }
@@ -1268,7 +1070,7 @@ export const ChatUI = (() => {
     else notifyTailLayoutChange();
   }
 
-  function bindDiffToggleRow(block, toolName, forHistory) {
+  function bindDiffToggleRow(block, toolName, forHistory = false) {
     if (!isDiffCapableToolName(toolName)) {
       bindIoToggleRow(block, toolName, forHistory);
       return;
@@ -1450,7 +1252,7 @@ export const ChatUI = (() => {
     panel.className = 'tool-io-panel';
     const pre = document.createElement('pre');
     pre.className = 'tool-io-pre';
-    pre.textContent = text;
+    setMessageText(pre, text);
     panel.appendChild(pre);
     return panel;
   }
@@ -1586,8 +1388,8 @@ export const ChatUI = (() => {
     if (!existing) row.appendChild(stat);
   }
 
-  function createToolRowBlock(toolName, detail, status, toolCallId, diffSource, forHistory) {
-    const block = document.createElement('div');
+  function createToolRowBlock(toolName, detail, status, toolCallId, diffSource, forHistory = false) {
+    const block: HTMLDivElement & { _diffSource?: string } = document.createElement('div');
     block.className = 'tool-action-row-block';
     if (toolCallId) block.setAttribute('data-tool-call-id', toolCallId);
 
@@ -2183,475 +1985,23 @@ export const ChatUI = (() => {
     return null;
   }
 
-  const restoreUiState = { canRestore: true, checkpointIds: {}, cursorMessageId: '', cursorRestored: false };
-  const messageActionHandlers = { onDelete: null, onRestore: null, onReuse: null };
+  const {
+    setRestoreAvailability,
+    setCheckpointMessageIds,
+    mergeCheckpointMessageIds,
+    setCursorMessageId,
+    isCurrentRestoreCursor,
+    shouldHideRestoreAtCursor,
+    isCursorRestored,
+    hasCheckpointForMessage,
+    resolveCheckpointMessageId,
+    isChatRestoreAllowed,
+    refreshRestoreButtonsVisibility,
+    setMessageActionHandlers,
+    createUserMessageActions,
+  } = createMessageActions(() => elMessages);
 
-  function rebindExistingMessageActionButtons() {
-    if (!elMessages) return;
-    const deleteBtns = elMessages.querySelectorAll('.msg-delete-btn');
-    for (let i = 0; i < deleteBtns.length; i++) {
-      const del = deleteBtns[i];
-      if (!del._actionBound) bindMessageActionButton(del, 'delete', del.dataset.messageId || '');
-    }
-    const restoreBtns = elMessages.querySelectorAll('.msg-restore-btn');
-    for (let j = 0; j < restoreBtns.length; j++) {
-      const res = restoreBtns[j];
-      if (!res._actionBound) bindMessageActionButton(res, 'restore', res.dataset.messageId || '');
-    }
-    const reuseBtns = elMessages.querySelectorAll('.msg-reuse-btn');
-    for (let k = 0; k < reuseBtns.length; k++) {
-      const reuse = reuseBtns[k];
-      if (!reuse._actionBound) bindMessageActionButton(reuse, 'reuse', reuse.dataset.messageId || '');
-    }
-  }
-
-  function setMessageActionHandlers(handlers) {
-    handlers = handlers || {};
-    messageActionHandlers.onDelete = typeof handlers.onDelete === 'function' ? handlers.onDelete : null;
-    messageActionHandlers.onRestore = typeof handlers.onRestore === 'function' ? handlers.onRestore : null;
-    messageActionHandlers.onReuse = typeof handlers.onReuse === 'function' ? handlers.onReuse : null;
-    rebindExistingMessageActionButtons();
-  }
-
-  function bindMessageActionButton(btn, type, messageId) {
-    if (!btn || btn._actionBound) return;
-    btn._actionBound = true;
-    let lastInvokeAt = 0;
-    let touchMoved = false;
-
-    function invoke(e) {
-      if (e) {
-        e.preventDefault();
-        e.stopPropagation();
-      }
-      const now = Date.now();
-      if (now - lastInvokeAt < 350) return;
-      lastInvokeAt = now;
-      const fn = type === 'delete'
-        ? messageActionHandlers.onDelete
-        : (type === 'reuse' ? messageActionHandlers.onReuse : messageActionHandlers.onRestore);
-      if (typeof fn === 'function') fn(messageId, btn);
-    }
-
-    btn.addEventListener('click', invoke);
-    btn.addEventListener('touchstart', () => {
-      touchMoved = false;
-    }, { passive: true });
-    btn.addEventListener('touchmove', () => {
-      touchMoved = true;
-    }, { passive: true });
-    btn.addEventListener('touchend', (e) => {
-      if (touchMoved) return;
-      invoke(e);
-    });
-  }
-
-  function restoreButtonIconSvg() {
-    return window.AppIcon ? window.AppIcon.html('restore', { width: 12, className: 'msg-restore-icon' }) : '';
-  }
-
-  function deleteButtonIconSvg() {
-    return window.AppIcon ? window.AppIcon.html('trash', { width: 12, className: 'msg-delete-icon' }) : '';
-  }
-
-  function reuseButtonIconSvg() {
-    return window.AppIcon ? window.AppIcon.html('reinput', { width: 12, className: 'msg-reuse-icon' }) : '';
-  }
-
-  function createRestoreButton(messageId, sentAt) {
-    const restoreBtn = document.createElement('button');
-    restoreBtn.type = 'button';
-    restoreBtn.className = 'msg-restore-btn';
-    restoreBtn.innerHTML = restoreButtonIconSvg();
-    if (window.AppIcon) window.AppIcon.hydrate(restoreBtn);
-    restoreBtn.dataset.messageId = messageId;
-    if (sentAt) restoreBtn.dataset.sentAt = String(sentAt);
-    restoreBtn.setAttribute('aria-label', t('chat.rollback'));
-    bindMessageActionButton(restoreBtn, 'restore', messageId);
-    applyRestoreButtonState(restoreBtn);
-    return restoreBtn;
-  }
-
-  function createReuseButton(messageId, sentAt) {
-    const reuseBtn = document.createElement('button');
-    reuseBtn.type = 'button';
-    reuseBtn.className = 'msg-reuse-btn';
-    reuseBtn.innerHTML = reuseButtonIconSvg();
-    if (window.AppIcon) window.AppIcon.hydrate(reuseBtn);
-    reuseBtn.dataset.messageId = messageId;
-    if (sentAt) reuseBtn.dataset.sentAt = String(sentAt);
-    reuseBtn.setAttribute('aria-label', t('chat.reuse'));
-    reuseBtn.title = t('chat.reuseTip');
-    bindMessageActionButton(reuseBtn, 'reuse', messageId);
-    return reuseBtn;
-  }
-
-  function createDeleteButton(messageId, sentAt) {
-    const deleteBtn = document.createElement('button');
-    deleteBtn.type = 'button';
-    deleteBtn.className = 'msg-delete-btn';
-    deleteBtn.innerHTML = deleteButtonIconSvg();
-    if (window.AppIcon) window.AppIcon.hydrate(deleteBtn);
-    deleteBtn.dataset.messageId = messageId;
-    if (sentAt) deleteBtn.dataset.sentAt = String(sentAt);
-    deleteBtn.setAttribute('aria-label', t('chat.deleteMessage'));
-    deleteBtn.title = t('chat.deleteMessage');
-    bindMessageActionButton(deleteBtn, 'delete', messageId);
-    return deleteBtn;
-  }
-
-  function createUserMessageActions(messageId, sentAt) {
-    const actions = document.createElement('div');
-    actions.className = 'msg-label-actions';
-    actions.appendChild(createReuseButton(messageId, sentAt));
-    actions.appendChild(createDeleteButton(messageId, sentAt));
-    actions.appendChild(createRestoreButton(messageId, sentAt));
-    return actions;
-  }
-
-  function ensureUserMessageActionButtons() {
-    if (!elMessages) return;
-    const userEls = elMessages.querySelectorAll('.message.user[data-message-id]');
-    for (let i = 0; i < userEls.length; i++) {
-      const el = userEls[i];
-      const mid = el.getAttribute('data-message-id');
-      if (!mid) continue;
-      const row = el.querySelector('.msg-label-row');
-      if (!row) continue;
-      const existingActions = row.querySelector('.msg-label-actions');
-      if (existingActions) {
-        if (!existingActions.querySelector('.msg-reuse-btn')) {
-          const timeEl = row.querySelector('.msg-time');
-          const sentAt = timeEl && timeEl.dateTime ? Date.parse(timeEl.dateTime) : null;
-          existingActions.insertBefore(createReuseButton(mid, sentAt), existingActions.firstChild);
-        }
-        continue;
-      }
-      const looseDelete = row.querySelector('.msg-delete-btn');
-      const looseRestore = row.querySelector('.msg-restore-btn');
-      if (looseDelete) looseDelete.remove();
-      if (looseRestore) looseRestore.remove();
-      const sentAt = el.querySelector('.msg-time') && el.querySelector('.msg-time').dateTime
-        ? Date.parse(el.querySelector('.msg-time').dateTime)
-        : null;
-      row.appendChild(createUserMessageActions(mid, sentAt));
-    }
-  }
-
-  function ensureRestoreButtonsOnUserMessages() {
-    ensureUserMessageActionButtons();
-  }
-
-  function refreshRestoreButtonsAfterVirtual() {
-    ensureRestoreButtonsOnUserMessages();
-    refreshRestoreButtonsVisibility();
-    // 虚拟历史 refresh 是 rAF 异步重绘；不要为了改按钮态去拆 DOM。
-    // 若别处触发了重绘，下一帧再刷一次，避免 --ready 被冲掉。
-    if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(() => {
-        ensureRestoreButtonsOnUserMessages();
-        refreshRestoreButtonsVisibility();
-      });
-    }
-  }
-
-  function setCheckpointMessageIds(ids) {
-    const map = {};
-    if (Array.isArray(ids)) {
-      for (let i = 0; i < ids.length; i++) {
-        if (ids[i]) map[ids[i]] = true;
-      }
-    }
-    restoreUiState.checkpointIds = map;
-    refreshRestoreButtonsAfterVirtual();
-  }
-
-  function setCursorMessageId(messageId, restored) {
-    const next = messageId ? String(messageId) : '';
-    const nextRestored = !!next && !!restored;
-    if (restoreUiState.cursorMessageId === next && restoreUiState.cursorRestored === nextRestored) {
-      refreshRestoreButtonsVisibility();
-      return;
-    }
-    restoreUiState.cursorMessageId = next;
-    restoreUiState.cursorRestored = nextRestored;
-    refreshRestoreButtonsAfterVirtual();
-  }
-
-  function getCursorMessageId() {
-    if (restoreUiState.cursorMessageId) return restoreUiState.cursorMessageId;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.getSnapshotCursorMessageId === 'function') {
-        return window.ChatExecutionPlan.getSnapshotCursorMessageId() || '';
-      }
-    } catch (_e) { /* ignore */ }
-    return '';
-  }
-
-  function isCursorRestored() {
-    if (restoreUiState.cursorRestored) return true;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.isSnapshotCursorRestored === 'function') {
-        return !!window.ChatExecutionPlan.isSnapshotCursorRestored();
-      }
-    } catch (_e) { /* ignore */ }
-    return false;
-  }
-
-  function isCurrentRestoreCursor(messageId, sentAt) {
-    const cursor = getCursorMessageId();
-    if (!cursor || !messageId) return false;
-    const aliases = collectMessageIdAliases(messageId);
-    if (aliases.includes(cursor)) return true;
-    const cursorAliases = collectMessageIdAliases(cursor);
-    for (let i = 0; i < aliases.length; i++) {
-      if (cursorAliases.includes(aliases[i])) return true;
-    }
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.isSnapshotCursorMessage === 'function'
-        && window.ChatExecutionPlan.isSnapshotCursorMessage(messageId)) {
-        return true;
-      }
-    } catch (_e) { /* ignore */ }
-    const resolved = resolveCheckpointMessageId(messageId, sentAt);
-    return !!(resolved && (resolved === cursor || cursorAliases.includes(resolved)));
-  }
-
-  /** 已回滚到该节点才隐藏回滚；仅「当前位置」仍展示。 */
-  function shouldHideRestoreAtCursor(messageId, sentAt) {
-    if (!isCursorRestored()) return false;
-    if (isCurrentRestoreCursor(messageId, sentAt)) return true;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.isSnapshotRestoreHidden === 'function') {
-        return !!window.ChatExecutionPlan.isSnapshotRestoreHidden(messageId);
-      }
-    } catch (_e) { /* ignore */ }
-    return false;
-  }
-
-  /** 把时间轴等权威来源的 id 并入，不覆盖已有集合。 */
-  function mergeCheckpointMessageIds(ids) {
-    if (!Array.isArray(ids) || !ids.length) {
-      refreshRestoreButtonsVisibility();
-      return;
-    }
-    let changed = false;
-    for (let i = 0; i < ids.length; i++) {
-      if (!ids[i] || restoreUiState.checkpointIds[ids[i]]) continue;
-      restoreUiState.checkpointIds[ids[i]] = true;
-      changed = true;
-    }
-    if (!changed) {
-      refreshRestoreButtonsVisibility();
-      return;
-    }
-    refreshRestoreButtonsAfterVirtual();
-  }
-
-  function collectUserMessages() {
-    try {
-      if (!window.ChatSession || typeof window.ChatSession.getMessages !== 'function') return [];
-      const msgs = window.ChatSession.getMessages() || [];
-      const users = [];
-      for (let i = 0; i < msgs.length; i++) {
-        if (msgs[i] && msgs[i].role === 'user') users.push(msgs[i]);
-      }
-      return users;
-    } catch (_e) {
-      return [];
-    }
-  }
-
-  function collectMessageIdAliases(messageId) {
-    const ids = [];
-    if (messageId) ids.push(messageId);
-    const users = collectUserMessages();
-    for (let i = 0; i < users.length; i++) {
-      const m = users[i];
-      if (m.id === messageId && m._prevId && !ids.includes(m._prevId)) ids.push(m._prevId);
-      if (m._prevId === messageId && m.id && !ids.includes(m.id)) ids.push(m.id);
-    }
-    return ids;
-  }
-
-  function findUserMessageRecord(messageId) {
-    const users = collectUserMessages();
-    for (let i = 0; i < users.length; i++) {
-      if (users[i].id === messageId || users[i]._prevId === messageId) return users[i];
-    }
-    return null;
-  }
-
-  function getSnapshotCheckpointEntriesSafe() {
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.getSnapshotCheckpointEntries === 'function') {
-        const entries = window.ChatExecutionPlan.getSnapshotCheckpointEntries();
-        return Array.isArray(entries) ? entries : [];
-      }
-    } catch (_e) { /* ignore */ }
-    return [];
-  }
-
-  function normalizeRestorePreview(text) {
-    return String(text || '').replace(/\s+/g, ' ').trim();
-  }
-
-  function previewMatchesContent(preview, content) {
-    const p = normalizeRestorePreview(preview).replace(/…$/, '').trim();
-    const c = normalizeRestorePreview(content);
-    if (!p || !c) return false;
-    return c === p || c.startsWith(p) || p.startsWith(c);
-  }
-
-  function parseSnapshotEntryTime(entry) {
-    if (!entry) return NaN;
-    if (typeof entry.userMessageTime === 'number' && isFinite(entry.userMessageTime)) {
-      return entry.userMessageTime;
-    }
-    if (entry.createdAt) {
-      const parsed = Date.parse(entry.createdAt);
-      if (isFinite(parsed)) return parsed;
-    }
-    return NaN;
-  }
-
-  function matchSnapshotEntryForMessage(messageId, sentAt) {
-    const entries = getSnapshotCheckpointEntriesSafe();
-    if (!entries.length) return null;
-    const aliases = collectMessageIdAliases(messageId);
-    let e;
-    for (let i = 0; i < entries.length; i++) {
-      e = entries[i];
-      if (e && e.messageId && aliases.includes(e.messageId)) return e;
-    }
-    const users = collectUserMessages();
-    const msg = findUserMessageRecord(messageId);
-    if (users.length && users.length === entries.length) {
-      for (let u = 0; u < users.length; u++) {
-        if (users[u].id === messageId || users[u]._prevId === messageId) {
-          return entries[u] || null;
-        }
-      }
-    }
-    const content = msg && typeof msg.content === 'string' ? msg.content : '';
-    const ts = (typeof sentAt === 'number' && isFinite(sentAt))
-      ? sentAt
-      : (msg && typeof msg.sentAt === 'number' ? msg.sentAt : NaN);
-    const contentHits = [];
-    for (let j = 0; j < entries.length; j++) {
-      if (previewMatchesContent(entries[j].preview, content)) contentHits.push(entries[j]);
-    }
-    if (contentHits.length === 1) return contentHits[0];
-    if (isFinite(ts)) {
-      const pool = contentHits.length ? contentHits : entries;
-      let best = null;
-      let bestDelta = Infinity;
-      for (let k = 0; k < pool.length; k++) {
-        const et = parseSnapshotEntryTime(pool[k]);
-        if (!isFinite(et)) continue;
-        const delta = Math.abs(et - ts);
-        if (delta < bestDelta) {
-          bestDelta = delta;
-          best = pool[k];
-        }
-      }
-      if (best && bestDelta <= 8000) return best;
-    }
-    return contentHits[0] || null;
-  }
-
-  function idHasKnownCheckpoint(id) {
-    if (!id) return false;
-    if (restoreUiState.checkpointIds[id]) return true;
-    try {
-      if (window.ChatExecutionPlan
-        && typeof window.ChatExecutionPlan.hasSnapshotCheckpoint === 'function') {
-        return !!window.ChatExecutionPlan.hasSnapshotCheckpoint(id);
-      }
-    } catch (_e) { /* ignore */ }
-    return false;
-  }
-
-  function hasCheckpointForMessage(messageId, sentAt) {
-    const aliases = collectMessageIdAliases(messageId);
-    for (let i = 0; i < aliases.length; i++) {
-      if (idHasKnownCheckpoint(aliases[i])) return true;
-    }
-    const hit = matchSnapshotEntryForMessage(messageId, sentAt);
-    return !!(hit && hit.messageId);
-  }
-
-  function resolveCheckpointMessageId(messageId, sentAt) {
-    const aliases = collectMessageIdAliases(messageId);
-    for (let i = 0; i < aliases.length; i++) {
-      if (idHasKnownCheckpoint(aliases[i])) return aliases[i];
-    }
-    const hit = matchSnapshotEntryForMessage(messageId, sentAt);
-    return (hit && hit.messageId) || messageId;
-  }
-
-  /** 与状态快照同一套门闩：WS.canRestoreRuntime = harnessCanRestore && !processing。 */
-  function isChatRestoreAllowed() {
-    try {
-      if (window.ChatWebSocket && typeof window.ChatWebSocket.canRestoreRuntime === 'function') {
-        return !!window.ChatWebSocket.canRestoreRuntime();
-      }
-    } catch (_e) { /* ignore */ }
-    return !!restoreUiState.canRestore;
-  }
-
-  function applyRestoreButtonState(btn) {
-    if (!btn) return;
-    const mid = btn.dataset.messageId || btn.getAttribute('data-message-id') || '';
-    const sentAtRaw = btn.dataset.sentAt || btn.getAttribute('data-sent-at') || '';
-    const sentAt = sentAtRaw ? Number(sentAtRaw) : NaN;
-    const atCursor = shouldHideRestoreAtCursor(mid, isFinite(sentAt) ? sentAt : undefined);
-    btn.hidden = atCursor;
-    if (atCursor) {
-      btn.disabled = true;
-      btn.classList.remove('msg-restore-btn--ready');
-      btn.title = t('chat.alreadyThereLabel');
-      btn.setAttribute('aria-label', t('chat.alreadyThereLabel'));
-      return;
-    }
-    const visible = hasCheckpointForMessage(mid, isFinite(sentAt) ? sentAt : undefined);
-    const can = isChatRestoreAllowed();
-    btn.classList.toggle('msg-restore-btn--ready', visible);
-    btn.disabled = !visible || !can;
-    btn.title = !visible
-      ? t('etl.noCheckpointShort')
-      : (can ? t('chat.rollback') : t('etl.waitRollbackShort'));
-    btn.setAttribute('aria-label', btn.title);
-  }
-
-  function refreshRestoreButtonsVisibility() {
-    if (!elMessages) return;
-    const restoreButtons = elMessages.querySelectorAll('.msg-restore-btn');
-    for (let i = 0; i < restoreButtons.length; i++) {
-      applyRestoreButtonState(restoreButtons[i]);
-    }
-    const can = isChatRestoreAllowed();
-    const deleteButtons = elMessages.querySelectorAll('.msg-delete-btn');
-    for (let j = 0; j < deleteButtons.length; j++) {
-      const delBtn = deleteButtons[j];
-      delBtn.disabled = !can;
-      delBtn.title = can
-        ? t('chat.deleteAndReply')
-        : t('chat.waitDeleteBare');
-    }
-  }
-
-  function setRestoreAvailability(canRestore) {
-    restoreUiState.canRestore = !!canRestore;
-    refreshRestoreButtonsVisibility();
-  }
-
-  function createMsgLabelRow(role, timestamp, restoreOpts) {
+  function createMsgLabelRow(role, timestamp, restoreOpts = null) {
     const row = document.createElement('div');
     row.className = 'msg-label-row';
     const label = document.createElement('div');
@@ -2702,104 +2052,6 @@ export const ChatUI = (() => {
     }
     timeEl.dateTime = new Date(timestamp).toISOString();
     timeEl.textContent = timeText;
-  }
-
-  function formatTokenCount(n) {
-    const num = typeof n === 'number' && isFinite(n) ? Math.max(0, Math.round(n)) : 0;
-    try {
-      return num.toLocaleString(intlLocale());
-    } catch (_e) {
-      return String(num);
-    }
-  }
-
-  function normalizeTurnTokenUsage(usage) {
-    if (!usage || typeof usage !== 'object') return null;
-    const input = typeof usage.inputTokens === 'number' ? usage.inputTokens : 0;
-    const output = typeof usage.outputTokens === 'number' ? usage.outputTokens : 0;
-    if (input <= 0 && output <= 0) return null;
-    return { inputTokens: input, outputTokens: output };
-  }
-
-  function normalizeUsedModel(usedModel) {
-    return typeof usedModel === 'string' ? usedModel.trim() : '';
-  }
-
-  function normalizeAgentTokenUsage(agentUsage) {
-    if (!agentUsage || typeof agentUsage !== 'object') return null;
-    const tokens = Number(agentUsage.tokens);
-    const agents = Number(agentUsage.agents);
-    if (!isFinite(tokens) || !isFinite(agents) || agents <= 0) return null;
-    return { tokens: Math.max(0, tokens), agents: Math.floor(agents) };
-  }
-
-  function createTokenUsageBar(usage, usedModel, agentUsage) {
-    const normalized = normalizeTurnTokenUsage(usage);
-    const model = normalizeUsedModel(usedModel);
-    const subAgents = normalizeAgentTokenUsage(agentUsage);
-    if (!normalized && !model) return null;
-    const total = normalized ? (normalized.inputTokens + normalized.outputTokens) : 0;
-    const bar = document.createElement('div');
-    bar.className = 'msg-token-usage';
-    bar.setAttribute('aria-label', model ? t('chat.tokenUsageModel', { model }) : t('chat.tokenUsage'));
-
-    function addItem(label, value, extraClass) {
-      const item = document.createElement('span');
-      item.className = extraClass ? `msg-token-usage__item ${extraClass}` : 'msg-token-usage__item';
-      const lbl = document.createElement('span');
-      lbl.className = 'msg-token-usage__label';
-      lbl.textContent = label;
-      const val = document.createElement('span');
-      val.className = 'msg-token-usage__value';
-      val.textContent = value;
-      item.appendChild(lbl);
-      item.appendChild(val);
-      bar.appendChild(item);
-      return item;
-    }
-
-    if (normalized) {
-      addItem(t('chat.input'), formatTokenCount(normalized.inputTokens));
-      addItem(t('chat.output'), formatTokenCount(normalized.outputTokens));
-      if (subAgents) {
-        addItem(t('chat.mainAgent'), formatTokenCount(total));
-        addItem(t('chat.subAgentCount', { n: subAgents.agents }), formatTokenCount(subAgents.tokens), 'msg-token-usage__item--sub-agent');
-      } else {
-        addItem(t('chat.total'), formatTokenCount(total));
-      }
-    }
-    if (model) {
-      const modelItem = addItem(t('chat.model'), model, 'msg-token-usage__item--model');
-      modelItem.title = model;
-    }
-    return bar;
-  }
-
-  function mountTokenUsageBar(messageEl, usage, usedModel, agentUsage) {
-    if (!messageEl) return;
-    const normalized = normalizeTurnTokenUsage(usage);
-    const model = normalizeUsedModel(usedModel);
-    const existing = messageEl.querySelector('.msg-token-usage');
-    if (!normalized && !model) {
-      if (existing) existing.remove();
-      return;
-    }
-    const bar = createTokenUsageBar(normalized, model, agentUsage);
-    if (!bar) return;
-    if (existing) {
-      existing.replaceWith(bar);
-      return;
-    }
-    const content = messageEl.querySelector('.msg-content');
-    if (content) {
-      if (content.nextSibling) {
-        messageEl.insertBefore(bar, content.nextSibling);
-      } else {
-        messageEl.appendChild(bar);
-      }
-      return;
-    }
-    messageEl.appendChild(bar);
   }
 
   function updateMessageTokenUsage(msg) {
@@ -2920,6 +2172,13 @@ export const ChatUI = (() => {
     el.innerHTML = html;
   }
 
+  function setMessageText(content, value) {
+    const raw = String(value || '');
+    const linked = window.ChatMarkdown?.textLinks?.(raw);
+    if (linked) content.innerHTML = linked;
+    else content.textContent = raw;
+  }
+
   function createMessageEl(msg, stripStatusTagFn, msgIndex) {
     let displayMsg = msg;
     if (
@@ -2994,6 +2253,8 @@ export const ChatUI = (() => {
         const img = document.createElement('img');
         img.src = displayMsg.images[j];
         img.className = 'msg-image-thumb';
+        img.tabIndex = 0;
+        img.setAttribute('role', 'button');
         img.alt = t('chat.imageN', { n: j + 1 });
         img.title = t('chat.viewLarge');
         imgRow.appendChild(img);
@@ -3005,7 +2266,7 @@ export const ChatUI = (() => {
     content.className = 'msg-content';
     if (displayMsg.role === 'system') {
       content.className = 'msg-content msg-system-content';
-      content.textContent = displayMsg.content || '';
+      setMessageText(content, displayMsg.content);
       el.appendChild(content);
     } else if (displayMsg.role === 'agent' || displayMsg.role === 'assistant') {
       const raw = typeof displayMsg.content === 'string' ? displayMsg.content : '';
@@ -3015,7 +2276,7 @@ export const ChatUI = (() => {
       setReplyContent(content, text);
       el.appendChild(content);
     } else if (displayMsg.content) {
-      content.textContent = displayMsg.content;
+      setMessageText(content, displayMsg.content);
       el.appendChild(content);
     }
 
@@ -3104,7 +2365,7 @@ export const ChatUI = (() => {
     notifyStaircaseNavRefresh();
     refreshRestoreButtonsVisibility();
   }
-  function followBottomAfterContentPatch(shouldScroll) {
+  function followBottomAfterContentPatch(shouldScroll = "") {
     if (shouldScroll === 'force') {
       enableAutoScroll();
     } else {
@@ -3352,7 +2613,7 @@ export const ChatUI = (() => {
     if (!contentDiv) return;
     const text = msg.role === 'agent' ? stripStatusTagFn(content) : content;
     if (msg.role === 'agent' || msg.role === 'assistant') setReplyContent(contentDiv, text);
-    else contentDiv.textContent = text;
+    else setMessageText(contentDiv, text);
     notifyTailLayoutChange();
     followBottomAfterContentPatch();
   }
@@ -3383,6 +2644,8 @@ export const ChatUI = (() => {
       const img = document.createElement('img');
       img.src = persistable[j];
       img.className = 'msg-image-thumb';
+      img.tabIndex = 0;
+      img.setAttribute('role', 'button');
       img.alt = t('chat.imageN', { n: j + 1 });
       img.title = t('chat.viewLarge');
       imgRow.appendChild(img);
@@ -3405,254 +2668,19 @@ export const ChatUI = (() => {
     renderMessagesOnly(messages, toolTraces, stripStatusTagFn, shouldScroll, displayMap);
   }
 
-  // ---- 流式输出 ----
-
-  function clearReasoningStream() {
-    streamReasoningBuffer = '';
-    const el = document.getElementById('streaming-reasoning-msg');
-    if (!el) return;
-    if (el._previewResizeObs) el._previewResizeObs.disconnect();
-    el.remove();
-  }
-
-  function discardIncompleteStream(messages) {
-    clearReasoningStream();
-    cancelStreamReplyRender();
-    streamReplyBuffer = '';
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl) streamEl.remove();
-    if (Array.isArray(messages)) {
-      const last = messages[messages.length - 1];
-      if (last && last.role === 'agent' && last._streaming) {
-        messages.pop();
-      }
-    }
-  }
-
-  /** 将误落入 Assistant 正文的规划/推理气泡转为 Thinking 样式（并合并进思考流缓冲）。 */
-  function promoteAssistantBubbleToThinking(stripStatusTagFn) {
-    const stripFn = stripStatusTagFn || lastStripStatusTagFn;
-    let el = document.getElementById('streaming-msg');
-    if (!el && elTailRoot) {
-      const nodes = elTailRoot.querySelectorAll('.message.assistant:not(.message-thinking), .message.agent:not(.message-thinking)');
-      if (nodes.length) el = nodes[nodes.length - 1];
-    }
-    if (!el || el.classList.contains('message-thinking')) return;
-
-    const bodyText = stripFn(getStreamingBubbleBodyText(el));
-    if (!bodyText) return;
-
-    const wasStreaming = el.id === 'streaming-msg';
-    if (el.parentNode) el.parentNode.removeChild(el);
-    if (wasStreaming) streamReplyBuffer = '';
-
-    if (streamReasoningBuffer && bodyText.length <= streamReasoningBuffer.length
-        && streamReasoningBuffer.includes(bodyText)) {
-      return;
-    }
-    appendReasoningStreamChunk(bodyText);
-  }
-
-  /** 非流式 / 流式回退时，由 harness thinking step 补齐思考块 */
-  function appendReasoningStreamIfAbsent(text) {
-    if (!text) return;
-    if (streamReasoningBuffer && streamReasoningBuffer.includes(text)) return;
-    appendReasoningStreamChunk(text);
-  }
-
-  function appendReasoningStreamChunk(text) {
-    ensureChatLayout();
-    if (!text) return;
-    streamReasoningBuffer += text;
-    let el = document.getElementById('streaming-reasoning-msg');
-    if (!el) {
-      el = document.createElement('div');
-      el.className = 'message assistant message-thinking';
-      el.setAttribute('id', 'streaming-reasoning-msg');
-      el.appendChild(createThinkingToggleButton(false));
-      const body = document.createElement('div');
-      body.className = 'msg-thinking-body';
-      el.appendChild(body);
-      el.appendChild(createThinkingToggleButton(true));
-      el._streamContentEl = body;
-      insertTailBefore(el);
-      bindThinkingPreviewResize(el);
-    }
-    el._fullThinkingText = streamReasoningBuffer;
-    renderThinkingBody(el._streamContentEl, streamReasoningBuffer);
-    notifyTailLayoutChange();
-  }
-
-  function paintStreamReply(stripStatusTagFn) {
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl && streamEl._streamContentEl) {
-      setReplyContent(streamEl._streamContentEl, stripStatusTagFn(streamReplyBuffer));
-    } else if (streamEl) {
-      const contentEl = streamEl.lastChild;
-      if (contentEl) {
-        setReplyContent(contentEl, stripStatusTagFn(streamReplyBuffer));
-        streamEl._streamContentEl = contentEl;
-      }
-    }
-    if (autoScrollEnabled) scheduleScrollIfSticky();
-  }
-
-  function cancelStreamReplyRender() {
-    if (streamReplyRenderRaf && typeof cancelAnimationFrame === 'function') {
-      cancelAnimationFrame(streamReplyRenderRaf);
-    }
-    streamReplyRenderRaf = 0;
-    streamReplyRenderStrip = null;
-  }
-
-  function flushStreamReplyRender() {
-    const strip = streamReplyRenderStrip || lastStripStatusTagFn;
-    cancelStreamReplyRender();
-    paintStreamReply(strip);
-  }
-
-  function scheduleStreamReplyRender(stripStatusTagFn) {
-    streamReplyRenderStrip = stripStatusTagFn;
-    if (streamReplyRenderRaf) return;
-    if (typeof requestAnimationFrame !== 'function') {
-      paintStreamReply(stripStatusTagFn);
-      return;
-    }
-    streamReplyRenderRaf = requestAnimationFrame(() => {
-      streamReplyRenderRaf = 0;
-      const strip = streamReplyRenderStrip || stripStatusTagFn;
-      streamReplyRenderStrip = null;
-      paintStreamReply(strip);
-    });
-  }
-
-  function appendStreamChunk(text, messages, stripStatusTagFn) {
-    ensureChatLayout();
-    const lastMsg = messages[messages.length - 1];
-    if (lastMsg && lastMsg.role === 'agent' && lastMsg._streaming) {
-      streamReplyBuffer += text;
-      lastMsg.content = streamReplyBuffer;
-    } else {
-      repairOrphanStreamingIfAny(messages, stripStatusTagFn);
-      streamReplyBuffer += text;
-      messages.push({ role: 'agent', content: streamReplyBuffer, _streaming: true });
-
-      const el = document.createElement('div');
-      el.className = 'message assistant';
-      el.setAttribute('id', 'streaming-msg');
-
-      el.appendChild(createMsgLabelRow('agent', null));
-
-      const contentDiv = document.createElement('div');
-      contentDiv.className = 'msg-content';
-      setReplyContent(contentDiv, stripStatusTagFn(streamReplyBuffer));
-      el.appendChild(contentDiv);
-      el._streamContentEl = contentDiv;
-
-      insertTailBefore(el);
-      if (autoScrollEnabled) scheduleScrollIfSticky();
-      return;
-    }
-
-    const streamEl = document.getElementById('streaming-msg');
-    if (!streamEl) {
-      const wrap = document.createElement('div');
-      wrap.className = 'message assistant';
-      wrap.setAttribute('id', 'streaming-msg');
-      wrap.appendChild(createMsgLabelRow('agent', null));
-      const contentDiv = document.createElement('div');
-      contentDiv.className = 'msg-content';
-      setReplyContent(contentDiv, stripStatusTagFn(streamReplyBuffer));
-      wrap.appendChild(contentDiv);
-      wrap._streamContentEl = contentDiv;
-      insertTailBefore(wrap);
-      if (autoScrollEnabled) scheduleScrollIfSticky();
-      return;
-    }
-    scheduleStreamReplyRender(stripStatusTagFn);
-  }
-
-  function finalizeStreamResponse(messages, stripStatusTagFn) {
-    const lastMsg = messages[messages.length - 1];
-    const wasStreaming = !!(lastMsg && lastMsg._streaming);
-    if (lastMsg && lastMsg._streaming) {
-      delete lastMsg._streaming;
-      lastMsg.content = stripStatusTagFn(lastMsg.content);
-    }
-    if (lastMsg && lastMsg.role === 'agent' && lastMsg.completedAt == null) {
-      lastMsg.completedAt = Date.now();
-    }
-    if (streamReplyRenderRaf) flushStreamReplyRender();
-    streamReplyBuffer = '';
-    const streamEl = document.getElementById('streaming-msg');
-    if (streamEl) {
-      if (streamEl._streamContentEl) {
-        const raw = typeof streamEl._streamContentEl._rawMarkdown === 'string'
-          ? streamEl._streamContentEl._rawMarkdown
-          : (streamEl._streamContentEl.textContent || '');
-        setReplyContent(streamEl._streamContentEl, stripStatusTagFn(raw));
-      }
-      if (lastMsg && lastMsg.completedAt != null) {
-        updateMsgLabelTime(streamEl, lastMsg.completedAt);
-      }
-      streamEl.removeAttribute('id');
-      delete streamEl._streamContentEl;
-    } else if (wasStreaming && lastMsg && lastMsg.role === 'agent' && (lastMsg.content || '').length > 0) {
-      appendMessageEl(lastMsg, stripStatusTagFn);
-    }
-    if (lastMsg && lastMsg.role === 'agent' && (lastMsg.turnTokenUsage || lastMsg.usedModel)) {
-      updateMessageTokenUsage(lastMsg);
-    }
-    if (autoScrollEnabled) scheduleScrollIfSticky();
-  }
-
-  function getStreamingBubbleBodyText(streamEl) {
-    if (!streamEl) return '';
-    if (streamEl._streamContentEl) {
-      if (typeof streamEl._streamContentEl._rawMarkdown === 'string') {
-        return streamEl._streamContentEl._rawMarkdown;
-      }
-      return streamEl._streamContentEl.textContent || '';
-    }
-    const label = streamEl.querySelector('.msg-label');
-    let n = label ? label.nextElementSibling : null;
-    while (n && n.classList && n.classList.contains('msg-images')) {
-      n = n.nextElementSibling;
-    }
-    if (!n) return '';
-    if (typeof n._rawMarkdown === 'string') return n._rawMarkdown;
-    return n.textContent || '';
-  }
-
-  function repairOrphanStreamingIfAny(messages, stripStatusTagFn) {
-    if (!elMessages) return;
-    const streamEl = document.getElementById('streaming-msg');
-    if (!streamEl) return;
-
-    const bodyText = getStreamingBubbleBodyText(streamEl);
-    for (let i = messages.length - 1; i >= 0; i--) {
-      if (messages[i].role === 'agent' && messages[i]._streaming) {
-        messages[i].content = stripStatusTagFn(bodyText);
-        delete messages[i]._streaming;
-        break;
-      }
-    }
-
-    streamEl.removeAttribute('id');
-    delete streamEl._streamContentEl;
-    cancelStreamReplyRender();
-    streamReplyBuffer = '';
-  }
-
-  function finalizeBeforeUserMessage(messages, stripStatusTagFn) {
-    clearReasoningStream();
-    const last = messages[messages.length - 1];
-    if (last && last.role === 'agent' && last._streaming) {
-      finalizeStreamResponse(messages, stripStatusTagFn);
-    } else {
-      repairOrphanStreamingIfAny(messages, stripStatusTagFn);
-    }
-  }
+  const {
+    appendStreamChunk, appendReasoningStreamChunk, appendReasoningStreamIfAbsent,
+    clearReasoningStream, discardIncompleteStream, promoteAssistantBubbleToThinking,
+    finalizeStreamResponse, finalizeBeforeUserMessage, repairOrphanStreamingIfAny,
+  } = createStreamView({
+    ensureChatLayout, createThinkingToggleButton, insertTailBefore, bindThinkingPreviewResize,
+    renderThinkingBody, notifyTailLayoutChange, setReplyContent, createMsgLabelRow,
+    updateMsgLabelTime, appendMessageEl, updateMessageTokenUsage,
+    follow: () => { if (autoScrollEnabled) scheduleScrollIfSticky(); },
+    get mounted() { return !!elMessages; },
+    get tail() { return elTailRoot; },
+    get strip() { return lastStripStatusTagFn; },
+  });
 
   // ---- 发送/停止按钮 ----
 

@@ -1,1 +1,1 @@
-export * from '../../web/tunnel-stubs/cloudflared-tunnel.js';
+export { startTunnel } from '../../web/tunnel-runtime.js';

@@ -26,7 +26,7 @@ Left nav: **Work / Tasks / Knowledge / Stats**. Footer: avatar, name, and **Sett
 
 ![Desktop — stats (light theme)](./docs/assets/desktop-stats-light.png)
 
-**Settings** — `#/settings` (`#/config` is the same page). Tabs: General, Models, MCP. General includes four themes (dark / light / modern / forest), data directory, sub-agent toggle, workbench visibility, desktop pet, task-done notification, and mandatory shell-confirm rules.
+**Settings** — `#/settings` (`#/config` is the same page). Tabs: General, Models, MCP. General includes four themes (dark / light / modern / forest), data directory, sub-agent toggle, workbench visibility, desktop pet, task-done notification, and a Shell sandbox toggle.
 
 ### Mobile H5
 
@@ -94,10 +94,11 @@ What the loop still enforces:
 - **Permission rules** (allow / confirm / deny); `skipPermissionChecks` never skips an explicit deny. Shell sandbox, host-process guard, workspace write boundary, and missing-file preflight.
 - **All-tools-failed ladder**: failure-evidence bundle at 2–6 consecutive failed rounds, strong warning at 7–9, `circuit_breaker` stop at ≥10. The first failed round keeps the tool result only. Same-arguments repeat failures get a hint.
 - **D′ stop-time verification**: engineering edits may run a bounded acceptance plan through the same permission and execution path as ordinary tool rounds.
+- Verification tracks shell edits, deleted sources and dependency manifests across affected packages. Long failure logs retain diagnostic lines and the final output for the repair turn.
 - No-tool recovery and micro/hard compaction with runtime re-injection.
 - **TaskState + RepoContext** track intent, phase, touched files, and verification status.
 - **CheckpointEngine v2** adds `runtimeV2` on the same `{sessionId}.checkpoint.json` (recent tools, failures, verification state). It saves on `tool_failed` / `verification_failed` / compaction / final draft, plus once at the end of each round. Old checkpoints that still carry branch-budget or execution-mode fields open normally; those fields are dropped.
-- **Intent checkpoints** snapshot the workspace before each user turn. Rolling back to that turn restores files and deletes sub-agent records from that message onward.
+- **Intent checkpoints** capture tracked files before each turn. The GUI previews file changes and checks each file against the last recorded tool write. Later edits and unverifiable files stay on disk. Rollback removes the selected turn and later conversation and sub-agent records.
 
 ### Sub-agents
 
@@ -106,10 +107,14 @@ In the default mode the parent agent calls **`task`** to run a full child Harnes
 | Type | What it can do |
 |------|----------------|
 | `general` | Read, edit, run commands, and verify one bounded piece of work |
-| `explore` | Read-only search and tracing; no writes and no workspace-changing commands |
+| `explore` | Read-only search and call tracing |
+| `review` | Inspect local Git changes and report regressions, affected callers and test gaps with file and line references |
+| `plan` | Read-only implementation plans with dependencies, file scopes, acceptance checks and rollback |
 
 - **`run_in_background: true`** returns an agent id immediately. The parent keeps working, polls with **`check_agent`**, or receives the report on a later round.
 - **Write leases** stop parallel sub-agents from editing the same file. A sub-agent cannot spawn another sub-agent, and cannot run history-changing git (`commit`, `push`, `reset`, `checkout`, and similar).
+- Post an `agent_team` job with `require_review: true` to require worker delivery and parent approval. After checking evidence, the parent uses `accept` to release dependent jobs with prerequisite summaries. Use `reopen` to reset a job and its dependents.
+- With `isolation: "worktree"` and `write_paths`, agents edit independent checkouts. Overlapping unstaged text edits go through a three-way merge in a temporary index. Conflicts or staged target changes leave the checkout available for review.
 - **Delegation cards** sit apart from that turn’s tool list. Collapsed, a card is the title, status, and the current line; the trail, report, and edits are inside. The child transcript opens read-only. Confirm dialogs name the sub-agent that asked.
 - The parent context only receives `[Agent Result]`. The child transcript stays out of it.
 
@@ -125,11 +130,29 @@ In the default mode the parent agent calls **`task`** to run a full child Harnes
 
 Other `/` commands: `/also` (inject a note while a turn is running), `/next` (queue the next task quietly), `/open` (deterministic drive/directory listing; `~open` still works). The `+` button opens the `~` palette: `~scan`, `~tokens`, `~telemetry`.
 
+### Project workbench
+
+Choose **Open project** on the welcome screen to start a session in a directory. **Review changes** shows staged and unstaged edits across the entire Git repository, including manual edits. Quote a line into the composer, stage or unstage a hunk, discard tracked text edits after confirmation, or commit the full index locally. **Worktrees** lets you choose a local branch, optionally copy tracked edits from HEAD, reopen existing checkouts, compare branches from their merge base, and prepare a local PR draft. Open the repository root to use these actions.
+
+In a source preview, click an identifier and press **F12** for its definition or **Shift+F12** for references, callers and callees. Filter long lists by file or symbol, select a result with **↑ / ↓**, press **Enter** to jump to its line and column, or press **Esc** to return to the source.
+
+Agents use ripgrep for text and can look up JS/TS symbols by name with the built-in language service. Other languages can use local stdio servers configured with `ICE_LSP_SERVERS`. Review can turn working-copy diagnostics into a draft fix request.
+
+**Context** shows estimated token use of saved messages, the latest available compaction counts, and recalled memory sources. Each Harness run keeps its model window across asynchronous calls. Recall and reinjection share a budget that includes metadata and formatting.
+
+**Preview** opens web links from chat, the terminal, PRs and CI in the right-hand panel. Enter a web address, a local port or a Bing search. The desktop app uses Electron's built-in browser with tabs, history, reload, narrow view and a console. The arrow opens the current address in your default browser. Web and mobile use a restricted frame, which some sites block.
+
+On desktop, ask the agent to open a page, inspect visible text and controls, scroll, fill a form or check recent console messages. The `browser` tool works in the current session's visible tab. Clicks, form inputs and submissions use the usual confirmation policy. Page text and console output may enter the conversation. Avoid pages containing secrets. Browser storage is isolated by session and is temporary.
+
+Network diagnostics expose only the origin, method, resource type and status of recent requests. Screenshot analysis requires separate approval. Check the page for private information first. The configured vision model receives the visible area of the page, and the chat keeps the analysis text.
+
+After a click or submission, the agent should inspect the original tab and verify the actual outcome. If the page appears unchanged, the tab closes or the reply is lost, check the result on the original site before confirming completion. This helps prevent duplicate submissions.
+
 ### Scheduled tasks
 
 Create them on the **Tasks** page or with the **`scheduled_task`** tool. A schedule is an interval, a daily/weekly/monthly clock time, or a single run. Each task owns a session, listed under **task sessions** in the sidebar.
 
-Unattended runs auto-approve every tool confirmation, including deletes and dangerous commands (the page says so). Catastrophic blocks and host-process protection that never open a confirm dialog still apply. If the previous run is still going, the next tick is skipped.
+**Upgrade note** — Unattended runs decline confirmation requests by default, including for existing tasks. Tools that require no confirmation still run. A declined request marks the run unsuccessful. You can opt in to auto-approval for an individual trusted task in its editor. If the agent rewrites its prompt or skill list, that approval is cleared. Explicit deny rules still apply. If the previous run is still going, the next tick is skipped.
 
 ### Ice Bean (Web session indicator)
 
@@ -150,6 +173,8 @@ Long-term facts live as **Markdown** under `data/memory-files/` (no external vec
 - Export is a ZIP. To import, put the Markdown files back into the memory directory.
 
 ### Agent Skills and user rules
+
+Directory skills can bundle guides and templates under `references/`, `examples/` or `assets/`. Use `read_skill` to load listed text resources on demand. Listings include up to 40 files and two levels of subdirectories.
 
 Reusable **Markdown skill files** live under `data/skills/` (`ICE_SKILLS_DIR`).
 
@@ -188,18 +213,26 @@ Sidebar **CRUD** per session — isolated history, `session-notes`, checkpoints,
 Disk checkpoints bundle **task state and runtimeV2** (recent tools, failures, verification state, background tasks). Writes are serialized via the Harness tail.
 
 - After **hard compaction**, TaskState + RepoContext are re-injected.
+- Recovery checks up to 256 paths, prioritizing interrupted writes and recent changes. Incomplete snapshots or changed verification inputs require a fresh check.
 - **F5 / WS reconnect** uses `runningTurn` + checkpoint replay.
 - Legacy checkpoints without `runtimeV2` remain readable.
 
 ### Tools (built-in + MCP)
 
+MCP search follows composed parameter schemas and local references to `$defs` and `definitions`. Only selected field metadata and short enum values enter the local search index. No external schema downloads are needed.
+
+Search combines the original request with optional paraphrases and checks the user's exclusions before adding candidates. For optional local multilingual ranking, run `npm run mcp:semantic:install` from the source checkout and restart iceCoder. The [installation and fallback guide](./docs/harness/agent-continuity.md#跨语言搜索) covers disk usage, caching and disabling the component. Search works without the download.
+
 Default mode ships about **30** built-in tools: file read/write/patch, `glob` / `grep`, Git, `run_command`, search and URL fetch, Office / XMind / notebook parse, system filesystem browser, `image_read`, `undo_edit`, `env_info`, plus `task`, `check_agent`, and `scheduled_task`.
 
-Shell-collaboration sessions add `interactive_shell`, `shell_exec`, `shell_wait`, and `shell_send_keys`. **MCP** registers external server tools into the same `ToolRegistry`. MCP tools that require multi-round `input_required` are rejected with an unsupported-MRTR result.
+Shell-collaboration sessions add `interactive_shell`, `shell_exec`, `shell_wait`, and `shell_send_keys`. **MCP** registers external server tools into the same `ToolRegistry`.
+
+For modern MCP tool calls, iceCoder supports up to three rounds of [form confirmation](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation). Each round can ask the user to send one Boolean value of `true`. Declining stops the call. Unattended runs, URL requests, text entry, and other unsupported forms stop without sending a follow-up. An approval applies only to the current request on the same connection.
 
 - **Shell dual-track**: long `run_command` jobs go background, short ones stay foreground; a soft timeout can escalate.
 - **Diff viewer** embeds Git-style diffs for edit tools.
-- **confirm** without a UI callback defaults to **deny**. Settings can skip ordinary confirms; commands that match a mandatory shell rule still need a click. Catastrophic blocks and host-process protection always apply.
+- **confirm** without a UI callback defaults to **deny**. Skipping ordinary confirmations keeps the enabled Shell sandbox, catastrophic command blocks and host-process protection in force.
+- The **Shell sandbox** draws inspiration from OpenAI Codex. When enabled, it restricts writes outside the workspace by default. The agent can request one-time approval for a specific operation. iceCoder implements the sandbox independently and runs without Codex.
 - **Lazy document tools**: parse tools are offered when the turn needs them.
 
 ### Telemetry and observability
@@ -211,9 +244,10 @@ Harness rounds and memory ops go to `data/*/telemetry.jsonl`. Token usage is a s
 
 ### Tests and quality baseline
 
-**384** Vitest files under `test/**/*.test.ts`, covering permission and verification gates, sub-agents, scheduled tasks, memory, Web routes, and parts of the UI. Case counts and coverage come from a local run — the old “~2,000 cases / ~78%” figures are retired.
+Vitest tests under `test/**/*.test.ts` cover the Harness, memory, checkpoints, Git review, scheduled tasks, Web routes, and parts of the UI. Use the local test run for current counts.
 
 - `npm test` · `npm run test:coverage` · `npm run lint`
+- **`npm run eval:runtime`** runs the offline Harness, context, compression and memory regression suite. Use `npm run eval:runtime -- --seed=42` to vary tool histories. The JSON report scores each section as ten times its pass fraction and names any failing scenarios. A failure sets a nonzero exit code. See the [workload design](./docs/harness/runtime-eval.md).
 - **`npm run eval:agent`**: agent behavior regression. `--mode=local` runs scripted file-edit cases; `--mode=mock` must not mark those cases passed. `--category=model-led` runs the model-led cases (same file edited 5 times, failing command re-run, long read-only exploration, plus two real-model cases); `--case` accepts comma-separated ids. Every case also fails if any supervision text or `execution_mode_*` / `task_graph_*` event shows up, and its report includes a behavior table (rounds, tool calls, writes, tokens, stop reason, …). See [`docs/harness/收尾策略-模型停手与验收门控-finish.md`](./docs/harness/收尾策略-模型停手与验收门控-finish.md).
 - **`npm run telemetry:runtime`**: summarize runtime telemetry JSONL.
 
@@ -257,7 +291,7 @@ Reports: [`benchMark/reports/`](./benchMark/reports/) · Tasks: [`benchMark/task
 CLI / Web / WS / Mobile H5
   → memory + skills + user rules
   → Harness (model-led loop: tools, permissions, verify, compact)
-       → child Harness (task: general / explore, optional background)
+       → child Harness (task: general / explore / review / plan, optional background)
   → Checkpoint + write leases
   → built-in tools + MCP
 ```
@@ -280,7 +314,7 @@ CLI / Web / WS / Mobile H5
 | [**使用文档**](./docs/使用文档.md) | **Commands** — install, dev, CLI, tests, benchmark |
 | [**Desktop build / node-pty**](./docs/使用文档.md#桌面打包electron) | Electron packaging, VS 2022, Windows SDK (Chinese) |
 | [**Shell collaboration / `/shell`**](./docs/shell协作模式.md) | Persistent PTY sessions (Chinese) |
-| [**Multi-agent design**](./docs/requirement/多agent协同.md) | `task` child Harness, including custom types and worktree isolation that are not built yet |
+| [**Multi-agent design**](./docs/requirement/多agent协同.md) | `task` child Harness and worktree isolation |
 | [PROJECT-GUIDE](./docs/PROJECT-GUIDE.md) | Architecture (some sections still describe the removed `request_analysis` path) |
 | [项目介绍](./docs/项目介绍.md) | Chinese architecture notes (same caveat; prefer this README and the source) |
 | [记忆系统详解](./docs/记忆系统详解.md) | Memory v2 |

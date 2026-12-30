@@ -9,10 +9,11 @@
  * 只需要路径清单的调用方用 loadIntentCheckpointHead，不展开正文。
  */
 
+import { readWriteReceipt, writeReceiptKey } from './write-receipt.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
-import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
+import { writeSessionFileAtomic } from '../runtime/data-write.js';
 import type { UnifiedMessage } from '../llm/types.js';
 import type {
   CheckpointIndexEntry,
@@ -128,14 +129,14 @@ export function collectSessionTouchedPaths(
     || toolName === 'patch_file'
     || toolName === 'batch_edit_file'
   ) {
-    add(args.path ?? args.file_path);
+    add(args.path ?? args.file_path ?? args.filePath);
     return out;
   }
 
   if (toolName === 'fs_operation') {
     const op = String(args.operation || '').toLowerCase();
     if (op === 'list') return [];
-    add(args.path ?? args.filePath);
+    if (op !== 'copy') add(args.path ?? args.filePath);
     if (op === 'move' || op === 'copy') add(args.target);
     return out;
   }
@@ -174,7 +175,7 @@ async function saveCheckpointIndex(
   sessionId: string,
   index: CheckpointIndexFile,
 ): Promise<void> {
-  await writeFileAtomic(indexPath(sessionDir, sessionId), JSON.stringify(index, null, 2));
+  await writeSessionFileAtomic(indexPath(sessionDir, sessionId), JSON.stringify(index, null, 2));
 }
 
 /** 读出归档 JSON；文件缺失、无法解析或与 messageId 不符时返回 null。 */
@@ -339,7 +340,7 @@ export async function mergeIntentCheckpointWorkspaceFiles(
       tracked.add(key);
     }
     await setStoredWorkspaceFiles(store, stored, refs, [...tracked]);
-    await writeFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
+    await writeSessionFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
     if (converted) await sweepIntentBlobsQuietly(sessionDir, sessionId);
     return true;
   });
@@ -383,7 +384,7 @@ export async function updateIntentCheckpointConversation(
     if (!next) return false;
     const { stored } = await rethrowAsCorrupt(messageId, () => storedForUpdate(store, sessionId, parsed));
     await setStoredConversation(store, stored, next.uiMessages, next.structuredMessages);
-    await writeFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
+    await writeSessionFileAtomic(archivePath(sessionDir, sessionId, messageId), JSON.stringify(stored));
     return true;
   });
 }
@@ -413,7 +414,7 @@ export async function migrateIntentCheckpointStorage(
         if (!parsed || isStoredIntentCheckpointV2(parsed)) return false;
         const store = new IntentBlobStore(sessionDir, sessionId);
         const { stored } = await storedForUpdate(store, sessionId, parsed);
-        await writeFileAtomic(archivePath(sessionDir, sessionId, entry.messageId), JSON.stringify(stored));
+        await writeSessionFileAtomic(archivePath(sessionDir, sessionId, entry.messageId), JSON.stringify(stored));
         return true;
       });
       if (converted) result.converted++;
@@ -456,11 +457,12 @@ export async function compressIntentCheckpointBlobs(sessionDir: string, sessionI
       return batchSaved;
     });
   }
-  await writeFileAtomic(marker, '');
+  await writeSessionFileAtomic(marker, '');
   return saved;
 }
 
 export interface SaveIntentCheckpointInput {
+  protectExternalEdits?: boolean;
   sessionDir: string;
   sessionId: string;
   archive: IntentCheckpointArchive;
@@ -491,6 +493,7 @@ export async function saveIntentCheckpoint(input: SaveIntentCheckpointInput): Pr
       } else {
         index.entries.push(entry);
       }
+      if (input.protectExternalEdits) index.writeReceipts ??= {};
       index.cursorMessageId = archive.messageId;
       index.cursorRestored = false;
       // 不把归档 trackedPaths（含用户提示路径）并进 live manifest，避免会话修改列表掺未写入文件。
@@ -534,6 +537,7 @@ export async function touchSessionTouchedPaths(
   sessionDir: string,
   sessionId: string,
   relPaths: string[],
+  workspaceRoot?: string,
 ): Promise<void> {
   const incoming = [...new Set(
     relPaths.map((p) => normalizeTouchedPath(String(p || '').trim())).filter(Boolean),
@@ -544,6 +548,15 @@ export async function touchSessionTouchedPaths(
     const manifest = new Set(index.sessionTouchedPaths ?? []);
     let changed = false;
     for (const normalized of incoming) {
+      if (workspaceRoot) {
+        const receipt = await readWriteReceipt(workspaceRoot, normalized);
+        const receipts = index.writeReceipts ??= {};
+        const key = writeReceiptKey(workspaceRoot, normalized);
+        if (receipts[key] !== receipt) {
+          receipts[key] = receipt;
+          changed = true;
+        }
+      }
       if (manifest.has(normalized)) continue;
       manifest.add(normalized);
       changed = true;
@@ -630,6 +643,7 @@ export async function truncateCheckpointsFrom(
   sessionDir: string,
   sessionId: string,
   messageId: string,
+  restoredReceipts?: Record<string, string>,
 ): Promise<void> {
   let toRemove: CheckpointIndexEntry[] = [];
   await withCheckpointIndexLock(sessionDir, sessionId, async () => {
@@ -644,6 +658,9 @@ export async function truncateCheckpointsFrom(
       : null;
     index.cursorRestored = false;
     await syncTouchedPathsToCursorArchive(sessionDir, sessionId, index);
+    if (index.writeReceipts && restoredReceipts) {
+      index.writeReceipts = { ...index.writeReceipts, ...restoredReceipts };
+    }
     await saveCheckpointIndex(sessionDir, sessionId, index);
     for (const entry of toRemove) {
       await unlinkArchiveFromIndex(sessionDir, sessionId, entry);
@@ -709,7 +726,7 @@ async function writeExternalizedArchive(
   archive: IntentCheckpointArchive,
 ): Promise<void> {
   const stored = await externalizeIntentCheckpoint(new IntentBlobStore(sessionDir, sessionId), archive);
-  await writeFileAtomic(dest, JSON.stringify(stored));
+  await writeSessionFileAtomic(dest, JSON.stringify(stored));
 }
 
 async function sweepIntentBlobsQuietly(sessionDir: string, sessionId: string): Promise<void> {

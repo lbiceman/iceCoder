@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 会话 Store 模块
  * 职责：session 列表 CRUD（调用 API）、activeSessionId 状态管理
@@ -245,6 +244,7 @@ export const ChatSessionStore = (() => {
   }
 
   const SWITCH_TIMEOUT_MS = 10000;
+  let cancelSwitch = null;
 
   function pickMostRecentSessionId() {
     if (!sessions.length) return DEFAULT_SESSION_ID;
@@ -290,10 +290,10 @@ export const ChatSessionStore = (() => {
   function bootstrapInitialSession(onReady) {
     fetchSessions(() => {
       const id = resolveInitialActiveSessionId(lastApiActiveSessionId);
-      activeSessionId = id;
-      persistLastActiveSessionId(id);
 
-      function complete(runningTurn, bgTasks, runtime) {
+      function complete(runningTurn = undefined, bgTasks = undefined, runtime = undefined) {
+        activeSessionId = id;
+        persistLastActiveSessionId(id);
         if (window.ChatPage && typeof window.ChatPage.onSessionSwitched === 'function') {
           window.ChatPage.onSessionSwitched(id, runningTurn, { bgTasks, ...(runtime || {}) });
         } else if (window.ChatSession && typeof window.ChatSession.setSessionId === 'function') {
@@ -314,7 +314,8 @@ export const ChatSessionStore = (() => {
       const wsSend = ws && typeof ws.send === 'function' ? ws.send.bind(ws) : null;
       if (ws && typeof ws.isConnected === 'function' && ws.isConnected() && wsSend) {
         switchSession(id, wsSend, (ok, runningTurn, _workspace, _degraded, bgTasks, runtime) => {
-          complete(ok ? runningTurn : undefined, bgTasks, runtime);
+          if (ok) complete(runningTurn, bgTasks, runtime);
+          else if (onReady) onReady(activeSessionId);
         });
         return;
       }
@@ -338,10 +339,12 @@ export const ChatSessionStore = (() => {
       .then((res) =>  res.json())
       .then((data) => {
         if (data.success && data.session) {
-          sessions.unshift(data.session);
+          sessions = [data.session, ...sessions.filter(item => item.id !== data.session.id)];
           if (defaultWorkDir) workspacesBySession[data.session.id] = defaultWorkDir;
           emit();
           if (callback) callback(data.session);
+        } else {
+          if (callback) callback(null);
         }
       })
       .catch(() => { if (callback) callback(null); });
@@ -371,7 +374,7 @@ export const ChatSessionStore = (() => {
     renameSession(sessionId, title);
   }
 
-  function renameSession(sessionId, title, callback) {
+  function renameSession(sessionId, title, callback = undefined) {
     fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
@@ -381,7 +384,7 @@ export const ChatSessionStore = (() => {
       .then((data) => {
         if (data.success && data.session) {
           const idx = sessions.findIndex((s) =>  s.id === sessionId);
-          if (idx >= 0) sessions[idx] = data.session;
+          if (idx >= 0) sessions[idx] = { lastActivityAt: sessions[idx].lastActivityAt, ...data.session };
           emit();
           if (callback) callback(data.session);
         }
@@ -423,7 +426,7 @@ export const ChatSessionStore = (() => {
           if (callback) callback(false, null);
           return;
         }
-        if (at >= 0) sessions[at] = result.data.session;
+        if (at >= 0) sessions[at] = { lastActivityAt: sessions[at].lastActivityAt, ...result.data.session };
         emit();
         if (callback) callback(true, result.data.session);
       })
@@ -443,7 +446,11 @@ export const ChatSessionStore = (() => {
    * 通过 WS 发送 switch_session，等待 session_switched 回复
    */
   function switchSession(sessionId, wsSend, callback) {
-    if (sessionId === activeSessionId) {
+    const previous = cancelSwitch;
+    previous?.();
+    // 本地已经选中并不代表服务器已经订阅（重启、断线期间切换等）。
+    if (!previous && sessionId === activeSessionId
+      && window.ChatWebSocket?.isSubscribedTo?.(sessionId) !== false) {
       if (callback) callback(true);
       return;
     }
@@ -474,6 +481,8 @@ export const ChatSessionStore = (() => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(retryTimer);
+      cancelSwitch = null;
       if (window.ChatWebSocket) window.ChatWebSocket.off('session_switched', handler);
       if (callback) callback(!!ok, lastRunningTurn, lastWorkspace, !!degraded, lastBgTasks, lastRuntime);
     }
@@ -507,33 +516,36 @@ export const ChatSessionStore = (() => {
     }
 
     function fallbackLocalSwitch(degraded) {
+      if (settled) return;
       activeSessionId = sessionId;
       persistLastActiveSessionId(activeSessionId);
       emit();
       finish(true, degraded);
-      if (wsSend) wsSend({ type: 'switch_session', sessionId });
+      if (wsSend && !cancelSwitch && activeSessionId === sessionId) wsSend({ type: 'switch_session', sessionId });
     }
 
     const handler = function (data) {
-      if (!data) return;
+      if (settled || !data || (data.targetId && data.targetId !== sessionId)) return;
       if (data.ok) {
         if (data.sessionId && data.sessionId !== sessionId) return;
         applySwitchPayload(data);
         finish(true, false);
         return;
       }
-      if (data.reason === 'flush_failed') {
+      if (data.reason === 'flush_failed' || data.reason === 'invalid_session') {
         finish(false, false);
         return;
       }
       fallbackLocalSwitch(true);
     };
 
+    let retryTimer;
     function trySendSwitch() {
+      if (settled) return;
       sendAttempts += 1;
       if (wsSend({ type: 'switch_session', sessionId })) return;
       if (sendAttempts < maxSendAttempts) {
-        setTimeout(trySendSwitch, 80 * sendAttempts);
+        retryTimer = setTimeout(trySendSwitch, 80 * sendAttempts);
         return;
       }
       fallbackLocalSwitch(true);
@@ -543,6 +555,7 @@ export const ChatSessionStore = (() => {
       fallbackLocalSwitch(true);
     }, SWITCH_TIMEOUT_MS);
 
+    cancelSwitch = () => finish(false, false);
     if (window.ChatWebSocket) window.ChatWebSocket.on('session_switched', handler);
     trySendSwitch();
   }
@@ -645,6 +658,7 @@ export const ChatSessionStore = (() => {
 
   return {
     getActiveSessionId,
+    getLastLocalSessionId: () => isRemoteTokenEntry() ? '' : readLastActiveSessionIdFromStorage(),
     setActiveSessionId,
     fetchSessions,
     bootstrapInitialSession,

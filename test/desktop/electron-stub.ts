@@ -5,6 +5,7 @@
  * desktop 单测统一走此 stub，按需提供模块用到的 API。
  */
 import os from 'node:os';
+import { EventEmitter } from 'node:events';
 
 let userDataDir = '';
 
@@ -73,14 +74,13 @@ export const screen = {
     ({ workArea: { ...WORK_AREA }, bounds: { ...WORK_AREA }, scaleFactor: 1 } as Electron.Display),
 };
 
-export class Tray {
+export class Tray extends EventEmitter {
+  menu: Array<{ id?: string; label: string; click?: () => void }> = [];
   setToolTip(): void {}
-  setContextMenu(): void {}
-  on(): void {}
-  destroy(): void {}
-  isDestroyed(): boolean {
-    return false;
-  }
+  setContextMenu(menu: Tray['menu']): void { this.menu = menu; }
+  private destroyed = false;
+  destroy(): void { this.destroyed = true; }
+  isDestroyed(): boolean { return this.destroyed; }
 }
 
 export const Menu = {

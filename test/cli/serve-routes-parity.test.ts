@@ -17,6 +17,7 @@ const REQUIRED_API_PREFIXES = [
   '/api/token-usage',
   '/api/memory/files',
   '/api/skills',
+  '/api/agents',
   '/api/user-rules',
   '/api/scheduled-tasks',
   '/api/todos',

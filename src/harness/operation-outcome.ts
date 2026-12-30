@@ -1,4 +1,7 @@
+import { createHash } from 'node:crypto';
+import { mismatchedRunCommandId } from './run-command-result.js';
 import type { ToolCall, UnifiedMessage } from '../llm/types.js';
+import { isBrowserMutation } from '../tools/browser-actions.js';
 import { getToolMetadata } from '../tools/tool-metadata.js';
 import type {
   ToolEffect,
@@ -48,6 +51,7 @@ export interface NormalizeOperationOutcomeOptions {
 export interface CollectToolOperationOutcomesOptions {
   toolCalls: readonly ToolCall[];
   messages: readonly UnifiedMessage[];
+  resultsById?: ReadonlyMap<string, ToolResult>;
   failedSignatures?: readonly string[];
   policyBlockedSignatures?: readonly string[];
   now?: () => number;
@@ -59,14 +63,30 @@ export class OperationOutcomeLedger {
 
   record(outcome: OperationOutcome): void {
     const copy = cloneOperationOutcome(outcome);
-    const previous = this.outcomesById.get(copy.toolCallId);
-    if (previous && previous.scope !== copy.scope) {
-      this.outcomesByScope.delete(previous.scope);
+    // Only the spawner attests to the identity of a resumed worker. One
+    // successful sibling must never replace an unrelated failed delivery.
+    if (copy.toolName === 'task' && copy.receipt?.resumedFrom && copy.receipt.operationId) {
+      const prior = this.outcomesByScope.get('operation:task:' + copy.receipt.resumedFrom);
+      if (prior?.status === 'failed' && prior.toolName === 'task') {
+        this.outcomesByScope.delete(prior.scope);
+        if (this.outcomesById.get(prior.toolCallId) === prior) this.outcomesById.delete(prior.toolCallId);
+      }
     }
+    // Reading the target of a failed write does not repair that write.
+    // Background status calls with an operation ID still settle their job.
+    const current = this.outcomesByScope.get(copy.scope);
+    if (copy.effect === 'observe' && copy.scope.startsWith('target:') &&
+        current && current.effect !== 'observe' && current.status !== 'completed') {
+      copy.scope = 'observation:' + copy.scope;
+    }
+    // Provider IDs are local to a turn. Reusing one for a different target
+    // must not erase a failure or detach the newer target's ID lookup.
     const superseded = this.outcomesByScope.get(copy.scope);
-    if (superseded && superseded.toolCallId !== copy.toolCallId) {
+    if (superseded && this.outcomesById.get(superseded.toolCallId) === superseded) {
       this.outcomesById.delete(superseded.toolCallId);
     }
+    // Preserve insertion order when a batch and a repair share a timestamp.
+    if (superseded) this.outcomesByScope.delete(copy.scope);
     this.outcomesByScope.set(copy.scope, copy);
     this.outcomesById.set(copy.toolCallId, copy);
   }
@@ -80,6 +100,15 @@ export class OperationOutcomeLedger {
   getByToolCallId(toolCallId: string): OperationOutcome | undefined {
     const outcome = this.outcomesById.get(toolCallId);
     return outcome ? cloneOperationOutcome(outcome) : undefined;
+  }
+
+  /** A background launch can succeed before the actual worker fails. */
+  settleWorker(agentId: string, failed: boolean): void {
+    const start = this.outcomesByScope.get('operation:task:' + agentId);
+    if (start?.toolName !== 'task' || start.receipt?.summary !== 'launched') return;
+    const status = failed ? 'failed' : 'completed';
+    this.record({...start, status, disposition:failed ? 'execution_fail' : 'executed',
+      receipt:{operationId:agentId,summary:status}});
   }
 
   /** 返回可安全持久化的独立快照。 */
@@ -146,17 +175,35 @@ export function collectToolOperationOutcomes(
   const policyBlocked = new Set(options.policyBlockedSignatures ?? []);
   const outcomes: OperationOutcome[] = [];
 
+  const remaining = new Set(options.toolCalls.map(call => call.id));
+  const results = new Map<string,UnifiedMessage>();
+  for (let i = options.messages.length - 1; i >= 0 && remaining.size; i--) {
+    const message = options.messages[i];
+    if (message.role === 'assistant') break;
+    if (message.role === 'tool' && message.toolCallId && remaining.delete(message.toolCallId)) {
+      results.set(message.toolCallId, message);
+    }
+  }
   for (const toolCall of options.toolCalls) {
-    const toolMessage = [...options.messages].reverse().find(
-      message => message.role === 'tool' && message.toolCallId === toolCall.id,
-    );
+    const toolMessage = results.get(toolCall.id);
     if (!toolMessage || typeof toolMessage.content !== 'string') continue;
 
+    const actual = options.resultsById?.get(toolCall.id);
+    // Only the executor can supply trusted result fields. Keep legacy shell/job
+    // parsing for tools that do not yet implement structured results.
+    if (actual && (actual.effect || actual.status || actual.receipt || actual.risk ||
+        getToolMetadata(toolCall.name).isReadOnly || toolCall.name === 'browser')) {
+      outcomes.push(normalizeOperationOutcome(toolCall, actual, {
+        disposition: actual.success && actual.status !== 'failed' ? 'executed' : 'execution_fail', now: options.now,
+      }));
+      continue;
+    }
     const output = toolMessage.content;
     const signature = toolCallSignature(toolCall);
     // 只读工具的输出是被查看的内容。确认、拒绝、策略、后台这些句子只从
     // run_command 一类会自己产生状态的结果里认；只读只信执行器签名。
-    const readOnly = getToolMetadata(toolCall.name).isReadOnly;
+    const readOnly = getToolMetadata(toolCall.name).isReadOnly ||
+      (toolCall.name === 'browser' && !failed.has(signature) && !policyBlocked.has(signature));
     const userDenied = !readOnly && /user denied/i.test(output);
     const implicitPolicyBlock = !readOnly && (
       /denied by policy|\[.*blocked\]|not available in this turn/i.test(output)
@@ -215,11 +262,17 @@ export function normalizeOperationOutcome(
   result: ToolResult,
   options: NormalizeOperationOutcomeOptions = {},
 ): OperationOutcome {
-  const parsed = parseObject(result.output);
-  const status = result.status ?? inferStatus(toolCall.name, result, parsed);
-  const effect = result.effect ?? inferEffect(toolCall.name);
+  // JSON returned by a read is content, not a tool-provided process receipt.
+  const browser = toolCall.name === 'browser';
+  const effect = result.effect ?? (browser && !isBrowserMutation(toolCall.arguments?.action)
+    ? 'observe' : inferEffect(toolCall.name));
+  const opaque = effect === 'observe' || browser;
+  const parsed = opaque ? null : parseObject(result.output);
+  const mismatch = toolCall.name === 'run_command' && mismatchedRunCommandId(toolCall.arguments,parsed);
+  const status = mismatch || (!result.success && result.status === 'completed') ? 'failed' :
+    result.status ?? (opaque ? (result.success ? 'completed' : 'failed') : inferStatus(toolCall.name, result, parsed));
   const risk = result.risk ?? (isDestructiveToolCall(toolCall) ? 'high' : 'low');
-  const receipt = result.receipt ?? inferReceipt(toolCall, result, parsed, status);
+  const receipt = mismatch ? undefined : result.receipt ?? inferReceipt(toolCall, result, parsed, status);
   const disposition = options.disposition
     ?? (result.success ? 'executed' : inferFailureDisposition(result));
   const reversibility = inferReversibility(toolCall.name, effect, risk);
@@ -232,7 +285,7 @@ export function normalizeOperationOutcome(
     risk,
     disposition,
     reversibility,
-    scope: inferScope(toolCall, parsed, receipt),
+    scope: mismatch ? 'unmatched:' + toolCall.id : inferScope(toolCall, parsed, receipt),
     ...(receipt ? { receipt } : {}),
     ...(result.error ? { error: result.error } : {}),
     at: (options.now ?? Date.now)(),
@@ -351,11 +404,18 @@ function inferScope(
       parsed?.taskId,
       parsed?.task_id,
     );
-  if (operationId) return `operation:${operationId}`;
+  // Keep legacy shell polling keys stable. Independent services commonly
+  // return the same numeric ID for unrelated resources.
+  if (operationId) return toolCall.name === 'run_command'
+    ? `operation:${operationId}` : `operation:${toolCall.name}:${operationId}`;
 
   const target = receipt?.target ?? extractTarget(toolCall.arguments);
-  if (target) return `target:${target.toLowerCase()}`;
-
+  if (target && getToolMetadata(toolCall.name).tags.some(tag => tag === 'file_write' || tag === 'file_read')) {
+    const file = target.replace(/\\/g,'/').replace(/^(?:\.\/)+/,'');
+    return 'target:' + (process.platform === 'win32' ? file.toLowerCase() : file);
+  }
+  // A remote resource, shell command and file can share the same spelling.
+  // Keep exact casing and tool identity outside the local filesystem.
   return `${toolCall.name}:${stableArgs(toolCall.arguments ?? {})}`;
 }
 
@@ -375,9 +435,11 @@ function extractTarget(args: Record<string, unknown>): string | undefined {
 }
 
 function stableArgs(args: Record<string, unknown>): string {
-  return JSON.stringify(
-    Object.fromEntries(Object.entries(args).sort(([a], [b]) => a.localeCompare(b))),
-  ).slice(0, 240);
+  // Hash the full structural key instead of persisting raw parameters or a
+  // shared prefix. Object key order does not affect the identity of a retry.
+  const key = JSON.stringify(args, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(k => [k, value[k]])) : value);
+  return createHash('sha256').update(key).digest('hex');
 }
 
 function hasUsefulReceipt(receipt: ToolReceipt | undefined): boolean {

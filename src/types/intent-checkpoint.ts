@@ -90,6 +90,8 @@ export interface CheckpointIndexFile {
   entries: CheckpointIndexEntry[];
   /** 会话级累积写入路径（POSIX）。只由 touch 维护，供 workspace 快照与会话修改列表共用。 */
   sessionTouchedPaths?: string[];
+  /** Last observed content after a tool write. Missing property means a legacy checkpoint. */
+  writeReceipts?: Record<string, string>;
 }
 
 export function emptyCheckpointIndex(): CheckpointIndexFile {

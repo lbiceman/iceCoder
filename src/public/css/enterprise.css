@@ -572,8 +572,7 @@ select:focus-visible,
   border-color: #e4e4e7;
 }
 
-.settings-data-directory-input,
-.settings-blacklist-editor {
+.settings-data-directory-input {
   border-color: var(--border-color);
   background: var(--bg-input);
 }

@@ -26,6 +26,22 @@ function record(label: string, tokens: Record<string, number>, passed = true): H
 }
 
 describe('agent-eval compare', () => {
+  it('rejects synthetic passes and comparisons across different evidence types', () => {
+    const model = record('base',{a:10});
+    const smoke = {...model,mode:'mock',results:[{id:'a',passed:true}]};
+    expect(()=>formatComparison({base:[smoke],next:[model]})).toThrow(/scripted/);
+    expect(()=>formatComparison({base:[smoke],next:[smoke]})).toThrow(/No executed/);
+  });
+
+  it('excludes one-sided measurements from cost deltas', () => {
+    const base = [record('old',{shared:100,retired:300})];
+    const next = [record('next',{shared:80,fresh:1000})];
+    const report = formatComparison({base,next});
+    expect(report).toContain('两边均执行的用例 1/3');
+    expect(report).toContain('| **合计** | | 1/1 | 1/1 | 100 | 80 | -20% |');
+    expect(()=>formatComparison({base,next:[record('empty',{other:1})]})).toThrow(/No shared/);
+  });
+
   it('every suite case exists', () => {
     const ids = new Set(agentEvalCases.map(c => c.id));
     for (const groups of Object.values(AGENT_EVAL_SUITES)) {

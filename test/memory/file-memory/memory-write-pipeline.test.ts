@@ -8,7 +8,7 @@ import {
   canonicalizeMemoryToolPath,
   createRememberSignalWriteGuard,
   createLongTermMemoryWriteCap,
-  hasExplicitRememberWriteRequest,
+  hasExplicitRememberWriteRequest, declinesMemoryWrite,
   isMemoryToolPath,
   resolveMemoryWritePath,
   registerAgentMemoryWriteGuard,
@@ -59,6 +59,12 @@ describe('memory-write-pipeline', () => {
     expect(hasExplicitRememberWriteRequest(
       'Long-term memory writes are only allowed when the user explicitly asks you to remember something',
     )).toBe(false);
+  });
+
+  it.each(['记住这里使用测试库，仅限本次任务。','仅用于这次回复，记住我叫 A。',
+    'Remember this only for this conversation.', 'Remember my alias for this task only.'])('临时指令不持久化 %s', text => {
+    expect(declinesMemoryWrite(text)).toBe(true);
+    expect(hasExplicitRememberWriteRequest(text)).toBe(false);
   });
 
   it('英文 remember 祈使句仍放行', () => {

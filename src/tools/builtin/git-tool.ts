@@ -8,9 +8,8 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import path from 'node:path';
-import { augmentPathForShellSpawn, standardWindowsUserToolDirs } from '../shell-spawn-env.js';
+import { resolveGitExecutable } from '../shell-spawn-env.js';
+export { resolveGitExecutable };
 import type { RegisteredTool, ToolResult } from '../types.js';
 
 /** 命令执行超时 */
@@ -51,45 +50,6 @@ export class GitArgParseError extends Error {
     super(message);
     this.name = 'GitArgParseError';
   }
-}
-
-let cachedGitExecutable: string | undefined;
-
-/**
- * 解析 git 可执行文件。
- * Windows 上优先 git.exe。execFile 不能启动 git.cmd，否则会退回 shell。
- */
-export function resolveGitExecutable(): string {
-  if (cachedGitExecutable) return cachedGitExecutable;
-
-  // 允许覆盖：git 装在非标准目录（如 D:\\tools\\git）时靠它指定
-  const override = process.env.ICE_GIT_EXECUTABLE?.trim();
-  if (override) {
-    cachedGitExecutable = override;
-    return cachedGitExecutable;
-  }
-
-  if (process.platform !== 'win32') {
-    cachedGitExecutable = 'git';
-    return cachedGitExecutable;
-  }
-
-  const dirs = [
-    ...augmentPathForShellSpawn(process.env.PATH).split(';'),
-    ...standardWindowsUserToolDirs(),
-  ];
-  for (const dir of dirs) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
-    const candidate = path.join(trimmed, 'git.exe');
-    if (existsSync(candidate)) {
-      cachedGitExecutable = candidate;
-      return candidate;
-    }
-  }
-
-  cachedGitExecutable = 'git';
-  return cachedGitExecutable;
 }
 
 /**

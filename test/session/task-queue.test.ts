@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -92,6 +92,41 @@ describe('TaskQueueManager', () => {
 
   it('starts from empty queue when file does not exist', async () => {
     expect(await manager.list('new-session')).toEqual([]);
+  });
+
+  it('多个实例同时修改同一会话不会覆盖或重复领取任务', async () => {
+    const other = new TaskQueueManager(tempDir);
+    const instances = [manager, other];
+    await Promise.all(instances.map(m => m.load('s1')));
+    const entries = await Promise.all(Array.from({ length: 12 }, (_, i) =>
+      instances[i % 2].enqueue('s1', { text: String(i), source: 'implicit' })));
+    const received = await Promise.all(entries.map((_, i) => instances[i % 2].dequeue('s1')));
+    expect(received.map(item => item?.id).sort()).toEqual(entries.map(item => item.id).sort());
+    expect(await other.list('s1')).toEqual([]);
+  });
+
+  it('替换和删除失败不改变已保存的队列，重启后仍可领取原任务', async () => {
+    const original = await manager.enqueue('s1', { text: 'first', source: 'implicit' });
+    const rename = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('no space'));
+    try {
+      await expect(manager.insertAt('s1', 0, { text: 'lost', source: 'implicit' })).rejects.toThrow('no space');
+    } finally { rename.mockRestore(); }
+    expect(await manager.list('s1')).toEqual([original]);
+    expect(await fs.readdir(tempDir)).toEqual(['s1.task-queue.json']);
+    const unlink = vi.spyOn(fs, 'unlink').mockRejectedValueOnce(new Error('busy'));
+    try {
+      await expect(manager.dequeue('s1')).rejects.toThrow('busy');
+    } finally { unlink.mockRestore(); }
+    expect(await manager.list('s1')).toEqual([original]);
+    expect(await new TaskQueueManager(tempDir).dequeue('s1')).toEqual(original);
+    expect(await manager.dequeue('s1')).toBeUndefined();
+  });
+
+  it.each(['[', '{}', '[null]'])('队列损坏时保留原件 %s', async raw => {
+    const file = path.join(tempDir, 's1.task-queue.json');
+    await fs.writeFile(file, raw);
+    await expect(manager.enqueue('s1', { text: 'new', source: 'implicit' })).rejects.toThrow('任务队列文件损坏');
+    expect(await fs.readFile(file, 'utf8')).toBe(raw);
   });
 
   it('clearSession removes memory and disk state', async () => {

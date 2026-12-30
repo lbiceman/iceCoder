@@ -4,6 +4,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../runtime/data-write.js';
 import path from 'node:path';
 import '../cli/paths.js';
 
@@ -50,7 +51,7 @@ export async function persistLastActiveSessionId(sessionId: string): Promise<voi
   if (!sessionId) return;
   try {
     await fs.mkdir(SESSIONS_DIR, { recursive: true });
-    await fs.writeFile(
+    await writeFileAtomic(
       LAST_ACTIVE_FILE,
       JSON.stringify({ sessionId, savedAt: Date.now() }, null, 2),
       'utf-8',

@@ -9,6 +9,7 @@
  * awaiting_input 检测见 {@link detectPromptInTail}（任务 1.3）。
  */
 
+import { accountPty, accountTerminals } from './sandbox/windows-pty.js';
 import * as pty from 'node-pty';
 import type { IPty } from 'node-pty';
 import { mkdirSync, createWriteStream, type WriteStream } from 'node:fs';
@@ -16,6 +17,9 @@ import path from 'node:path';
 import { analyzeShellSandbox } from './shell-sandbox.js';
 import { classifyShellCollabCommandRisk } from './shell-collab-command-risk.js';
 import { buildShellChildEnv } from './shell-host-guard.js';
+import { configureIsolatedTerminal, launchWorkspaceShell } from './workspace-terminal-shell.js';
+import { prepareShellLaunch, sandboxInteractiveShell, type ShellLaunch } from './sandbox/launch.js';
+import { sandboxEnabled, sandboxRoot } from './sandbox/policy.js';
 import { resolveShellExecutable } from './shell-spawn-env.js';
 import { killWindowsProcessTree } from './shell-process-kill.js';
 import {
@@ -26,7 +30,7 @@ import {
 } from './interactive-shell-prompt-detect.js';
 
 /**
- * Windows ConPTY 的 `kill()` 会 fork `conpty_console_list_agent` 枚举控制台进程；我们随后用
+ * Windows ConPTY 的 `kill()` 会 fork `conpty_console_list_agent` 枚举控制台进程；我们先用
  * taskkill /T 杀整棵树，agent 启动时 shell 往往已退出 → `AttachConsole failed` 崩溃刷屏，
  * 且 5s 超时后会对可能已被复用的 PID 调 process.kill。进程树由 killWindowsProcessTree 负责，这里关掉枚举。
  * 依赖 node-pty 私有字段，字段不存在时不做任何事。
@@ -39,6 +43,25 @@ export function disableConptyConsoleListAgent(proc: IPty, platform: NodeJS.Platf
   return true;
 }
 
+// node-pty on Windows queues kill() behind the first data frame. A shell
+// stopped before printing its prompt never drains that queue, leaving the
+// Conout worker alive. Only use the known native ConPTY implementation.
+export function releasePty(proc:IPty, platform:NodeJS.Platform = process.platform) {
+  const terminal = proc as unknown as {
+    _isReady?:boolean; _deferreds?:unknown[];
+    _agent?:{_useConpty?:boolean; _useConptyDll?:boolean; kill?:()=>void};
+  };
+  const agent = terminal._agent;
+  if (platform === 'win32' && terminal._isReady === false && Array.isArray(terminal._deferreds)
+      && agent?._useConpty === true && !agent._useConptyDll && typeof agent.kill === 'function'
+      && disableConptyConsoleListAgent(proc,platform)) {
+    terminal._deferreds.length = 0;
+    agent.kill();
+    return;
+  }
+  proc.kill();
+}
+
 /** 协管 PTY 生命周期：copilot 随 session 删除 / shutdown 终止，Stop Agent 不杀 */
 export type InteractiveShellLifespan = 'copilot';
 
@@ -47,6 +70,7 @@ export type InteractiveShellStatus = 'running' | 'completed' | 'killed';
 
 /** 活跃 PTY 任务（进程内持有 pty 引用） */
 export interface InteractiveShellTask {
+  sandboxRoot?: string;
   taskId: string;
   sessionId: string;
   pty: IPty | null;
@@ -183,7 +207,9 @@ function sleep(ms: number): Promise<void> {
 }
 
 export interface InteractiveShellManagerOptions {
-  logDir?: string;
+  /** Only the local, user-controlled workspace terminal opts into Bash and viewport sizing. */
+  workspaceTerminal?: { cols:number; rows:number; windowsSandboxBash?:string };
+  logDir?: string | false;
   promptPatterns?: PromptPattern[];
   promptTailBytes?: number;
 }
@@ -238,20 +264,29 @@ export class InteractiveShellManager {
   private workDir: string;
   readonly sessionId: string;
   /** 日志根目录；默认 `<workDir>/data/sessions/<sid>/ish` */
-  private readonly logDir: string;
+  private readonly logDir: string | false;
   private readonly promptPatterns: PromptPattern[];
   private readonly promptTailBytes: number;
+  private readonly workspaceTerminal?: InteractiveShellManagerOptions['workspaceTerminal'];
 
   constructor(workDir: string, sessionId: string, options: InteractiveShellManagerOptions = {}) {
     this.workDir = path.resolve(workDir);
     this.sessionId = sessionId;
     this.logDir = options.logDir ?? path.join(this.workDir, 'data', 'sessions', sessionId, 'ish');
     this.promptPatterns = options.promptPatterns ?? DEFAULT_PROMPT_PATTERNS;
+    this.workspaceTerminal = options.workspaceTerminal;
     this.promptTailBytes = options.promptTailBytes ?? PROMPT_TAIL_BYTES;
   }
 
   getWorkDir(): string {
     return this.workDir;
+  }
+
+  private launchChanged(task: InteractiveShellTask): string | undefined {
+    try {
+      const root = sandboxEnabled() ? sandboxRoot(this.workDir) : undefined;
+      if (root !== task.sandboxRoot) return '沙箱设置或工作区已变化，请先关闭原终端再新建终端。';
+    } catch (err) { return '[Sandbox] '+(err as Error).message; }
   }
 
   setWorkDir(workDir: string): void {
@@ -327,6 +362,8 @@ export class InteractiveShellManager {
   writeInput(taskId: string, input: string): { ok: boolean; error?: string } {
     const task = this.tasks.get(taskId);
     if (!task) return { ok: false, error: '任务不存在' };
+    const policyError = this.launchChanged(task);
+    if (policyError) return {ok:false,error:policyError};
     if (task.status !== 'running' || !task.pty) {
       return { ok: false, error: 'PTY 未运行' };
     }
@@ -368,11 +405,13 @@ export class InteractiveShellManager {
   }
 
   /**
-   * 向 PTY 写入原始字节（控制键等；不经 sandbox / 命令分类）。
+   * 向 PTY 写入原始字节（控制键等）。检查终端的隔离状态，不进行命令分类。
    */
   writeRaw(taskId: string, data: string): { ok: boolean; error?: string; cursor?: number } {
     const task = this.tasks.get(taskId);
     if (!task) return { ok: false, error: '任务不存在' };
+    const policyError = this.launchChanged(task);
+    if (policyError) return {ok:false,error:policyError};
     if (task.status !== 'running' || !task.pty) {
       return { ok: false, error: 'PTY 未运行' };
     }
@@ -387,6 +426,8 @@ export class InteractiveShellManager {
   writeCommand(taskId: string, command: string): { ok: boolean; error?: string; since?: number } {
     const task = this.tasks.get(taskId);
     if (!task) return { ok: false, error: '任务不存在' };
+    const policyError = this.launchChanged(task);
+    if (policyError) return {ok:false,error:policyError};
     if (task.status !== 'running' || !task.pty) {
       return { ok: false, error: 'PTY 未运行' };
     }
@@ -402,7 +443,6 @@ export class InteractiveShellManager {
 
     const sandbox = analyzeShellSandbox(trimmed, {
       workDir: this.workDir,
-      includeBlacklist: false,
     });
     if (sandbox.blocked) {
       return { ok: false, error: sandbox.message ?? '[Sandbox / Blocked]' };
@@ -509,11 +549,13 @@ export class InteractiveShellManager {
    *
    * - 若已有 running task：复用同一 taskId（T5 / §3.1）
    * - 可选 initial command 先走不可配置的 hard block / 宿主保护；
-   *   可配置规则由 shellMandatoryConfirm 层处理
+   *   破坏性操作由 shellMandatoryConfirm 层处理
    */
   start(options: { command?: string; label?: string } = {}): InteractiveShellStartResult {
     const active = this.getActiveTask();
     if (active) {
+      const error = this.launchChanged(active);
+      if (error) return {taskId:'',status:'started',shell:active.shell,cwd:this.workDir,error};
       return {
         taskId: active.taskId,
         status: 'reused',
@@ -527,7 +569,6 @@ export class InteractiveShellManager {
     if (command) {
       const sandbox = analyzeShellSandbox(command, {
         workDir: this.workDir,
-        includeBlacklist: false,
       });
       if (sandbox.blocked) {
         return {
@@ -540,19 +581,41 @@ export class InteractiveShellManager {
       }
     }
 
-    const { file, args } = resolveInteractivePtySpawn();
+    const system = resolveInteractivePtySpawn();
+    let file = system.file;
     const cwd = this.workDir;
     let proc: IPty;
+    let releaseConptyOnExit = false;
+    let root: string | undefined;
+    let cleanup: (() => void) | undefined;
     try {
-      proc = pty.spawn(file, args, {
-        name: 'xterm-color',
-        cols: 80,
-        rows: 24,
-        cwd,
-        env: buildShellChildEnv(this.sessionId),
+      const launch = prepareShellLaunch({...system,cwd,env:buildShellChildEnv(this.sessionId)},cwd,true);
+      cleanup = launch.cleanup;
+      root = launch.sandboxed ? sandboxRoot(cwd) : undefined;
+      const terminal = this.workspaceTerminal;
+      const spawn = (input:ShellLaunch) => pty.spawn(input.file, input.args, {
+        name: terminal ? 'xterm-256color' : 'xterm-color',
+        cols: terminal?.cols ?? 80,
+        rows: terminal?.rows ?? 24,
+        cwd: input.cwd,
+        env: input.env,
       });
-      disableConptyConsoleListAgent(proc);
+      if (terminal && !launch.sandboxed) {
+        ({proc,file} = launchWorkspaceShell(launch,spawn));
+      } else {
+        if (terminal && process.platform === 'win32' && terminal.windowsSandboxBash) {
+          file = terminal.windowsSandboxBash;
+          launch.args.push('--bash', file);
+        } else if (terminal) file = sandboxInteractiveShell();
+        if (terminal) configureIsolatedTerminal(launch, file);
+        proc = process.platform === 'win32' && launch.sandboxed && launch.args[3] === '--account'
+          ? accountPty(launch, terminal?.cols ?? 80, terminal?.rows ?? 24)
+          : spawn(launch);
+      }
+      releaseConptyOnExit = disableConptyConsoleListAgent(proc);
+      if (cleanup) proc.onExit(cleanup);
     } catch (err) {
+      cleanup?.();
       const message = err instanceof Error ? err.message : String(err);
       return {
         taskId: '',
@@ -567,6 +630,7 @@ export class InteractiveShellManager {
     const now = Date.now();
     const { stream: logStream, logPath } = this.openLogStream(taskId);
     const task: InteractiveShellTask = {
+      sandboxRoot: root,
       taskId,
       sessionId: this.sessionId,
       pty: proc,
@@ -600,6 +664,12 @@ export class InteractiveShellManager {
     proc.onExit(({ exitCode }) => {
       if (task.status !== 'running') return;
       task.status = 'completed';
+      // On Windows a normal shell exit closes the output socket, but node-pty
+      // releases its Conout worker only on kill(). Never target a stale PID or
+      // invoke console discovery after the process has exited.
+      if (releaseConptyOnExit) {
+        try { releasePty(proc); } catch { /* already released */ }
+      }
       task.exitCode = exitCode;
       task.endTime = Date.now();
       task.pty = null;
@@ -663,6 +733,7 @@ export class InteractiveShellManager {
   }
 
   private openLogStream(taskId: string): { stream: WriteStream | null; logPath: string | null } {
+    if (!this.logDir) return { stream: null, logPath: null };
     try {
       mkdirSync(this.logDir, { recursive: true });
       const logPath = path.join(this.logDir, `${taskId}.log`);
@@ -702,15 +773,22 @@ export class InteractiveShellManager {
   private killPty(task: InteractiveShellTask): void {
     const p = task.pty;
     const rootPid = task.rootPid ?? p?.pid ?? null;
-    if (p) {
+    const release = () => {
       try {
-        p.kill();
+        if (p) releasePty(p);
       } catch {
-        /* ignore */
+        /* PTY already closed after child exit */
       }
-    }
-    if (process.platform === 'win32' && rootPid != null && rootPid > 0) {
-      killWindowsProcessTree(rootPid);
+    };
+    // The account supervisor owns a kill-on-close job, including children
+    // the host has no right to terminate via taskkill.
+    if (process.platform === 'win32' && task.sandboxRoot && p && accountTerminals.has(p)) {
+      release();
+    } else if (process.platform === 'win32' && rootPid != null && rootPid > 0) {
+      // Closing ConPTY first can orphan a running dev server before taskkill sees the tree.
+      killWindowsProcessTree(rootPid, release);
+    } else {
+      release();
     }
   }
 

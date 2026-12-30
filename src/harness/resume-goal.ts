@@ -9,6 +9,16 @@ export function isResumeContinuationMessage(text: string): boolean {
   return RESUME_CONTINUATION.test(text.trim());
 }
 
+/** A reference to the prior task can carry new constraints. Preserve the
+ * whole user message during compaction, unlike a bare "continue" turn. */
+export function requestsTaskContinuation(text:string):boolean {
+  if (isResumeContinuationMessage(text)) return true;
+  const lead = text.trim().normalize('NFKC').split(/[,。.!?;:、\n]/u,1)[0].trim();
+  return /^(?:请|麻烦)?(?:帮我)?(?:继续|接着|恢复|续跑)(?:完成|执行|处理|做)?(?:上次|刚才|之前|前面|上回|先前|刚刚)?(?:暂停|中断|未完成|没完成|没做完|未做完|没结束)?的?(?:这个|那个|这项|那项)?(?:任务|工作|操作)(?:吧)?$/u.test(lead)
+    || /^(?:please\s+)?(?:resume|continue|carry on with|pick up)(?:\s+with)?\s+(?:(?:the|our|my|that)\s+)?(?:previous|last|interrupted|paused|unfinished|pending)\s+(?:task|work|job|run)$/i.test(lead)
+    || /^(?:please\s+)?(?:resume|continue|pick up) (?:from )?where (?:we|you|i) (?:left off|stopped)$/i.test(lead);
+}
+
 const MIN_SUBSTANTIAL_GOAL_CHARS = 80;
 
 /**

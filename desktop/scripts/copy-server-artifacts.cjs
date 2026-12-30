@@ -36,7 +36,9 @@ const PROD_DEPS = [
   'officeparser',
   'openai',
   'qrcode',
+  'typescript',
   'uuid',
+  'vscode-jsonrpc',
   'word-extractor',
   'ws',
   'xml2js',
@@ -55,6 +57,8 @@ function rmrf(p) {
 function copyDir(src, dst) {
   fs.mkdirSync(dst, { recursive: true });
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    // 旧版本编译过真实隧道实现，tsc 不会主动清理这些产物。
+    if (entry.name === 'dev' && src === path.join(repoRoot, 'dist')) continue;
     const s = path.join(src, entry.name);
     const d = path.join(dst, entry.name);
     if (entry.isDirectory()) copyDir(s, d);

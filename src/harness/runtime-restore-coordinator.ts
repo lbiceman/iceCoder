@@ -6,8 +6,10 @@
  * 任一步失败：回滚至 Restore 前状态，不留下半恢复。
  */
 
-import { randomUUID } from 'node:crypto';
+import { planFileRestore, snapshotReceipt, writeReceiptKey, type RestorePreview } from './write-receipt.js';
 import { promises as fs } from 'node:fs';
+import { writeSessionFileAtomic } from '../runtime/data-write.js';
+import { beginWorkspaceOperation } from '../core/workspace-coordinator.js';
 import path from 'node:path';
 
 import type { UnifiedMessage } from '../llm/types.js';
@@ -19,6 +21,7 @@ import {
 } from './harness-runtime-registry.js';
 import {
   collectTrackedPathsAfterMessage,
+  loadCheckpointIndex,
   loadIntentCheckpoint,
   loadSessionTouchedPaths,
   readSessionCheckpointJson,
@@ -31,6 +34,7 @@ import {
 import { saveSessionWorkspace } from './session-workspace-store.js';
 import {
   applyWorkspaceFileSnapshot,
+  snapshotTarget,
   captureWorkspaceFilesForPaths,
   collectPathsToDeleteOnRestore,
   mergeTrackedPathSets,
@@ -67,9 +71,7 @@ async function writeStructuredMessages(
 ): Promise<void> {
   const file = path.join(sessionDir, `${sessionId}.structured.json`);
   await fs.mkdir(sessionDir, { recursive: true });
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(messages), 'utf-8');
-  await fs.rename(tmp, file);
+  await writeSessionFileAtomic(file, JSON.stringify(messages));
 }
 
 async function readStructuredMessagesFile(
@@ -162,6 +164,7 @@ interface PreRestoreBackup {
   workspaceJson: string | null;
   workspaceRoot: string;
   workspaceFilesBefore: Record<string, string | null>;
+  workspaceModes: Map<string, number>;
   structuredMessages: UnifiedMessage[] | undefined;
   structuredRaw: string | null;
   uiMessagesRaw: string | null;
@@ -175,6 +178,9 @@ export interface RuntimeRestoreParams {
   sessionId: string;
   messageId: string;
   defaultWorkDir: string;
+  /** Protect even pre-receipt sessions when restoring through the GUI. */
+  requireWriteReceipts?: boolean;
+  approvedReadOnly?: string[];
   getStructuredMessages?: () => UnifiedMessage[] | undefined;
   setStructuredMessages?: (messages: UnifiedMessage[] | undefined) => void;
 }
@@ -193,6 +199,18 @@ export class RuntimeRestoreCoordinator {
     return this.restoringSessions.size > 0;
   }
 
+  private async filePlan(params: RuntimeRestoreParams, material: IntentRestoreMaterial, observed?: Map<string, string>) {
+    const index = await loadCheckpointIndex(params.sessionDir, params.sessionId);
+    const receipts = index.writeReceipts ?? (params.requireWriteReceipts ? {} : undefined);
+    return planFileRestore(material.workspaceRoot, material.workspaceFiles, material.pathsToDelete, receipts, observed);
+  }
+
+  async preview(params: RuntimeRestoreParams): Promise<RestorePreview> {
+    const archive = await loadIntentCheckpoint(params.sessionDir, params.sessionId, params.messageId);
+    if (!archive) throw new RestoreNotAllowedError('找不到该检查点。');
+    return this.filePlan(params, await this.buildRestoreMaterial(params, archive));
+  }
+
   async restore(params: RuntimeRestoreParams): Promise<RuntimeRestoreResult> {
     const { sessionDir, sessionId, messageId } = params;
 
@@ -207,6 +225,7 @@ export class RuntimeRestoreCoordinator {
     markSessionRestoring(sessionId, true);
 
     let backup: PreRestoreBackup | undefined;
+    let releaseWorkspace: (() => void) | undefined;
     const engine = new CheckpointEngine(sessionDir, sessionId);
     engine.setRestoreLock(true);
 
@@ -220,7 +239,34 @@ export class RuntimeRestoreCoordinator {
 
       bumpSessionContextWriteEpoch(sessionId);
       const material = await this.buildRestoreMaterial(params, archive);
-      backup = await this.capturePreRestoreBackup(params, archive, material);
+      // Recheck at execution time. The user can edit files while the preview is open.
+      try {
+        releaseWorkspace = beginWorkspaceOperation(material.workspaceRoot, '回滚操作', sessionId);
+      } catch (error) {
+        throw new RestoreNotAllowedError((error as Error).message);
+      }
+      const observed = new Map<string, string>();
+      const plan = await this.filePlan(params, material, observed);
+      const approved = new Set(params.approvedReadOnly);
+      const skip = new Set(plan.readOnly?.filter(file => !approved.has(file)));
+      if (skip.size) {
+        plan.restore = plan.restore.filter(file => !skip.has(file));
+        plan.remove = plan.remove.filter(file => !skip.has(file));
+        plan.preserve.push(...skip);
+      }
+      material.workspaceFiles = Object.fromEntries(plan.restore.map(key => [key, material.workspaceFiles[key]!]));
+      material.pathsToDelete = plan.remove;
+      const before = await this.capturePreRestoreBackup(params, archive, material);
+      const affected = [...plan.restore, ...plan.remove];
+      for (const key of affected) {
+        if (!Object.hasOwn(before.workspaceFilesBefore, key)
+          || observed.get(key) !== snapshotReceipt(before.workspaceFilesBefore[key])) {
+          throw new RestoreNotAllowedError('文件在回滚期间发生变化，请重新预览。');
+        }
+      }
+      const receipts = Object.fromEntries(affected.map(key =>
+        [writeReceiptKey(material.workspaceRoot, key), snapshotReceipt(material.workspaceFiles[key] ?? null)]));
+      backup = before;
       await this.applyRestore(params, archive, material, engine);
 
       const discardedUserMessageIds = userMessageIdsFrom(
@@ -235,7 +281,7 @@ export class RuntimeRestoreCoordinator {
       await writeSessionNotesContent(sessionDir, sessionId, archive.sessionNotesContent);
       await writeToolTraceDiffsRaw(sessionDir, sessionId, archive.toolTraceDiffsRaw);
 
-      await truncateCheckpointsFrom(sessionDir, sessionId, messageId);
+      await truncateCheckpointsFrom(sessionDir, sessionId, messageId, receipts);
       await deleteAgentRecordsForMessages(sessionDir, sessionId, discardedUserMessageIds)
         .catch((err) => console.warn('[runtime-restore] 清理子 Agent 记录失败:', err));
 
@@ -247,24 +293,29 @@ export class RuntimeRestoreCoordinator {
         restoredAt: new Date().toISOString(),
         userMessageTime: archive.userMessageTime,
         systemEventContent:
-          `已回滚至检查点：\n${timeLabel}\n\n运行时已成功恢复。`,
+          `已回滚至检查点：\n${timeLabel}\n\n运行时已成功恢复。` +
+          (plan.preserve.length ? `\n保留了 ${plan.preserve.length} 个只读、外部改动或无法核验的文件：\n${plan.preserve.slice(0, 15).join('\n')}` : ''),
       };
     } catch (err) {
       if (backup) {
         try {
           await this.rollbackRestore(sessionDir, sessionId, backup, params);
         } catch (rollbackErr) {
-          console.error('[runtime-restore] rollback failed:', rollbackErr);
+          throw new RestoreFailedError(
+            '回滚失败，部分状态未能还原。' + String(err) + '\n还原失败：' + String(rollbackErr),
+            new AggregateError([err, rollbackErr]),
+          );
         }
       }
       if (err instanceof RestoreNotAllowedError || err instanceof RestoreFailedError) {
         throw err;
       }
       throw new RestoreFailedError(
-        '回滚失败，运行时状态未改变。',
+        '回滚失败：' + String(err),
         err,
       );
     } finally {
+      releaseWorkspace?.();
       engine.setRestoreLock(false);
       this.restoringSessions.delete(sessionId);
       markSessionRestoring(sessionId, false);
@@ -287,31 +338,15 @@ export class RuntimeRestoreCoordinator {
 
     const workspaceRoot = material.workspaceRoot
       || await this.resolveCurrentWorkspaceRoot(sessionDir, sessionId, defaultWorkDir);
-    const laterPaths = await collectTrackedPathsAfterMessage(sessionDir, sessionId, archive.messageId);
-    const liveTouched = await loadSessionTouchedPaths(sessionDir, sessionId);
-    const currentUi = await readUiSessionMessages(sessionDir, sessionId);
-    const writtenAfter = collectWrittenRelPathsAfterMessage(
-      currentUi,
-      archive.messageId,
-      workspaceRoot,
-      archive,
-    );
-    const pathsToSnapshot = mergeTrackedPathSets(
-      Object.keys(archive.workspaceFiles),
-      Object.keys(material.workspaceFiles),
-      material.pathsToDelete,
-      laterPaths,
-      liveTouched,
-      writtenAfter,
-      collectPathsToDeleteOnRestore(
-        archive.workspaceFiles,
-        mergeTrackedPathSets(laterPaths, liveTouched, writtenAfter),
-        workspaceRoot,
-      ),
-    );
-
+    // Compensation must never overwrite paths excluded by the conflict check.
+    const pathsToSnapshot = [...Object.keys(material.workspaceFiles), ...material.pathsToDelete];
     const workspaceFilesBefore = await captureWorkspaceFilesForPaths(workspaceRoot, pathsToSnapshot);
 
+    const workspaceModes = new Map<string, number>();
+    for (const file of material.pathsToDelete) {
+      const stat = await snapshotTarget(workspaceRoot, path.resolve(workspaceRoot, file));
+      if (stat) workspaceModes.set(file, stat.mode & 0o777);
+    }
     const existingCheckpoint = await readSessionCheckpointJson(sessionDir, sessionId);
     const cachedStructured = params.getStructuredMessages?.();
     return {
@@ -319,7 +354,7 @@ export class RuntimeRestoreCoordinator {
       checkpointFileExisted: await checkpointFileExists(sessionDir, sessionId),
       workspaceJson: await readOptional(path.join(sessionDir, `${sessionId}.workspace.json`)),
       workspaceRoot,
-      workspaceFilesBefore,
+      workspaceFilesBefore, workspaceModes,
       structuredMessages: Array.isArray(cachedStructured) && cachedStructured.length > 0
         ? cachedStructured.map((m) => ({ ...m }))
         : undefined,
@@ -364,32 +399,26 @@ export class RuntimeRestoreCoordinator {
 
     if (backup.workspaceJson != null) {
       const p = path.join(sessionDir, `${sessionId}.workspace.json`);
-      const tmp = `${p}.${randomUUID()}.tmp`;
-      await fs.writeFile(tmp, backup.workspaceJson, 'utf-8');
-      await fs.rename(tmp, p);
+      await writeSessionFileAtomic(p, backup.workspaceJson);
     } else {
       await fs.unlink(path.join(sessionDir, `${sessionId}.workspace.json`)).catch(() => undefined);
     }
 
     // 文件回滚失败时仍要继续恢复会话文件，否则对话与索引也停在半恢复状态。
-    await applyWorkspaceFileSnapshot(
+    const fileError = await applyWorkspaceFileSnapshot(
       backup.workspaceRoot,
       backup.workspaceFilesBefore,
-      [],
-    ).catch((err) => console.error('[runtime-restore] rollback workspace files failed:', err));
+      [], { restoreModes: backup.workspaceModes },
+    ).catch((err: unknown) => err);
 
     if (backup.uiMessagesRaw != null) {
       const p = path.join(sessionDir, `${sessionId}.json`);
-      const tmp = `${p}.${randomUUID()}.tmp`;
-      await fs.writeFile(tmp, backup.uiMessagesRaw, 'utf-8');
-      await fs.rename(tmp, p);
+      await writeSessionFileAtomic(p, backup.uiMessagesRaw);
     }
 
     if (backup.checkpointIndexRaw != null) {
       const p = path.join(sessionDir, `${sessionId}.checkpoint-index.json`);
-      const tmp = `${p}.${randomUUID()}.tmp`;
-      await fs.writeFile(tmp, backup.checkpointIndexRaw, 'utf-8');
-      await fs.rename(tmp, p);
+      await writeSessionFileAtomic(p, backup.checkpointIndexRaw);
     }
 
     if (backup.structuredMessages && backup.structuredMessages.length > 0) {
@@ -397,9 +426,7 @@ export class RuntimeRestoreCoordinator {
       params.setStructuredMessages?.(backup.structuredMessages);
     } else if (backup.structuredRaw != null) {
       const p = path.join(sessionDir, `${sessionId}.structured.json`);
-      const tmp = `${p}.${randomUUID()}.tmp`;
-      await fs.writeFile(tmp, backup.structuredRaw, 'utf-8');
-      await fs.rename(tmp, p);
+      await writeSessionFileAtomic(p, backup.structuredRaw);
       try {
         const parsed = JSON.parse(backup.structuredRaw);
         if (Array.isArray(parsed)) params.setStructuredMessages?.(parsed as UnifiedMessage[]);
@@ -410,6 +437,7 @@ export class RuntimeRestoreCoordinator {
 
     await writeSessionNotesContent(sessionDir, sessionId, backup.sessionNotesRaw);
     await writeToolTraceDiffsRaw(sessionDir, sessionId, backup.toolTraceDiffsRaw);
+    if (fileError) throw fileError;
 
   }
 
@@ -443,6 +471,7 @@ export class RuntimeRestoreCoordinator {
       material.workspaceRoot,
       material.workspaceFiles,
       material.pathsToDelete,
+      { approvedReadOnly: new Set(params.approvedReadOnly) },
     );
   }
 

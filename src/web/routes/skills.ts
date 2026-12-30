@@ -21,6 +21,9 @@ import {
   updateSkillContent,
 } from '../../skills/skill-loader.js';
 import '../../cli/paths.js';
+import { discoverSkills } from '../../skills/skill-catalog.js';
+import { resolveEffectiveWorkspaceRoot } from '../../harness/session-workspace-store.js';
+import { rejectUnsafeSessionId } from '../session-id-guard.js';
 
 const SKILLS_DIR = path.resolve(process.env.ICE_SKILLS_DIR!);
 
@@ -43,10 +46,21 @@ function sendSkillError(res: Response, error: unknown, action: string): void {
 export function createSkillsRouter(): Router {
   const router = Router();
 
-  router.get('/', async (_req: Request, res: Response): Promise<void> => {
+  router.get('/', async (req: Request, res: Response): Promise<void> => {
     try {
       const registry = getSkillRegistry();
       const skills = await registry.listSkills();
+      const sessionId = req.query.sessionId;
+      if (sessionId !== undefined) {
+        if (rejectUnsafeSessionId(res, String(sessionId))) return;
+        const ws = await resolveEffectiveWorkspaceRoot(path.resolve(process.env.ICE_SESSIONS_DIR!), String(sessionId));
+        const catalog = await discoverSkills(ws.workspaceRoot, '');
+        const project = catalog.entries.map(({ id, name, description, location }) => ({
+          filename: 'project:' + id + '.md', name, description, location, source: 'project',
+        }));
+        res.json({ success: true, skills: [...project, ...skills], total: skills.length + project.length });
+        return;
+      }
       res.json({ success: true, skills, total: skills.length });
     } catch (error) {
       console.error('[skills] List failed:', error);

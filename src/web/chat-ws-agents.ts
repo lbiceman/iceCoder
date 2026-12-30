@@ -11,7 +11,7 @@
 import type { HarnessStepEvent } from '../harness/types.js';
 import type { LLMAdapterInterface as LLMAdapter } from '../llm/types.js';
 import type { ReasoningEffort } from '../llm/reasoning-effort.js';
-import { AgentSpawner, type AgentHarnessFactory } from '../harness/agents/agent-spawner.js';
+import { AgentSpawner, type AgentSpawnerOptions, type AgentHarnessFactory } from '../harness/agents/agent-spawner.js';
 import { broadcastToSession } from './chat-ws-broadcast.js';
 import {
   createAgentShellMandatoryConfirmHandler,
@@ -64,9 +64,9 @@ export interface CreateWebAgentSpawnerInput {
   harnessFactory: AgentHarnessFactory;
 }
 
-export function createWebAgentSpawner(input: CreateWebAgentSpawnerInput): AgentSpawner {
+export function createWebAgentSpawner(input: CreateWebAgentSpawnerInput, prior?: AgentSpawner): AgentSpawner {
   const { sessionId, llmAdapter, reasoningEffort } = input;
-  return new AgentSpawner({
+  const options: AgentSpawnerOptions = {
     parentSessionId: sessionId,
     sessionsDir: SESSIONS_DIR,
     messageId: input.messageId,
@@ -87,7 +87,12 @@ export function createWebAgentSpawner(input: CreateWebAgentSpawnerInput): AgentS
     },
     onConfirm: createAgentToolConfirmHandler(sessionId),
     onShellMandatoryConfirm: createAgentShellMandatoryConfirmHandler(sessionId),
-  });
+  };
+  if (prior?.hasBackgroundWork()) {
+    prior.rebind(options);
+    return prior;
+  }
+  return new AgentSpawner(options);
 }
 
 /** 停止一个运行中的子 Agent；不在本进程运行时返回 false。 */

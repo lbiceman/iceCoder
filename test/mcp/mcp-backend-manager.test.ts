@@ -11,7 +11,7 @@ const ctrl = vi.hoisted(() => ({
   instances: [] as any[],
   startImpl: async () => {},
   listToolsImpl: async () => [] as { name: string; description?: string; inputSchema: object }[],
-  callToolImpl: async (_name: string, _args: Record<string, unknown>) => ({
+  callToolImpl: async (_name: string, _args: Record<string, unknown>, _signal?: AbortSignal) => ({
     content: [{ type: 'text' as const, text: 'ok' }],
     isError: false,
   }),
@@ -32,8 +32,8 @@ vi.mock('../../src/mcp/mcp-client.js', () => {
     listTools() {
       return ctrl.listToolsImpl();
     }
-    callTool(toolName: string, args: Record<string, unknown>) {
-      return ctrl.callToolImpl(toolName, args);
+    callTool(toolName: string, args: Record<string, unknown>, signal?: AbortSignal) {
+      return ctrl.callToolImpl(toolName, args, signal);
     }
   }
   return { MCPClient: FakeMCPClient };
@@ -58,6 +58,29 @@ describe('MCPManager browsermcp backend session', () => {
       isError: false,
     });
     vi.clearAllMocks();
+  });
+
+  it('keeps the server ready after the parent cancels a registered tool', async () => {
+    const token = new AbortController();
+    ctrl.listToolsImpl = async () => [{name:'example', inputSchema:{type:'object'}}];
+    ctrl.callToolImpl = async (_, __, signal) => {
+      expect(signal).toBe(token.signal);
+      token.abort();
+      throw new Error('cancelled');
+    };
+    const configPath = await writeTempConfig({local:{command:'node', args:['fake.js']}});
+    const manager = new MCPManager({mcpConfigPath:configPath});
+    try {
+      await manager.initialize();
+      const tool = manager.getRegisteredTools()[0];
+      const result = await tool.handler({}, undefined, token.signal);
+      expect(result.success).toBe(false);
+      expect(token.signal.aborted).toBe(true);
+      expect(manager.getServerInfos()[0].status).toBe('ready');
+    } finally {
+      await manager.shutdown();
+      await fs.rm(path.dirname(configPath), {recursive:true, force:true});
+    }
   });
 
   it('扩展断连时进程仍 ready，工具还在，输出带 still ready 说明', async () => {

@@ -172,11 +172,12 @@ export function buildScheduledTaskDescription(
     'How a run works:',
     '- At each due time the task prompt is sent as a new user message to the task\'s own session. That session is created on the first run and reused by later runs (earlier runs\' replies stay visible there); it is replaced by a fresh session once it grows past ~20 MB.',
     '- The task session cannot see this chat. Write the prompt as a complete brief for a stranger: goal, absolute paths, data sources/URLs, steps, output format and absolute output path, and what to do when there is nothing to report. Look up any paths or facts the prompt needs before calling create; do not leave them for the run to guess.',
-    '- Runs are unattended: every confirmation is auto-approved. State hard limits in the prompt (read-only sources, which files may be written, never delete).',
+    '- Runs are unattended: confirmation requests are rejected unless the user explicitly enabled auto-approved actions in the task editor. State hard limits in the prompt (read-only sources, which files may be written, never delete).',
     defaultWorkDir
       ? `- Runs start in iceCoder's default working directory (currently ${defaultWorkDir}); always use absolute paths in the prompt.`
       : '- Runs start in iceCoder\'s default working directory, not this chat\'s workspace; always use absolute paths in the prompt.',
     '- Results only go to the task session (sidebar group "任务会话") and the task status on the 定时任务 page. Nothing is posted back to this chat and the user is not notified; if the user wants a deliverable, the prompt must write a file.',
+    '- Editing the prompt or skills through this tool clears any prior auto-approval.',
     '- skillFilenames attaches skills (file names such as "review.md") to every run; unknown names are ignored with a warning. This tool cannot set image/file attachments: reference files by absolute path in the prompt, or ask the user to attach them on the 定时任务 page.',
     '',
     'Scheduling rules (scheduleKind):',
@@ -346,6 +347,11 @@ export function createScheduledTaskTool(deps: ScheduledTaskToolDeps): Registered
             const id = requireId(args);
             const input = pickInput(args);
             if (Object.keys(input).length === 0) return fail('没有要修改的字段');
+            // A rewritten task must not inherit an earlier prompt's unattended approval.
+            if (input.prompt !== undefined || input.skillFilenames !== undefined) {
+              input.autoApprove = false;
+              input.catchUp = false;
+            }
             const task = await service.update(id, input);
             return ok(`已更新定时任务：\n${describe(task, false)}${await unknownSkillsNote(input)}`);
           }

@@ -16,13 +16,32 @@ export interface NormalizedRunCommand {
   fixes: string[];
 }
 
+/** Translate only leading ls flags understood by dir. Preserve the rest of the shell line. */
+export function windowsDirectoryListing(command: string): string {
+  const match = /^\s*[lL][sS](?=\s|$|[|&>])((?:\s+-[laAh1R]+(?=\s|$|[|&>]))*)/.exec(command);
+  if (!match) return command;
+  const flags = match[1];
+  const switches = [
+    /[aA]/.test(flags) ? ' /a' : '',
+    flags.includes('1') ? ' /b' : '',
+    flags.includes('R') ? ' /s' : '',
+  ].join('');
+  // cmd treats forward slashes in a bare directory argument as switches.
+  const rest = command.slice(match[0].length).replace(
+    /^(?:[ \t]+(?:[.\p{L}\p{N}_-][.\p{L}\p{N}_/*?-]*|"[^"\r\n]*")(?=\s|$|[|&>]))+/u,
+    paths => paths.replaceAll('/', '\\'),
+  );
+  return 'dir' + switches + rest;
+}
+
 /** Windows cmd 下常见 Unix 命令 → 可执行替代。 */
 function rewriteUnixCommandsForWindows(command: string): { command: string; fixes: string[] } {
   const fixes: string[] = [];
   let out = command;
 
-  if (/^\s*ls\b/i.test(out)) {
-    out = out.replace(/^\s*ls\b/i, 'dir');
+  const listing = windowsDirectoryListing(out);
+  if (listing !== out) {
+    out = listing;
     fixes.push('ls→dir');
   }
 
@@ -76,7 +95,7 @@ export function normalizeRunCommand(
 
   return {
     command: remainder,
-    cwd: path.resolve(parsed.cdPath),
+    cwd: path.resolve(workDir, parsed.cdPath),
     fixes,
   };
 }

@@ -7,10 +7,10 @@ import type {
   LLMOptions,
   LLMResponse,
   StreamCallback,
-  ToolCall,
   ToolDefinition,
   UnifiedMessage,
 } from './types.js';
+import { finishToolStream, incompleteToolStream, type ToolFragment } from './stream-tool-calls.js';
 import { collapseUnifiedSystemMessages } from './openai-message-utils.js';
 import {
   applyReasoningEffortToResponsesParams,
@@ -20,7 +20,6 @@ import { prepareToolsForChatCompletions } from './tool-offering.js';
 import {
   cleanText,
   resolveContentText as resolveText,
-  safeParseToolArguments as safeParseJSON,
 } from './text-sanitize.js';
 
 export type OpenAiApiMode = 'chat_completions' | 'responses';
@@ -177,39 +176,33 @@ function extractReasoningFromOutput(
   return parts.length > 0 ? parts.join('') : undefined;
 }
 
-function parseToolCallsFromOutput(output: OpenAI.Responses.ResponseOutputItem[]): ToolCall[] {
-  const result: ToolCall[] = [];
-  for (const item of output) {
-    if (item.type !== 'function_call') continue;
-    const fc = item as OpenAI.Responses.ResponseFunctionToolCall;
-    result.push({
-      id: fc.call_id,
-      name: fc.name,
-      arguments: safeParseJSON(fc.arguments),
-    });
-  }
-  return result;
-}
-
-function mapResponsesFinishReason(
-  status: string | undefined,
-  toolCalls: ToolCall[],
-): LLMResponse['finishReason'] {
-  if (toolCalls.length > 0) return 'tool_calls';
-  if (status === 'incomplete') return 'length';
-  return 'stop';
-}
-
+/** A Responses terminal frame carries the entire authoritative output. Never
+ * assemble executable arguments from speculative deltas or failed responses. */
 function convertResponsesResponse(
   response: OpenAI.Responses.Response,
   providerName: string,
 ): LLMResponse {
-  const toolCalls = parseToolCallsFromOutput(response.output);
+  const truncated = response.status === 'incomplete' && response.incomplete_details?.reason === 'max_output_tokens';
+  if ((response.status !== 'completed' && !truncated) || response.error || !Array.isArray(response.output)) {
+    throw incompleteToolStream();
+  }
+  const calls = new Map<number, ToolFragment>();
+  let content = '';
+  for (const item of response.output) {
+    if (item.type === 'message') {
+      for (const part of item.content) if (part.type === 'output_text') content += part.text;
+    }
+    if (item.type !== 'function_call' || truncated) continue;
+    if ((item.status && item.status !== 'completed') || !item.call_id?.trim() ||
+        !item.name?.trim() || !item.arguments?.trim()) throw incompleteToolStream();
+    calls.set(calls.size, {id:item.call_id, name:item.name, json:item.arguments});
+  }
+  const toolCalls = finishToolStream(calls, 'stop');
   const reasoningContent = extractReasoningFromOutput(response.output);
   const usage = response.usage;
 
   return {
-    content: response.output_text || '',
+    content: content || response.output_text || '',
     reasoningContent,
     toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
     usage: {
@@ -219,7 +212,7 @@ function convertResponsesResponse(
       provider: providerName,
       cacheReadTokens: usage?.input_tokens_details?.cached_tokens ?? undefined,
     },
-    finishReason: mapResponsesFinishReason(response.status, toolCalls),
+    finishReason: truncated ? 'length' : toolCalls.length ? 'tool_calls' : 'stop',
   };
 }
 
@@ -281,113 +274,30 @@ export async function responsesStream(
     ctx.reqOpts,
   );
 
+  let final: LLMResponse | undefined;
   let fullContent = '';
   let reasoningContent = '';
-  let finishReason: LLMResponse['finishReason'] = 'stop';
-  let promptTokens = 0;
-  let completionTokens = 0;
-  let cacheReadTokens: number | undefined;
-  const pendingCalls = new Map<string, { call_id: string; name: string; arguments: string }>();
-
   for await (const event of stream) {
     ctx.onStreamActivity?.();
-    const type = event.type;
-
-    if (type === 'response.output_text.delta') {
-      const delta = (event as OpenAI.Responses.ResponseTextDeltaEvent).delta;
-      if (delta) {
-        fullContent += delta;
-        callback(delta, false);
-      }
-    } else if (type === 'response.reasoning_text.delta') {
-      const delta = (event as OpenAI.Responses.ResponseReasoningTextDeltaEvent).delta;
-      if (delta) {
-        reasoningContent += delta;
-        callback({ channel: 'reasoning', delta }, false);
-      }
-    } else if (type === 'response.output_item.added') {
-      const item = (event as OpenAI.Responses.ResponseOutputItemAddedEvent).item;
-      if (item.type === 'function_call' && item.id) {
-        const fc = item as OpenAI.Responses.ResponseFunctionToolCall;
-        pendingCalls.set(item.id, {
-          call_id: fc.call_id,
-          name: fc.name,
-          arguments: fc.arguments || '',
-        });
-      }
-    } else if (type === 'response.function_call_arguments.delta') {
-      const ev = event as OpenAI.Responses.ResponseFunctionCallArgumentsDeltaEvent;
-      const call = pendingCalls.get(ev.item_id);
-      if (call) call.arguments += ev.delta;
-    } else if (type === 'response.function_call_arguments.done') {
-      const ev = event as OpenAI.Responses.ResponseFunctionCallArgumentsDoneEvent;
-      const call = pendingCalls.get(ev.item_id);
-      if (call) {
-        call.name = ev.name;
-        call.arguments = ev.arguments;
-      }
-    } else if (type === 'response.output_item.done') {
-      const item = (event as OpenAI.Responses.ResponseOutputItemDoneEvent).item;
-      if (item.type === 'function_call' && item.id) {
-        const fc = item as OpenAI.Responses.ResponseFunctionToolCall;
-        pendingCalls.set(item.id, {
-          call_id: fc.call_id,
-          name: fc.name,
-          arguments: fc.arguments || '',
-        });
-      }
-    } else if (type === 'response.completed') {
-      const response = (event as OpenAI.Responses.ResponseCompletedEvent).response;
-      const usage = response.usage;
-      if (usage) {
-        promptTokens = usage.input_tokens ?? 0;
-        completionTokens = usage.output_tokens ?? 0;
-        cacheReadTokens = usage.input_tokens_details?.cached_tokens;
-      }
-      const toolCalls = parseToolCallsFromOutput(response.output);
-      finishReason = mapResponsesFinishReason(response.status, toolCalls);
-      if (!fullContent && response.output_text) {
-        fullContent = response.output_text;
-      }
-      if (!reasoningContent) {
-        const r = extractReasoningFromOutput(response.output);
-        if (r) reasoningContent = r;
-      }
-      for (const tc of toolCalls) {
-        const existing = [...pendingCalls.values()].find((c) => c.call_id === tc.id);
-        if (!existing) {
-          pendingCalls.set(`done-${tc.id}`, {
-            call_id: tc.id,
-            name: tc.name,
-            arguments: JSON.stringify(tc.arguments),
-          });
-        }
-      }
+    if (final) throw incompleteToolStream();
+    if (event.type === 'response.output_text.delta' && event.delta) {
+      fullContent += event.delta;
+      callback(event.delta, false);
+    } else if (event.type === 'response.reasoning_text.delta' && event.delta) {
+      reasoningContent += event.delta;
+      callback({ channel: 'reasoning', delta: event.delta }, false);
+    } else if (event.type === 'response.completed' || event.type === 'response.incomplete') {
+      if (event.type !== 'response.' + event.response.status) throw incompleteToolStream();
+      final = convertResponsesResponse(event.response, ctx.providerName);
+    } else if (event.type === 'response.failed' || event.type === 'error') {
+      throw incompleteToolStream();
     }
   }
-
+  if (!final) throw incompleteToolStream();
   callback('', true);
-
-  const parsedToolCalls: ToolCall[] = [];
-  for (const call of pendingCalls.values()) {
-    parsedToolCalls.push({
-      id: call.call_id,
-      name: call.name,
-      arguments: safeParseJSON(call.arguments),
-    });
-  }
-
   return {
-    content: fullContent,
-    reasoningContent: reasoningContent || undefined,
-    toolCalls: parsedToolCalls.length > 0 ? parsedToolCalls : undefined,
-    usage: {
-      inputTokens: promptTokens,
-      outputTokens: completionTokens,
-      totalTokens: promptTokens + completionTokens,
-      provider: ctx.providerName,
-      cacheReadTokens,
-    },
-    finishReason: parsedToolCalls.length > 0 ? 'tool_calls' : finishReason,
+    ...final,
+    content: final.content || fullContent,
+    reasoningContent: final.reasoningContent || reasoningContent || undefined,
   };
 }

@@ -10,6 +10,7 @@
  */
 
 import type { LoopControlConfig, LoopState, StopReason } from './types.js';
+import { TokenBudgetTracker } from './token-budget.js';
 
 /** 连续这么多次循环都没拿到模型响应，判定为停滞（压缩 / 重试空转）。 */
 export const MAX_LOOP_ITERATIONS_WITHOUT_LLM = 20;
@@ -19,6 +20,9 @@ export const MAX_LOOP_ITERATIONS_WITHOUT_LLM = 20;
  * 对应 Harness 文档中的"什么时候停（循环控制）"。
  */
 export class LoopController {
+  budget?: TokenBudgetTracker;
+  private deadlineTimer?: ReturnType<typeof setTimeout>;
+  private runSignal?: AbortSignal;
   private config: LoopControlConfig;
   private state: LoopState;
   /** 本地改写过历史后，lastInputTokens 不再代表当前上下文，直到下一次真实响应。 */
@@ -42,6 +46,22 @@ export class LoopController {
    * 新一次 harness.run()：轮次与累计 token/工具计数归零（maxRounds / tokenBudget / timeout 按本次 run 计量）。
    */
   resetForNewRun(): void {
+    this.finishRun();
+    this.budget = this.config.sharedBudget ?? (this.config.tokenBudget
+      ? new TokenBudgetTracker({totalBudget:this.config.tokenBudget}) : undefined);
+    const timeout = this.config.timeout;
+    if (timeout && timeout > 0 && Number.isFinite(timeout)) {
+      const deadline = new AbortController();
+      this.runSignal = this.config.signal
+        ? AbortSignal.any([this.config.signal, deadline.signal]) : deadline.signal;
+      const expires = Date.now() + timeout;
+      const schedule = () => {
+        const remaining = expires - Date.now();
+        if (remaining <= 0) deadline.abort(new DOMException('Harness deadline expired', 'TimeoutError'));
+        else this.deadlineTimer = setTimeout(schedule, Math.min(remaining, 2_147_483_647));
+      };
+      schedule();
+    }
     this.state = {
       currentRound: 0,
       totalInputTokens: 0,
@@ -55,15 +75,23 @@ export class LoopController {
     this.iterationsWithoutLlm = 0;
   }
 
+  finishRun(): void {
+    clearTimeout(this.deadlineTimer);
+    this.deadlineTimer = undefined;
+    this.runSignal = undefined;
+  }
+
+  abortReason(): 'timeout' | 'user_abort' {
+    return this.runSignal?.aborted && !this.config.signal?.aborted ? 'timeout' : 'user_abort';
+  }
+
   /**
    * 检查是否应该继续循环。
    * 返回 null 表示继续，返回 StopReason 表示应该停止。
    */
   shouldContinue(): StopReason | null {
     // 用户中断
-    if (this.config.signal?.aborted) {
-      return 'user_abort';
-    }
+    if (this.isAborted()) return this.abortReason();
 
     // 最大轮次
     if (this.state.currentRound >= this.config.maxRounds) {
@@ -71,12 +99,7 @@ export class LoopController {
     }
 
     // Token 预算
-    if (this.config.tokenBudget) {
-      const totalTokens = this.state.totalInputTokens + this.state.totalOutputTokens;
-      if (totalTokens >= this.config.tokenBudget) {
-        return 'token_budget';
-      }
-    }
+    if (this.getRemainingTokenBudget() === 0) return 'token_budget';
 
     // 超时
     if (this.config.timeout) {
@@ -154,6 +177,10 @@ export class LoopController {
    * 获取当前循环状态。
    */
   getState(): LoopState {
+    // A child reports only its own calls. Keep lastInputTokens local for calibration.
+    if (this.budget && !this.config.sharedBudget && this.budget.getTotalUsed() > 0) {
+      return { ...this.state, ...this.budget.totals() };
+    }
     return { ...this.state };
   }
 
@@ -161,9 +188,9 @@ export class LoopController {
    * 获取剩余 token 预算（如果设置了的话）。
    */
   getRemainingTokenBudget(): number | undefined {
-    if (!this.config.tokenBudget) return undefined;
+    if (!this.config.tokenBudget) return this.budget?.getRemaining();
     const used = this.state.totalInputTokens + this.state.totalOutputTokens;
-    return Math.max(0, this.config.tokenBudget - used);
+    return Math.max(0, Math.min(this.config.tokenBudget - used, this.budget?.getRemaining() ?? Infinity));
   }
 
   /**
@@ -178,10 +205,10 @@ export class LoopController {
    * 用于在工具执行期间实时检查中断状态。
    */
   isAborted(): boolean {
-    return this.config.signal?.aborted ?? false;
+    return this.getAbortSignal()?.aborted ?? false;
   }
 
   getAbortSignal(): AbortSignal | undefined {
-    return this.config.signal;
+    return this.runSignal ?? this.config.signal;
   }
 }

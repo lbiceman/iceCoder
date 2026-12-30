@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -15,7 +16,7 @@ function stripModuleSyntax(src: string): string {
     .replace(/^\/\/ @ts-nocheck\r?\n/, '')
     .replace(/^export const /gm, 'var ')
     .replace(/^export async function /gm, 'async function ')
-    .replace(/^export function /gm, 'function ')
+    .replace(/^export function\b/gm, 'function')
     .replace(/^export \{[\s\S]*?\};?\s*/gm, '');
 }
 
@@ -40,6 +41,30 @@ ${assigns}
 `;
 }
 
+// 旧版页面测试直接向 VM / Playwright 注入经典脚本。只编译被引用的独立 TS 模块，
+// 各模块保留自己的作用域，共享页面的 i18n 实例，避免在测试里重写业务逻辑。
+const moduleCache = new Map<string, string>();
+const moduleImport = /^import\s*\{([^}]+)\}\s*from\s*['"]\.\/(models|views)\/([\w-]+)\.ts['"];?\r?$/gm;
+
+function compileModule(source: string): string {
+  const ts = createRequire(import.meta.url)('typescript') as typeof import('typescript');
+  return ts.transpileModule(source, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext },
+  }).outputText;
+}
+
+function inlineModule(_: string, bindings: string, dir: string, name: string): string {
+  const file = path.join(path.dirname(I18N_PATH), dir, name + '.ts');
+  let body = moduleCache.get(file);
+  if (body == null) {
+    const js = compileModule(readFileSync(file, 'utf-8'));
+    body = stripModuleSyntax(js.replace(/^import\s*\{([^}]+)\}\s*from\s*['"]\.\.\/i18n\.ts['"];?\r?$/m,
+      'const {$1} = __iceI18n;')).replace(/^import\s*\{([^}]+)\}\s*from\s*['"]\.\.\/(models|views)\/([\w-]+)\.ts['"];?\r?$/gm, inlineModule);
+    moduleCache.set(file, body);
+  }
+  return `var {${bindings}} = (function () {\n${body}\nreturn {${bindings}};\n})();`;
+}
+
 export function classicWindowSource(src: string): string {
   const match = src.match(I18N_IMPORT_RE);
   let body = src;
@@ -51,7 +76,9 @@ export function classicWindowSource(src: string): string {
     });
     body = body.replace(I18N_IMPORT_RE, '');
   }
-  const out = stripModuleSyntax(body);
+  // 引用视图或模型的入口本身也可能有泛型，须在注入浏览器前一起编译。
+  if (body.search(moduleImport) !== -1) body = compileModule(body);
+  const out = stripModuleSyntax(body).replace(moduleImport, inlineModule);
   if (!names.length) return out;
   return i18nPrelude(names) + out;
 }

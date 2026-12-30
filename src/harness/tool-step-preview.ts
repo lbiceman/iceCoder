@@ -3,7 +3,7 @@
  * UI diff 需要比默认 500 字更长的 output；LLM 上下文仍走 messages 完整截断逻辑。
  */
 
-import { looksLikeUnifiedDiffText } from '../web/tool-display-extract.js';
+import { looksLikeUnifiedDiffText } from '../core/tool-display-extract.js';
 
 export const STEP_OUTPUT_PREVIEW_DEFAULT = 500;
 export const STEP_OUTPUT_PREVIEW_DIFF = 32_768;

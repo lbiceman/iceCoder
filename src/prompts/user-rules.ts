@@ -2,7 +2,7 @@
  * 用户级全局规则：用户自定义、跨工作区生效的提示词。
  *
  * 纯逻辑（限额、校验、格式化、token 估算），不做 I/O；落盘见 user-rules-store.ts。
- * 注入路径：load-chat-prompt → overlay.userRules → userContext.user_rules（会话首条消息，随历史每轮携带）。
+ * 注入路径：load-chat-prompt → overlay.userRules → userContext.user_rules（每轮重新组装，不写入用户正文）。
  */
 
 import { estimateStringTokens } from '../llm/token-estimator.js';

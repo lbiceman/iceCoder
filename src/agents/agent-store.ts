@@ -3,6 +3,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic, seedDataFile } from '../runtime/data-write.js';
 import path from 'node:path';
 
 import { applyRuntimeDataEnvDefaults, REPO_DATA_DIR, resolvePackagedDataDir } from '../cli/paths.js';
@@ -36,6 +37,7 @@ async function readProfileFile(file: string): Promise<AgentProfile | null> {
       name: parsed.name.trim(),
       description: typeof parsed.description === 'string' ? parsed.description.trim() : '',
       prompt: parsed.prompt.trim(),
+      ...(parsed.memory ? { memory: parsed.memory } : {}),
       tools: parsed.tools.map((name) => name.trim()).filter(Boolean),
       createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : '',
       updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : '',
@@ -70,14 +72,7 @@ export async function readAgent(id: string, dir = getAgentsDir()): Promise<Agent
 async function writeProfile(dir: string, profile: AgentProfile): Promise<void> {
   await fs.mkdir(dir, { recursive: true });
   const file = fileFor(dir, profile.id);
-  const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await fs.writeFile(temp, `${JSON.stringify(profile, null, 2)}\n`, 'utf-8');
-    await fs.rename(temp, file);
-  } catch (error) {
-    await fs.unlink(temp).catch(() => {});
-    throw error;
-  }
+  await writeFileAtomic(file, `${JSON.stringify(profile, null, 2)}\n`);
 }
 
 export async function createAgent(body: AgentDraft, dir = getAgentsDir()): Promise<AgentProfile> {
@@ -97,7 +92,7 @@ export async function updateAgent(
 ): Promise<AgentProfile> {
   const current = await readAgent(id, dir);
   if (!current) throw new AgentWriteError(`Agent 不存在：${id}`, 404);
-  const draft = parseAgentDraft(body, id);
+  const draft = parseAgentDraft({ ...body, memory: body.memory === undefined ? current.memory : body.memory }, id);
   const profile: AgentProfile = {
     ...draft,
     createdAt: current.createdAt || new Date().toISOString(),
@@ -113,6 +108,8 @@ const PLAN_AGENT_TOOLS = [
   'read_file',
   'glob',
   'grep',
+  'code_intelligence',
+  'review_changes',
   'file_info',
   'list_drives',
   'browse_directory',
@@ -142,9 +139,9 @@ You may write or update documentation only: .md, .markdown, .mdx, .txt, .rst, .a
 Do not edit code or config. Do not run commands.
 
 How to work:
-1. If the goal, constraints, current gaps, or acceptance criteria are missing, ask the user before inventing them.
+1. Inspect the relevant files, current changes and tests first. Ask only about decisions the workspace cannot answer. Label assumptions.
 2. Propose or reuse a document path (for example docs/plan-<topic>.md) and keep the plan there.
-3. Structure the document: Goal, Current state / gaps, Proposed steps, Acceptance criteria, Open questions.
+3. Structure the document: Goal, Current state / gaps, Proposed steps, Acceptance criteria, Open questions. Include concrete paths and symbols, dependencies between steps, one check per step, compatibility risks and a rollback strategy.
 4. When the document is good enough, tell the user to leave this agent (the chip ×, or /plan exit) and then continue in the default agent to implement from that document.
 
 If the user asks you to implement, refactor, run commands, or commit: refuse, explain the restriction, and point them to the document plus leaving this agent.`;
@@ -202,7 +199,7 @@ export async function ensureDefaultPlanAgent(dir = getAgentsDir()): Promise<void
   } catch {
     /* 不存在才写入 */
   }
-  await fs.writeFile(file, await defaultPlanAgentText(), 'utf-8');
+  await seedDataFile(file, await defaultPlanAgentText());
 }
 
 export async function deleteAgent(id: string, dir = getAgentsDir()): Promise<void> {

@@ -122,7 +122,9 @@ export const ScheduledTasksPage = (() => {
       `<article class="sched-card${task.enabled ? '' : ' is-disabled'}" data-task-id="${escapeHtml(task.id)}">` +
         '<div class="sched-card-head">' +
           `<span class="sched-card-name">${escapeHtml(task.name)}</span>` +
+          (task.autoApprove ? '<span class="sched-badge">' + t('tasks.autoApproved') + '</span>' : '') +
           (task.once ? '<span class="sched-badge is-once">' + t('tasks.once') + '</span>' : '') +
+          (task.catchUp ? '<span class="sched-badge">' + t('tasks.catchUp') + '</span>' : '') +
           `<span class="sched-status sched-status-${escapeHtml(status)}">${escapeHtml(t(STATUS_KEYS[status] || '') || status)}</span>` +
           `<span class="sched-badge${task.enabled ? ' is-on' : ''}">${task.enabled ? t('tasks.enabled') : t('common.off')}</span>` +
         '</div>' +
@@ -132,6 +134,7 @@ export const ScheduledTasksPage = (() => {
           `<div><dt>${scheduleLabel(task)}</dt><dd>${escapeHtml(formatSchedule(task))}</dd></div>` +
           `<div><dt>${t('tasks.next')}</dt><dd>${task.enabled ? escapeHtml(formatTime(task.nextRunAt)) : '—'}</dd></div>` +
           `<div><dt>${t('tasks.last')}</dt><dd>${escapeHtml(formatTime(task.lastRunAt))}</dd></div>` +
+          (task.lastMissedAt || task.lastCatchUpAt ? `<div><dt>${t((task.lastCatchUpAt ?? 0) > (task.lastMissedAt ?? 0) ? 'tasks.catchUpAt' : 'tasks.missed')}</dt><dd>${escapeHtml(formatTime(Math.max(task.lastMissedAt ?? 0, task.lastCatchUpAt ?? 0)))}</dd></div>` : '') +
         '</dl>' +
         (status === 'error' && task.lastError
           ? `<div class="sched-error">${escapeHtml(task.lastError)}</div>`
@@ -314,7 +317,7 @@ export const ScheduledTasksPage = (() => {
       });
   }
 
-  /** 与后端行为对应：chat-ws-confirm 无人值守自动通过、SCHEDULED_TASK_SESSION_MAX_BYTES 会话轮换。 */
+  /** 与后端行为对应：chat-ws-confirm 无人值守确认策略、SCHEDULED_TASK_SESSION_MAX_BYTES 会话轮换。 */
   function unattendedNoticeHtml() {
     return (
       '<div class="sched-notice" role="note">' +
@@ -365,7 +368,7 @@ export const ScheduledTasksPage = (() => {
       imageBar.innerHTML = images.map((img, i) =>
         `<div class="pending-image-item${img.status === 'failed' || img.status === 'missing' ? ' is-failed' : ''}${img.status === 'uploading' ? ' is-uploading' : ''}" data-index="${i}"` +
           `${img.status === 'missing' ? ' title="' + escapeHtml(t('tasks.missingImage')) + '"' : ''}>` +
-          `<img class="pending-image-thumb" src="${escapeHtml(img.preview)}" alt="${escapeHtml(t('tasks.taskImage'))}">` +
+          `<img class="pending-image-thumb" role="button" tabindex="0" src="${escapeHtml(img.preview)}" alt="${escapeHtml(t('tasks.taskImage'))}">` +
           `<button type="button" class="pending-image-remove" title="${escapeHtml(t('tasks.removeImage'))}">×</button>` +
         '</div>').join('');
       imageBar.classList.toggle('hidden', !images.length);
@@ -752,6 +755,8 @@ export const ScheduledTasksPage = (() => {
           '</div>' +
           '<span class="sched-hint sched-interval-hint"></span>' +
         '</div>' +
+        `<label class="sched-check"><input type="checkbox" name="catchUp"${task?.catchUp === true ? ' checked' : ''}><span>${t('tasks.catchUpHint')}</span></label>` +
+        `<label class="sched-check"><input type="checkbox" name="autoApprove"${task?.autoApprove === true ? ' checked' : ''}><span>${t('tasks.allowConfirm')}</span></label>` +
         (task ? '' :
           '<label class="sched-check"><input type="checkbox" name="enabled" checked><span>' + t('tasks.enableOnCreate') + '</span></label>') +
         '<div class="sched-form-error" hidden></div>' +
@@ -787,6 +792,8 @@ export const ScheduledTasksPage = (() => {
     if (attachError) return { error: attachError };
     const once = form.elements.mode.value === 'once';
     const payload = { name, prompt, ...schedule, once, ...composer.getPayload() };
+    payload.autoApprove = form.elements.autoApprove.checked;
+    payload.catchUp = form.elements.catchUp.checked;
     if (!isEdit) payload.enabled = !!form.elements.enabled.checked;
     return { payload };
   }

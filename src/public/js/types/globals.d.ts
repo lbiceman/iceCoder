@@ -1,10 +1,18 @@
-export {};
+export type EditCommand = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'delete' | 'selectAll';
 
 /** Electron preload 注入；未注入时为 undefined。 */
 interface IceDesktopApi {
+  webPreview?: {
+    onOpen(handler: (sessionId: string, url: string) => void): () => void;
+    send(id: number, action: 'open' | 'navigate' | 'bounds' | 'back' | 'forward' | 'reload' | 'stop' | 'close' | 'clear' | 'external',
+      value?: string | DOMRectInit | {sessionId: string; url: string}): void;
+    subscribe(id: number, handler: (state: { url?: string; busy?: boolean; back?: boolean; forward?: boolean; failed?: boolean;
+      logs?: {level: string; text: string}[]; reset?: boolean }) => void): () => void;
+  };
+  quit?: () => void;
+  pickProjectDirectory?: (locale?: string) => Promise<string | null>;
   notifyTaskDone?: (payload: unknown) => void;
   onTaskDoneNotifyClick?: (handler: (sessionId: string) => void) => void;
-  _iceTaskDoneNotifyClickBound?: boolean;
   onScreenPingPaste?: (handler: (dataUrl: string) => void) => void;
   getScreenPing?: () => Promise<{ supported: boolean; enabled: boolean; cropWidth: number; cropHeight: number }>;
   setScreenPing?: (patch: { enabled?: boolean; cropWidth?: number; cropHeight?: number }) => Promise<{ supported: boolean; enabled: boolean; cropWidth: number; cropHeight: number }>;
@@ -14,7 +22,8 @@ interface IceDesktopApi {
   windowMinimize?: () => void;
   windowToggleMaximize?: () => void;
   windowClose?: () => void;
-  windowGetChromeState?: () => Promise<{ maximized: boolean; focused: boolean }>;
+  windowEdit?: (command: EditCommand) => void;
+  windowGetChromeState?: (locale?: string) => Promise<{ maximized: boolean; focused: boolean; version?: string; electron?: string; chrome?: string }>;
   onWindowMaximized?: (handler: (maximized: boolean) => void) => () => void;
   onWindowFocus?: (handler: (focused: boolean) => void) => () => void;
   [key: string]: unknown;
@@ -49,7 +58,7 @@ declare global {
     ChatSessionStore?: any;
     ChatSessionSidebar?: any;
     ChatUI?: any;
-    ChatImagePreview?: any;
+    ChatImagePreview?: { bind(): void; open(src: string, alt?: string, filename?: string): void; close(): void };
     ChatWelcome?: any;
     ChatDropdown?: any;
     ChatCommands?: any;
@@ -59,6 +68,19 @@ declare global {
     ComposerReuse?: any;
     ChatQR?: any;
     ChatPetBridge?: any;
+    TaskStopNotice?: {
+      describe: (input: {
+        stopReason?: string;
+        completionStatus?: string;
+        completionReason?: string;
+      }) => { summary: string; line: string } | null;
+      background: (input: {
+        phase?: string;
+        stopReason?: string;
+        completionStatus?: string;
+        completionReason?: string;
+      }) => { success: boolean; summary: string } | null;
+    };
     EtlShellDock?: any;
     EtlChronicle?: any;
     ChatExecutionPlan?: any;
@@ -69,6 +91,12 @@ declare global {
     BgTaskChip?: any;
     ChatSkills?: any;
     ChatFileRef?: any;
+    WorkspaceReferences?: {
+      snapshot(): { label: string; content: string }[];
+      restore(items?: { label: string; content: string }[]): void;
+      clear(): void;
+      text(): string;
+    };
     MobileSessionDrawer?: any;
     MobileComposerHost?: any;
     MobileShell?: any;

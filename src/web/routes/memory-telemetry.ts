@@ -136,6 +136,9 @@ export function aggregateMemorySeries(
       bucket.recallSelected += readCount(entry.selectedCount);
       if (entry.usedLLM) bucket.recallLlm += 1;
       bucket.recallMs += readCount(entry.durationMs);
+    } else if (entry.type === 'memory_store') {
+      bucket.extract += 1;
+      bucket.extractMs += readCount(entry.durationMs);
     } else if (entry.type === 'memory_extract') {
       if (entry.skipReason) {
         bucket.extractSkip += 1;
@@ -176,6 +179,7 @@ function aggregateLogEntries(entries: TelemetryLogEntry[]) {
   let extractCacheHits = 0;
   let extractTotalMs = 0;
   let extractTotalMemories = 0;
+  let explicitWrites = 0;
   let extractSkipCount = 0;
   const extractSkipReasons: Record<string, number> = {};
 
@@ -196,6 +200,9 @@ function aggregateLogEntries(entries: TelemetryLogEntry[]) {
         if (e.usedLLM) recallLLMCount++;
         recallTotalMs += e.durationMs || 0;
         recallTotalSelected += e.selectedCount || 0;
+        break;
+      case 'memory_store':
+        explicitWrites++;
         break;
       case 'memory_extract':
         if (e.skipReason) {
@@ -238,6 +245,7 @@ function aggregateLogEntries(entries: TelemetryLogEntry[]) {
       cacheHitRate: extractCount > 0 ? Math.round(extractCacheHits / extractCount * 100) : 0,
       avgMs: extractCount > 0 ? Math.round(extractTotalMs / extractCount) : 0,
       totalMemories: extractTotalMemories,
+      explicitWrites,
       skipCount: extractSkipCount,
       skipReasons: extractSkipReasons,
     },

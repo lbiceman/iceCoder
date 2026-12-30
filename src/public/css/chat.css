@@ -1095,17 +1095,32 @@
   text-decoration: line-through;
   color: var(--text-muted);
 }
-.msg-content--md a {
+:is(.msg-content, .tool-detail, .tool-io-pre) a {
   color: var(--accent);
   text-decoration: underline;
   text-underline-offset: 2px;
 }
+.message.user .msg-content a { color: inherit; }
 .msg-content--md code {
   font-family: var(--font-mono);
   font-size: 0.92em;
   padding: 0.08em 0.35em;
   border-radius: 4px;
   background: color-mix(in srgb, var(--text-primary) 8%, transparent);
+}
+.msg-content--md .msg-source-link {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-decoration: underline dotted;
+  text-underline-offset: 3px;
+}
+.msg-content--md .msg-source-link:is(:hover, :focus-visible) {
+  text-decoration-style: solid;
 }
 .msg-content--md pre.md-code {
   white-space: pre-wrap;
@@ -1441,7 +1456,7 @@
   align-items: center;
   gap: 6px;
   min-width: 0;
-  max-width: min(420px, 100%);
+  max-width: min(420px, 34cqi);
   flex: 0 1 auto;
   overflow: hidden;
 }
@@ -1480,6 +1495,14 @@
   font-weight: 450;
   line-height: 1.2;
   letter-spacing: 0;
+}
+
+/* Keep the project name and the model readable when the side workspace is open. */
+@container (max-width: 680px) {
+  .composer-workspace-label { display: none; }
+  .composer-workspace { max-width: 26cqi; }
+  .composer-workspace-text { direction: rtl; text-align: end; }
+  .composer-toolbar-end:has(.plan-mode-indicator:not(.hidden)) .composer-workspace { display: none; }
 }
 
 /* Lower area: toolbar — 紧凑，模型 chip 紧贴 send */
@@ -1537,43 +1560,7 @@
   height: 28px;
 }
 
-/* Shell 协作模式：跟在模型与推理强度后面，属于工具栏左侧一组 */
-.shell-collab-indicator {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 9px 0 7px;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border-color));
-  background: color-mix(in srgb, var(--accent) 9%, transparent);
-  color: color-mix(in srgb, var(--accent) 82%, var(--text-primary));
-  font-size: 12px;
-  font-weight: 500;
-  letter-spacing: 0.01em;
-  line-height: 1;
-  user-select: none;
-  cursor: help;
-}
-
-.shell-collab-indicator.hidden {
-  display: none;
-}
-
-.shell-collab-indicator .app-icon,
-.shell-collab-indicator svg {
-  width: 13px;
-  height: 13px;
-  flex-shrink: 0;
-  opacity: 0.92;
-}
-
-.shell-collab-label {
-  white-space: nowrap;
-}
-
-/* 规划模式：与 Shell 协作芯片同一槽位，跟在推理强度后面 */
+/* Shell 与 Agent 共用输入栏底部的模式标识。 */
 .plan-mode-indicator {
   flex-shrink: 0;
   display: inline-flex;
@@ -1594,6 +1581,15 @@
 
 .plan-mode-indicator.hidden {
   display: none;
+}
+
+.shell-collab-indicator {
+  gap: 5px;
+  padding: 0 9px 0 7px;
+  border-color: var(--chip-shell-border);
+  background: var(--chip-shell-bg);
+  color: var(--chip-shell-fg);
+  cursor: help;
 }
 
 .agent-mode-indicator {
@@ -1841,62 +1837,125 @@
   transform: scale(1.05);
 }
 
-.image-preview-overlay {
+.pending-image-thumb, .chat-task-queue-thumb, .msg-content img { cursor: zoom-in; }
+.modal-overlay.image-preview-overlay {
+  z-index: 15000;
   cursor: zoom-out;
-}
-/* 自绘标题栏高 30px。蒙版从它下面开始，系统按钮就不会悬在暗色上。 */
-html.ice-window-chrome .image-preview-overlay {
-  top: 30px;
-  bottom: auto;
-  height: calc(100% - 30px);
+  overscroll-behavior: contain;
+  user-select: none;
+  background: rgba(12, 14, 17, .78);
+  touch-action: none;
 }
 .image-preview-frame {
   position: relative;
   display: inline-block;
   line-height: 0;
   max-width: 100%;
-  padding-top: 44px;
+  flex: none;
 }
 .image-preview-full {
   display: block;
   max-width: min(80vw, 1120px);
-  max-height: calc(100vh - 160px);
+  max-height: max(48px, calc(100dvh - var(--window-caption-height, 0px) - 160px));
   width: auto;
   height: auto;
   object-fit: contain;
   border-radius: 10px;
   box-shadow: 0 18px 56px rgba(0, 0, 0, 0.5);
-  cursor: default;
+  cursor: zoom-in;
+  touch-action: none;
 }
-html.ice-window-chrome .image-preview-full {
-  max-height: calc(100vh - 190px);
-}
-.image-preview-close {
-  position: absolute;
-  top: 16px;
-  right: -26px;
-  z-index: 1;
-  width: 32px;
-  height: 32px;
-  display: flex;
+.image-preview-full[hidden] { display: none; }
+.image-preview-overlay.is-zoomed .image-preview-full { cursor: grab; border-radius: 0; }
+.image-preview-overlay.is-zoomed .image-preview-full.is-dragging { cursor: grabbing; }
+.image-preview-error { color: white; line-height: 1.5; }
+.image-preview-overlay button, .image-action-menu button, .workspace-image-tools button {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
+  color: inherit;
+  padding: 0;
+  width: 32px;
+  height: 32px;
   border: 0;
-  border-radius: 50%;
-  background: rgba(15, 16, 20, 0.62);
-  color: #fff;
-  font-size: 20px;
-  line-height: 1;
+  border-radius: 7px;
+  background: transparent;
+  font: inherit;
   cursor: pointer;
-  padding: 0 0 2px;
+}
+:is(.image-preview-overlay, .workspace-image-tools) button:disabled { opacity: .4; cursor: default; }
+.image-preview-overlay svg, .image-action-menu svg, .workspace-image-tools svg {
+  width: 17px;
+  height: 17px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.image-preview-overlay .image-preview-close {
+  position: absolute;
+  top: -36px;
+  right: -26px;
+  z-index: 1;
+  border-radius: 50%;
+  background: rgba(15, 16, 20, 0.88);
+  color: #fff;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
 }
-.image-preview-close:hover {
-  outline: none;
-  background: rgba(255, 255, 255, 0.28);
+.image-preview-overlay.is-zoomed .image-preview-frame { position: static; }
+.image-preview-overlay.is-zoomed .image-preview-close { right: 16px; top: 16px; }
+.image-preview-bar, .image-action-status {
+  position: absolute;
+  left: 50%;
+  bottom: max(18px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  padding: 5px;
+  cursor: default;
+  background: rgba(26, 29, 32, .96);
+  color: #fff;
+  border: 1px solid #ffffff25;
+  border-radius: 12px;
+  box-shadow: 0 4px 16px #0003;
+  font: 13px/1.4 var(--font);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
-.image-preview-close:focus-visible {
-  outline: none;
+.image-preview-bar { max-width: calc(100% - 12px); }
+.image-preview-bar span { padding: 0 3px; }
+.image-preview-bar .image-zoom-percent { width: 56px; }
+.image-preview-bar button:hover:not(:disabled) { background: #ffffff21; }
+.image-preview-overlay .image-preview-close:hover { background: #45494d; }
+.image-preview-overlay button:focus-visible { outline: 2px solid #fff; outline-offset: 1px; }
+.image-action-menu {
+  position: fixed;
+  z-index: 15010;
+  min-width: 148px;
+  padding: 4px;
+  background: var(--bg-card);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+  border-radius: 10px;
+  box-shadow: var(--shadow-md);
+  font: 13px/1.5 var(--font);
+}
+.image-action-menu button { display: flex; justify-content: flex-start; width: 100%; gap: 10px; padding: 0 12px; }
+.image-action-menu button:is(:hover, :focus-visible) { background: var(--bg-active); }
+.image-action-status {
+  position: fixed;
+  z-index: 15020;
+  bottom: 84px;
+  padding: 8px 14px;
+  max-width: 85vw;
+  white-space: normal;
+  pointer-events: none;
+}
+@media (max-width: 390px) {
+  .image-preview-bar button { width: 28px; }
+  .image-preview-bar .image-zoom-percent { width: 46px; }
+  .image-preview-bar { font-size: 12px; }
 }
 
 /* ── Drag Over Indicator ── */
@@ -2238,22 +2297,20 @@ html.ice-window-chrome .image-preview-full {
   border-color: var(--accent-border);
 }
 
-/* 冰豆会话指示器 — fixed；外圈圆环表示上下文占用，眼睛色为启动随机 */
-/* 气泡绝对定位，不参与 flex 宽计算，避免长文案撑宽整块导致居中偏移、挤偏冰豆 */
+/* By default Ice Bean sits on the right edge of the composer, inside this chat pane. */
 .session-pet-indicator:not(.session-pet-indicator--placed) {
-  /* 随输入框高度上移，避免多行输入时压住欢迎页/消息区 */
-  bottom: calc(var(--chat-composer-stack-height, 160px) + 20px);
+  position: absolute;
+  right: max(16px, (100% - 900px) / 2);
+  bottom: calc(var(--chat-composer-stack-height, 160px) + 8px);
 }
 
 .session-pet-indicator {
   display: flex;
   position: fixed;
-  left: 50%;
-  transform: translateX(-50%);
   z-index: 100;
   flex-direction: column;
   align-items: center;
-  gap: 5px;
+  gap: 1px;
   pointer-events: none;
   width: max-content;
   max-width: none;
@@ -2262,6 +2319,17 @@ html.ice-window-chrome .image-preview-full {
 }
 .session-pet-indicator.active {
   display: flex;
+}
+.session-pet-indicator[hidden] { display: none !important; }
+.session-pet-indicator .status-turn:empty { display: none; }
+.session-pet-indicator .pet-bubble.pet-below { top: calc(100% + 4px); bottom: auto; }
+.session-pet-indicator:has(.pet-dragging) .pet-bubble { opacity: 0; }
+/* Leave history and its jump-to-latest control unobstructed while reading earlier messages. */
+.chat-main:has(.chat-jump-bottom:not(.hidden)) .session-pet-indicator:not(.session-pet-indicator--placed) {
+  visibility: hidden;
+}
+.chat-messages:not(.has-welcome):has(+ .session-pet-indicator:not([hidden], .session-pet-indicator--placed)) {
+  padding-bottom: 104px;
 }
 .pet-bubble {
   position: absolute;
@@ -2294,12 +2362,12 @@ html.ice-window-chrome .image-preview-full {
   transform: translate(-50%, 0);
 }
 
-/* 冰豆画布：96×96 逻辑像素（与 session-pet.js PET_SIZE / canvas 属性一致） */
+/* Enlarge the original 48×48 sprite without antialiasing. */
 .pet-canvas {
   display: block;
   width: 96px;
   height: 96px;
-  max-width: min(31vw, 120px);
+  image-rendering: pixelated;
   cursor: grab;
   touch-action: none;
   pointer-events: auto;
@@ -2310,28 +2378,22 @@ html.ice-window-chrome .image-preview-full {
   background: transparent;
   box-sizing: border-box;
   line-height: 0;
-  border-radius: 50%;
+  border-radius: 8px;
   outline: none;
   box-shadow: none;
   filter: none;
   transition: none;
 }
-.pet-canvas:focus,
-.pet-canvas:focus-visible,
-.pet-canvas:active {
-  outline: none;
-  box-shadow: none;
-  filter: none;
+.pet-canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
 }
 .pet-canvas.pet-dragging {
   cursor: grabbing;
 }
-.pet-canvas.pet-wobble {
-  animation: pet-wobble 0.5s ease-in-out infinite;
-}
-@keyframes pet-wobble {
-  0%, 100% { transform: translateY(0); }
-  50% { transform: translateY(-4px); }
+@media (max-width: 768px), (max-height: 620px) {
+  .session-pet-indicator .pet-canvas { width: 72px; height: 72px; }
+  .chat-messages:not(.has-welcome):has(+ .session-pet-indicator:not([hidden], .session-pet-indicator--placed)) { padding-bottom: 82px; }
 }
 .session-pet-indicator .pet-bubble {
   pointer-events: none;
@@ -2362,17 +2424,6 @@ html.ice-window-chrome .image-preview-full {
   outline: none;
   background: var(--accent-light);
 }
-.pet-token-hint {
-  display: block;
-  font-size: 10px;
-  line-height: 1.25;
-  color: var(--text-muted);
-  opacity: 0.9;
-  text-align: center;
-  max-width: min(31vw, 120px);
-  margin: 0;
-  pointer-events: none;
-}
 .session-pet-indicator__token-live {
   position: absolute;
   width: 1px;
@@ -2385,9 +2436,6 @@ html.ice-window-chrome .image-preview-full {
   border: 0;
 }
 @media (prefers-reduced-motion: reduce) {
-  .pet-canvas.pet-wobble {
-    animation: none;
-  }
   .pet-bubble {
     transition: none;
   }
@@ -3663,88 +3711,12 @@ body.pane-resizing * {
   overflow: hidden;
 }
 
-.plan-mode-chip-bar,
-.shell-mode-chip-bar {
-  position: fixed;
-  top: 12px;
-  right: 16px;
-  z-index: 30;
-  display: flex;
-  align-items: center;
-  width: auto;
-  padding: 0;
-  background: transparent;
-}
-.plan-mode-chip-bar.hidden,
-.shell-mode-chip-bar.hidden {
-  display: none;
-}
-[data-shell="mobile"] .plan-mode-chip-bar,
-[data-shell="mobile"] .shell-mode-chip-bar {
-  top: calc(48px + env(safe-area-inset-top, 0px) + 8px);
-  right: 12px;
-}
-.plan-mode-chip,
-.shell-mode-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  border-radius: 999px;
-  font-size: 13px;
-  line-height: 1.5;
-  user-select: none;
-  white-space: nowrap;
-}
-.plan-mode-chip {
-  padding: 2px 4px 2px 10px;
-  color: var(--chip-plan-fg);
-  background: var(--chip-plan-bg);
-  border: 1px solid var(--chip-plan-border);
-}
-.shell-mode-chip {
-  padding: 2px 10px;
-  color: var(--chip-shell-fg);
-  background: var(--chip-shell-bg);
-  border: 1px solid var(--chip-shell-border);
-}
-.plan-mode-chip-label,
-.shell-mode-chip-label {
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-.plan-mode-chip-remove {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 18px;
-  height: 18px;
-  margin: 0;
-  padding: 0;
-  border: none;
-  border-radius: 4px;
-  background: transparent;
-  color: inherit;
-  font-family: inherit;
-  font-size: 15px;
-  font-weight: 400;
-  line-height: 1;
-  opacity: 0.65;
-  cursor: pointer;
-}
-.plan-mode-chip-remove:hover,
-.plan-mode-chip-remove:focus-visible {
-  opacity: 1;
-  background: color-mix(in srgb, var(--chip-plan-fg) 22%, transparent);
-  outline: none;
-}
-
 /* 用户上滑阅读历史时显示，点击恢复贴底 */
 .chat-jump-bottom {
   position: absolute;
   right: 20px;
   bottom: calc(var(--chat-composer-stack-height, 160px) + 16px);
-  z-index: 12;
+  z-index: 101;
   display: inline-flex;
   align-items: center;
   justify-content: center;

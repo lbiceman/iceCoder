@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * ChatPage 的 WS 流式事件处理（从 chat-page.js 拆分，2026-08-11）。
  * 职责：stream / reasoning_stream / stream_end / response / step / status / error / tool_output，
@@ -35,10 +34,7 @@ export const ChatWsStreamHandlers = (() => {
         set('isStreaming', true);
         UI.setStreamingState(true);
       }
-      const pet = ctx.getSessionPet();
-      if (pet) {
-        pet.setState(Pet.isToolUseActive && Pet.isToolUseActive() ? 'tool_calling' : 'running');
-      }
+      Pet?.applyHarnessStepToPet?.({type:'reasoning_stream_delta'},true,WS.isProcessing());
       UI.appendReasoningStreamChunk(data.delta || '');
       ctx.syncWelcomeState();
     }
@@ -51,19 +47,14 @@ export const ChatWsStreamHandlers = (() => {
         set('isStreaming', true);
         UI.setStreamingState(true);
       }
-      // 多轮工具任务期间 stream_delta 多为中间推理，进 Thinking 块；已调工具则保持扳手
+      Pet?.applyHarnessStepToPet?.({type:'stream_delta'},true,WS.isProcessing());
+      // 多轮工具任务期间 stream_delta 多为中间推理，进 Thinking 块。
       if (WS.isProcessing()) {
-        const pet = ctx.getSessionPet();
-        if (pet) {
-          pet.setState(Pet.isToolUseActive && Pet.isToolUseActive() ? 'tool_calling' : 'running');
-        }
         UI.appendReasoningStreamChunk(data.delta || '');
         ctx.syncWelcomeState();
         return;
       }
       set('visibleStreamChunksReceived', true);
-      const petRead = ctx.getSessionPet();
-      if (petRead) petRead.setState('streaming');
       UI.appendStreamChunk(data.delta, Session.getMessages(), Session.stripStatusTag);
       ctx.syncWelcomeState();
     }
@@ -105,16 +96,15 @@ export const ChatWsStreamHandlers = (() => {
       Session.appendMessage(msg);
       const pending = ctx.getPendingTurnTokenUsage();
       if (pending) {
-        if (pending.messageId && !msg.id) {
-          msg.id = pending.messageId;
+        if (pending.messageId && !('id' in msg && msg.id)) {
+          Object.assign(msg, { id: pending.messageId });
         }
-        msg.turnTokenUsage = pending.usage || pending;
-        if (pending.usedModel) msg.usedModel = pending.usedModel;
+        Object.assign(msg, { turnTokenUsage: pending.usage || pending, ...(pending.usedModel ? { usedModel: pending.usedModel } : {}) });
         ctx.setPendingTurnTokenUsage(null);
       }
       Session.flushToolBatchLocal();
       UI.appendMessageEl(msg, Session.stripStatusTag);
-      if ((msg.turnTokenUsage || msg.usedModel) && UI.updateMessageTokenUsage) {
+      if (pending && UI.updateMessageTokenUsage) {
         UI.updateMessageTokenUsage(msg);
       }
       Session.saveMessages();
@@ -141,6 +131,7 @@ export const ChatWsStreamHandlers = (() => {
           iteration: step && step.iteration,
           stopReason: step && step.stopReason,
           completionStatus: step && step.completionStatus,
+          completionReason: step && step.completionReason,
           ts: Date.now(),
         });
       } catch (_e) { /* observer must not affect chat */ }
@@ -339,10 +330,7 @@ export const ChatWsStreamHandlers = (() => {
           ctx.refreshChatHistoryAfterTurn('force');
         }
       } else if (!get('userStopped')) {
-        const pet = ctx.getSessionPet();
-        if (pet) {
-          pet.setState(Pet.isToolUseActive && Pet.isToolUseActive() ? 'tool_calling' : 'running');
-        }
+        Pet?.applyHarnessState?.('running');
       }
       ctx.syncSendButtonWithWorkload();
     }
@@ -357,6 +345,7 @@ export const ChatWsStreamHandlers = (() => {
       UI.appendMessageEl(msg, Session.stripStatusTag);
       Session.saveMessages();
       Pet.removeThinking(get('isStreaming'), WS.isProcessing());
+      Pet?.showError?.(data.message);
       set('isStreaming', false);
       UI.setStreamingState(false);
       scheduleRefreshAfterTurn();
@@ -400,6 +389,7 @@ export const ChatWsStreamHandlers = (() => {
       if (isForeignSessionEvent(data)) return;
       if (get('userStopped')) return;
       UI.discardIncompleteStream(Session.getMessages());
+      Pet?.applyHarnessStepToPet?.({type:'stream_retry_discard'},false,WS.isProcessing());
       set('streamChunksReceived', false);
       set('visibleStreamChunksReceived', false);
       set('streamFinalized', false);

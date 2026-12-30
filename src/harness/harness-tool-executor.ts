@@ -1,6 +1,10 @@
+import { withSandboxGrant } from '../tools/sandbox/policy.js';
+import { allowedMcpChoices } from '../mcp/tool-catalog.js';
+import { planSandboxAccess } from './sandbox-access.js';
+import { awaitApproval } from './run-deadline.js';
 import type { UnifiedMessage, ToolCall, ToolDefinition } from '../llm/types.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
-import { getToolMetadata } from '../tools/tool-metadata.js';
+import { getToolMetadata, isReusableLocalRead } from '../tools/tool-metadata.js';
 import { estimateStringTokens, resolveCompactionUsage } from '../llm/token-estimator.js';
 import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import {
@@ -80,10 +84,11 @@ export interface ToolExecutorDeps {
   permissionRules: ToolPermissionRule[];
   /** 为 true 时跳过 confirm / onConfirm；显式 deny 规则仍生效 */
   skipPermissionChecks?: boolean;
-  onConfirm?: (toolName: string, args: Record<string, any>) => Promise<boolean>;
-  /** Shell 黑名单或工作区外写入确认。skipPermissionChecks 为 true 时不会调用。 */
+  onConfirm?: (toolName: string, args: Record<string, any>, signal?: AbortSignal) => Promise<boolean>;
+  /** 破坏性命令或工作区外写入确认。skipPermissionChecks 为 true 时不会调用。 */
   onShellMandatoryConfirm?: (
     request: import('./harness-permission-runtime.js').ShellMandatoryConfirmRequest,
+    signal?: AbortSignal,
   ) => Promise<boolean>;
   shellCollabActive?: boolean;
   workspaceRoot: string;
@@ -201,6 +206,7 @@ function emitHarnessPolicyBlock(
 }
 
 export interface ExecuteToolCallsStreamingArgs {
+  editCheckpoint?: { pending: boolean; commands: string };
   toolCalls: ToolCall[];
   messages: UnifiedMessage[];
   logger: HarnessLogger;
@@ -217,6 +223,9 @@ export interface ExecuteToolCallsStreamingArgs {
 }
 
 export interface ToolExecutionStats {
+  /** Transient execution facts. Never infer structured results from a clipped message. */
+  resultsById?: ReadonlyMap<string, import('../tools/types.js').ToolResult>;
+  commandResults: Map<string, NonNullable<ReturnType<typeof classifyRunCommandResult>>>;
   /** 真实执行失败（用于熔断 / 重复失败统计） */
   failedCount: number;
   totalCount: number;
@@ -225,7 +234,7 @@ export interface ToolExecutionStats {
   policyBlockedSignatures: string[];
   /** 通过执行前后工作区清单确认产生修改的 run_command 调用。 */
   workspaceMutatedRunCommandIds: string[];
-  /** mutating run_command 的执行前 TaskState mutation version。 */
+  /** 每条实际执行的命令对应的工作区版本，不含本命令及后续工具的写入。 */
   workspaceMutationVersionBeforeRunCommand: Record<string, number>;
 }
 
@@ -304,14 +313,16 @@ export async function executeToolCallsStreaming(
   const directFailedSignatures: string[] = [];
   const policyBlockedSignatures: string[] = [];
   const workspaceMutatedRunCommandIds = new Set<string>();
-  const workspaceMutationVersionBeforeRunCommand: Record<string, number> = {};
+  const workspaceMutationVersionBeforeRunCommand: Record<string, number> = Object.create(null);
+  const commandResults: ToolExecutionStats['commandResults'] = new Map();
+  let needsCheck = args.editCheckpoint?.pending;
   const commandInventoryScope = commandInventoryScopeFor(deps, taskState);
   const checkpointSessionId = deps.checkpointOwner?.sessionId ?? deps.sessionId;
   const checkpointSessionDir = deps.checkpointOwner?.sessionDir ?? deps.sessionDir;
   const harnessOwnedDirs = [deps.sessionDir, checkpointSessionDir]
     .filter((dir): dir is string => typeof dir === 'string' && dir.length > 0);
-  const currentToolNames = currentTools
-    ? new Set(currentTools.map(tool => tool.name))
+  const offered = currentTools
+    ? new Map(currentTools.map(tool => [tool.name, tool]))
     : undefined;
 
   await waitForIntentCheckpointCapture(checkpointSessionId);
@@ -327,14 +338,16 @@ export async function executeToolCallsStreaming(
 
     // LLM 输出、checkpoint salvage 或外部恢复数据都不得调用本轮未暴露的工具。
     // 此校验必须位于底层 ToolExecutor 之前。
-    if (currentToolNames && !currentToolNames.has(tc.name)) {
+    const definition = offered?.get(tc.name);
+    if (offered && (!definition || !allowedMcpChoices(definition, tc.arguments))) {
       emitHarnessPolicyBlock({
         deps,
         tc,
         iteration,
-        baseMessage: `[Harness / Tool Policy] Tool "${tc.name}" is not available in this turn.`,
-        errorLabel: 'Tool not available in current turn',
-        policyReason: 'tool_not_available_this_turn',
+        baseMessage: definition ? '[Harness / Tool Policy] Choose an operation permitted by the current tool schema.'
+          : `[Harness / Tool Policy] Tool "${tc.name}" is not available in this turn.`,
+        errorLabel: definition ? 'Operation outside allowed choices' : 'Tool not available in current turn',
+        policyReason: definition ? 'mcp_operation_not_allowed' : 'tool_not_available_this_turn',
         messages,
         onStep,
         logger,
@@ -362,6 +375,21 @@ export async function executeToolCallsStreaming(
         taskState,
         repoContext,
         policyBlockedSignatures,
+      });
+      directTotalCount++;
+      submittedIds.add(tc.id);
+      continue;
+    }
+
+    // A one-call exception is independent of ordinary permission preferences.
+    let access: ReturnType<typeof planSandboxAccess>;
+    try {
+      access = planSandboxAccess(tc, deps.workspaceRoot, harnessAbortSignal);
+    } catch (err) {
+      emitHarnessPolicyBlock({
+        deps, tc, iteration, baseMessage: '[Sandbox] '+(err as Error).message,
+        errorLabel: 'Sandbox access denied', policyReason: 'sandbox_access_denied',
+        messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,
       });
       directTotalCount++;
       submittedIds.add(tc.id);
@@ -403,7 +431,8 @@ export async function executeToolCallsStreaming(
           continue;
         }
 
-        if (mandatory.required && mandatory.request) {
+        if (mandatory.required && mandatory.request &&
+            !(access?.request.mode === 'command' && mandatory.request.risk.category === OUTSIDE_WORKSPACE_WRITE_CATEGORY)) {
           const req = mandatory.request;
           const denialKey = shellMandatoryConfirmKey(req);
           const commandNotExecutedHint = isShellCollabCommandTool(tc.name)
@@ -459,7 +488,9 @@ export async function executeToolCallsStreaming(
             toolName: confirmToolName,
             toolArgs: observableToolArgs(tc),
           });
-          const allowed = await deps.onShellMandatoryConfirm(req);
+          const confirm = deps.onShellMandatoryConfirm;
+          const allowed = await awaitApproval(harnessAbortSignal, () =>
+            harnessAbortSignal ? confirm(req, harnessAbortSignal) : confirm(req));
           if (!allowed) {
             shellMandatoryConfirmDenials?.add(denialKey);
             emitHarnessPolicyBlock({
@@ -490,7 +521,8 @@ export async function executeToolCallsStreaming(
     // Shell 命令工具（shell_exec 等）未命中 mandatory 时不进入普通 permission。
     // skipPermissionChecks 跳过 confirm，包括 Shell 协作里的文件工具确认。显式 deny 仍生效。
     const runPermissionChecks = !isShellCommandTool;
-    const runConfirmChecks = !deps.skipPermissionChecks;
+    const capture = tc.name === 'browser' && tc.arguments.action === 'screenshot';
+    const runConfirmChecks = capture || !deps.skipPermissionChecks;
     if (runPermissionChecks) {
       const permission = resolveToolPermission(tc, deps.permissionRules);
       if (permission.permission === 'deny') {
@@ -513,6 +545,8 @@ export async function executeToolCallsStreaming(
         continue;
       }
 
+      // Sending pixels to a vision provider always needs an interactive decision.
+      if (capture) permission.permission = 'confirm';
       if (runConfirmChecks && permission.permission === 'confirm' && !deps.onConfirm) {
         emitHarnessPolicyBlock({
           deps,
@@ -541,7 +575,9 @@ export async function executeToolCallsStreaming(
       ) {
         const confirmToolName = formatConfirmToolName(tc);
         onStep?.({ type: 'tool_confirm', iteration, toolName: confirmToolName, toolArgs: observableToolArgs(tc) });
-        const allowed = await deps.onConfirm(confirmToolName, tc.arguments);
+        const confirm = deps.onConfirm;
+        const allowed = await awaitApproval(harnessAbortSignal, () =>
+          harnessAbortSignal ? confirm(confirmToolName, tc.arguments, harnessAbortSignal) : confirm(confirmToolName, tc.arguments));
         if (!allowed) {
           emitHarnessPolicyBlock({
             deps,
@@ -565,8 +601,39 @@ export async function executeToolCallsStreaming(
       }
     }
 
+    try {
+      if (access) {
+        const confirm = deps.onConfirm;
+        const request = access.request;
+        const approved = confirm && await awaitApproval(harnessAbortSignal, () =>
+          confirm('sandbox_access', request, harnessAbortSignal));
+        if (!approved || harnessAbortSignal?.aborted) throw Error('跨目录操作未获授权，未执行。');
+      }
+    } catch (err) {
+      emitHarnessPolicyBlock({
+        deps, tc, iteration, baseMessage: '[Sandbox] '+(err as Error).message,
+        errorLabel: 'Sandbox access denied', policyReason: 'sandbox_access_denied',
+        messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,
+      });
+      directTotalCount++;
+      submittedIds.add(tc.id);
+      continue;
+    }
+
+    if (needsCheck && isIntentCheckpointWriteTool(tc.name)) {
+      emitHarnessPolicyBlock({
+        deps, tc, iteration, messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,
+        baseMessage: 'The user requested a check between edits. Inspect the result before editing again. Required checks: ' +
+          args.editCheckpoint?.commands,
+        errorLabel: 'Intermediate verification required', policyReason: 'incremental_verification',
+      });
+      directTotalCount++;
+      submittedIds.add(tc.id);
+      continue;
+    }
     // Harness preflight：工作区边界 / dist 读取 / missing file / shell sandbox
     const preflight = checkToolPreflight({
+      sandboxGrant: access?.grant,
       toolName: tc.name,
       args: tc.arguments,
       completionFacts,
@@ -634,7 +701,8 @@ export async function executeToolCallsStreaming(
       toolName: tc.name,
       content: toolExecutionUserHint(tc.name),
     });
-    streamingExecutor.submit(tc);
+    withSandboxGrant(access?.grant, () => streamingExecutor.submit(tc));
+    if (args.editCheckpoint && isIntentCheckpointWriteTool(tc.name)) needsCheck = true;
     submittedIds.add(tc.id);
   }
 
@@ -698,6 +766,12 @@ export async function executeToolCallsStreaming(
     const runClassification = tc.name === 'run_command'
       ? classifyRunCommandResult(tc.arguments, output, result.success)
       : null;
+    if (runClassification) {
+      // Bind evidence to the version at this result, before accounting for
+      // the command's own writes or any later writes in the same batch.
+      commandResults.set(tc.id, runClassification);
+      if (taskState) workspaceMutationVersionBeforeRunCommand[tc.id] = taskState.snapshot().workspaceMutationVersion;
+    }
     const taskId = tc.name === 'run_command'
       ? extractRunCommandTaskId(tc.arguments, output)
       : null;
@@ -739,7 +813,7 @@ export async function executeToolCallsStreaming(
       deps.agentScope?.onCommandWorkspaceChange?.(tc, commandInventoryDiff);
       const mutationVersionBefore = taskState?.snapshot().workspaceMutationVersion;
       const touchedPaths = [
-        ...fullDiff.created,
+        ...commandInventoryDiff.created,
         ...fullDiff.changed,
         ...fullDiff.deleted,
       ].filter(touched =>
@@ -748,6 +822,8 @@ export async function executeToolCallsStreaming(
       if (commandInventoryDiff.incomplete) {
         touchedPaths.push('[workspace-inventory-incomplete]');
       }
+      // Bulk output still invalidates receipts, without retaining thousands of generated files.
+      if (commandInventoryDiff.bulkCreatedSkipped) touchedPaths.push('[bulk-output]');
       taskState?.recordCommandWorkspaceMutation(touchedPaths);
       if (tc.name === 'run_command' && touchedPaths.length > 0) {
         workspaceMutatedRunCommandIds.add(tc.id);
@@ -776,7 +852,7 @@ export async function executeToolCallsStreaming(
         // 命令里写明的删除/改写路径已由 collectSessionTouchedPaths 覆盖。
       }
       if (touchedPaths.length) {
-        await touchSessionTouchedPaths(checkpointSessionDir, checkpointSessionId, touchedPaths).catch((err) => {
+        await touchSessionTouchedPaths(checkpointSessionDir, checkpointSessionId, touchedPaths, deps.workspaceRoot).catch((err) => {
           console.debug(
             '[harness] touch session paths failed:',
             err instanceof Error ? err.message : err,
@@ -887,7 +963,12 @@ export async function executeToolCallsStreaming(
       });
     }
 
-    const keepMeta = meta.strategy !== 'full' || tc.name === 'read_file' || Boolean(meta.spillPath);
+    if (tc.name === 'remember_project') {
+      meta.memoryWriteSucceeded = result.success && Boolean(result.receipt?.target);
+    }
+    meta.success = result.success;
+    const keepMeta = !result.success || meta.strategy !== 'full' || tc.name === 'read_file' || Boolean(meta.spillPath)
+      || meta.memoryWriteSucceeded !== undefined || isReusableLocalRead(tc.name,meta.originalChars);
     // 落盘失败时不能只留裁剪版：content 保存原文，注入视图写进封存字段。
     messages.push(spillFailed && shaped.view !== output
       ? {
@@ -927,9 +1008,11 @@ export async function executeToolCallsStreaming(
   return {
     failedCount,
     totalCount: results.length + directTotalCount,
+    resultsById: new Map(results.map(({ toolCall, result }) => [toolCall.id, result])),
     failedSignatures,
     policyBlockedSignatures,
     workspaceMutatedRunCommandIds: [...workspaceMutatedRunCommandIds],
+    commandResults,
     workspaceMutationVersionBeforeRunCommand,
   };
 }

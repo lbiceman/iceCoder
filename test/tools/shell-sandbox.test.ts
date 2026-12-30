@@ -1,66 +1,36 @@
-import { describe, expect, it, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-
-import {
-  analyzeShellSandbox,
-  DEFAULT_SHELL_BLACKLIST_PATTERNS,
-  resetShellBlacklistCache,
-  resolveShellBlacklistPatterns,
-  validateShellBlacklistPatterns,
-} from '../../src/tools/shell-sandbox.js';
+import { describe, expect, it } from 'vitest';
+import { analyzeShellSandbox } from '../../src/tools/shell-sandbox.js';
+import { classifyShellCollabCommandRisk } from '../../src/tools/shell-collab-command-risk.js';
 
 describe('shell-sandbox', () => {
-  let configPath: string;
-
-  beforeEach(() => {
-    resetShellBlacklistCache();
-    const dir = mkdtempSync(join(tmpdir(), 'ice-sandbox-'));
-    configPath = join(dir, 'config.json');
-    writeFileSync(configPath, JSON.stringify({ providers: [] }, null, 2), 'utf-8');
-  });
-
-  afterEach(() => {
-    resetShellBlacklistCache();
-  });
-
   it('blocks host-kill patterns', () => {
-    const result = analyzeShellSandbox('taskkill /F /IM node.exe', { configPath });
+    const result = analyzeShellSandbox('taskkill /F /IM node.exe');
     expect(result.blocked).toBe(true);
     expect(result.reason).toBe('host_kill');
   });
 
   it('allows taskkill by PID', () => {
-    const result = analyzeShellSandbox('taskkill /F /PID 12345', { configPath });
+    const result = analyzeShellSandbox('taskkill /F /PID 12345');
     expect(result.blocked).toBe(false);
   });
 
-  it('blocks rm -rf via default blacklist', () => {
-    const result = analyzeShellSandbox('rm -rf /tmp/foo', { configPath });
-    expect(result.blocked).toBe(true);
-    expect(result.reason).toBe('blacklist');
+  it('leaves ordinary destructive commands to the confirmation layer', () => {
+    expect(classifyShellCollabCommandRisk('rm -rf /tmp/foo')?.risk).toBe('mandatory_confirm');
   });
 
-  it('can defer configurable matches to shellMandatoryConfirm while retaining hard block', () => {
+  it('can defer risk prompts to shellMandatoryConfirm while retaining hard block', () => {
     expect(
-      analyzeShellSandbox('rm -rf /tmp/foo', { configPath, includeBlacklist: false }).blocked,
+      analyzeShellSandbox('rm -rf /tmp/foo').blocked,
     ).toBe(false);
     expect(
-      analyzeShellSandbox('rm -rf /', { configPath, includeBlacklist: false }).reason,
+      analyzeShellSandbox('rm -rf /').reason,
     ).toBe('hard_block');
   });
 
-  it('hard-blocks catastrophic commands even when shellBlacklist is disabled', () => {
-    writeFileSync(
-      configPath,
-      JSON.stringify({ providers: [], shellBlacklist: [] }, null, 2),
-      'utf-8',
-    );
-    resetShellBlacklistCache();
+  it('hard-blocks catastrophic commands independently', () => {
 
     for (const command of ['rm -rf /', 'sudo rm -fr -- /*', 'format C: /q']) {
-      const result = analyzeShellSandbox(command, { configPath });
+      const result = analyzeShellSandbox(command);
       expect(result.blocked, command).toBe(true);
       expect(result.reason, command).toBe('hard_block');
     }
@@ -77,10 +47,7 @@ describe('shell-sandbox', () => {
     ];
 
     for (const command of commands) {
-      const result = analyzeShellSandbox(command, {
-        configPath,
-        includeBlacklist: false,
-      });
+      const result = analyzeShellSandbox(command);
       expect(result.blocked, command).toBe(true);
       expect(result.reason, command).toBe('hard_block');
     }
@@ -88,65 +55,41 @@ describe('shell-sandbox', () => {
 
   it('does not treat quoted command text as an executable subcommand', () => {
     expect(
-      analyzeShellSandbox('echo "rm -rf /"', { configPath, includeBlacklist: false }).blocked,
+      analyzeShellSandbox('echo "rm -rf /"').blocked,
     ).toBe(false);
   });
 
   it('allows ordinary rm', () => {
-    const result = analyzeShellSandbox('rm dist/output.txt', { configPath });
+    const result = analyzeShellSandbox('rm dist/output.txt');
     expect(result.blocked).toBe(false);
   });
 
-  it('uses custom shellBlacklist from config', () => {
-    writeFileSync(
-      configPath,
-      JSON.stringify({ providers: [], shellBlacklist: ['curl\\s+'] }, null, 2),
-      'utf-8',
-    );
-    resetShellBlacklistCache();
-    expect(analyzeShellSandbox('curl https://example.com', { configPath }).blocked).toBe(true);
-    expect(analyzeShellSandbox('echo ok', { configPath }).blocked).toBe(false);
+  it('does not interpret user-defined command lists', () => {
+    expect(classifyShellCollabCommandRisk('curl https://example.com')).toBeNull();
+    expect(analyzeShellSandbox('echo ok').blocked).toBe(false);
   });
 
-  it('empty shellBlacklist disables blacklist only', () => {
-    writeFileSync(
-      configPath,
-      JSON.stringify({ providers: [], shellBlacklist: [] }, null, 2),
-      'utf-8',
-    );
-    resetShellBlacklistCache();
-    expect(analyzeShellSandbox('rm -rf /tmp/foo', { configPath }).blocked).toBe(false);
-    expect(analyzeShellSandbox('taskkill /F /IM node.exe', { configPath }).blocked).toBe(true);
+  it('keeps host protection independent of risk prompts', () => {
+    expect(analyzeShellSandbox('rm -rf /tmp/foo').blocked).toBe(false);
+    expect(analyzeShellSandbox('taskkill /F /IM node.exe').blocked).toBe(true);
   });
 
-  it('blocks destructive shapes beyond rm -rf', () => {
+  it('flags destructive shapes beyond rm -rf', () => {
     for (const command of [
       'find / -delete',
       'shred -u secret.txt',
       'truncate -s 0 app.log',
       'cat img > /dev/sda',
     ]) {
-      const result = analyzeShellSandbox(command, { configPath });
-      expect(result.blocked, command).toBe(true);
-      expect(result.reason, command).toBe('blacklist');
+      expect(classifyShellCollabCommandRisk(command)?.risk, command).toBe('mandatory_confirm');
     }
   });
 
-  it('allows --force-with-lease while blocking force push', () => {
+  it('allows --force-with-lease while confirming force push', () => {
     expect(
-      analyzeShellSandbox('git push --force-with-lease origin main', { configPath }).blocked,
+      !!classifyShellCollabCommandRisk('git push --force-with-lease origin main'),
     ).toBe(false);
-    expect(analyzeShellSandbox('git push -f origin main', { configPath }).blocked).toBe(true);
-    expect(analyzeShellSandbox('git push --force origin main', { configPath }).blocked).toBe(true);
-  });
-
-  it('resolveShellBlacklistPatterns falls back to defaults', () => {
-    expect(resolveShellBlacklistPatterns(undefined)).toEqual(DEFAULT_SHELL_BLACKLIST_PATTERNS);
-    expect(resolveShellBlacklistPatterns([])).toEqual([]);
-  });
-
-  it('validateShellBlacklistPatterns rejects invalid regex', () => {
-    expect(validateShellBlacklistPatterns(['rm\\s+-rf'])).toBeNull();
-    expect(validateShellBlacklistPatterns(['('])).toMatch(/无效的正则表达式/);
+    expect(!!classifyShellCollabCommandRisk('git push -f origin main')).toBe(true);
+    expect(!!classifyShellCollabCommandRisk('git push --force origin main')).toBe(true);
   });
 });

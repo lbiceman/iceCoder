@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * ChatPage 的 WS 后台任务 + 协作事件处理（从 chat-page.js 拆分，2026-08-11）。

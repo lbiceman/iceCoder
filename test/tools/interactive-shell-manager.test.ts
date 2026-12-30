@@ -50,6 +50,11 @@ vi.mock('node-pty', () => ({
   spawn: ptySpawnMock,
 }));
 
+// Never pass synthetic PTY ids to the host process manager on Windows.
+vi.mock('../../src/tools/shell-process-kill.js', () => ({
+  killWindowsProcessTree: (_pid: number, release?: () => void) => release?.(),
+}));
+
 import {
   InteractiveShellManager,
   getInteractiveShellManagerFor,

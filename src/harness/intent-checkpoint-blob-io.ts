@@ -11,7 +11,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 
-import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
+import { writeSessionFileAtomic } from '../runtime/data-write.js';
 
 const brotliCompress = promisify(zlib.brotliCompress);
 const brotliDecompress = promisify(zlib.brotliDecompress);
@@ -114,7 +114,7 @@ export async function recompressIntentBlobFile(dir: string, hash: string): Promi
   if (hashIntentBlobContent(content) !== hash) return 0;
   const encoded = await encodeIntentBlobFile(content);
   if (encoded.length >= data.length) return 0;
-  await writeFileAtomic(file, encoded);
+  await writeSessionFileAtomic(file, encoded);
   return data.length - encoded.length;
 }
 
@@ -140,7 +140,7 @@ export class IntentBlobStore {
     const inFlight = this.pending.get(hash);
     if (inFlight) return inFlight;
     const write = (async () => {
-      await writeFileAtomic(path.join(this.dir, hash), await encodeIntentBlobFile(content));
+      await writeSessionFileAtomic(path.join(this.dir, hash), await encodeIntentBlobFile(content));
       existing.add(hash);
       return hash;
     })();

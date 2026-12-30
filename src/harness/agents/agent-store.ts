@@ -9,8 +9,8 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../../runtime/data-write.js';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
 
 import type { UnifiedMessage } from '../../llm/types.js';
 import type {
@@ -31,7 +31,32 @@ export interface AgentMetaRecord extends AgentView {
   commandRecords?: AgentCommandRecord[];
   leaseRejectRecords?: AgentLeaseReject[];
   commandConflicts?: AgentCommandConflict[];
+  workspaceRoot?: string;
+  ownerPid?: number;
+  pendingOutput?: string;
+  undelivered?: import('./team-board.js').TeamNote[];
+  resumedFrom?: string;
   updatedAt: number;
+}
+
+/** Bound each field before encoding. A long report or path must not cut
+ * off later conflicts or leave the successor with a partial JSON record. */
+export function agentHandoff(prior: AgentMetaRecord, goal:string) {
+  const excerpt = (text:string, max:number) => typeof text !== 'string' ? '' :
+    text.length <= max ? text : text.slice(0, max/2) + ' … ' + text.slice(-max/2);
+  const changed = Array.isArray(prior.filesChanged) ? prior.filesChanged : [];
+  const unread = Array.isArray(prior.undelivered) ? prior.undelivered : [];
+  const conflicts = Array.isArray(prior.worktreeConflicts) ? prior.worktreeConflicts : [];
+  return JSON.stringify({
+    agent:prior.agentId, status:prior.status,
+    previousGoal:prior.prompt && prior.prompt !== goal ? excerpt(prior.prompt,1200) : undefined,
+    report:excerpt(prior.report || prior.reportPreview || '',2000),
+    retainedWorktree:prior.worktreeRoot,
+    conflicts:conflicts.slice(0,8).map(p=>excerpt(p,180)),
+    unread:unread.slice(0,4).map(m=>({from:excerpt(m?.from,64),text:excerpt(m?.text,360)})),
+    files:changed.slice(0,16).map(f=>excerpt(f?.path,160)),
+    omitted:{files:Math.max(0,changed.length-16),messages:Math.max(0,unread.length-4),conflicts:Math.max(0,conflicts.length-8)},
+  });
 }
 
 export function agentsDirFor(sessionsDir: string, parentSessionId: string): string {
@@ -61,9 +86,7 @@ function messagesPath(sessionsDir: string, parentSessionId: string, agentId: str
 
 async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${randomUUID()}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(value), 'utf-8');
-  await fs.rename(tmp, file);
+  await writeFileAtomic(file, JSON.stringify(value));
 }
 
 async function readJson<T>(file: string): Promise<T | null> {
@@ -119,10 +142,13 @@ export async function listAgentMetas(
   const dir = agentsDirFor(sessionsDir, parentSessionId);
   const names = await fs.readdir(dir).catch((): string[] => []);
   const out: AgentMetaRecord[] = [];
-  for (const name of names) {
-    if (!name.endsWith('.meta.json')) continue;
-    const meta = await readJson<AgentMetaRecord>(path.join(dir, name));
-    if (meta?.agentId) out.push(meta);
+  const records = names.filter(name => name.endsWith('.meta.json'));
+  for (let offset = 0; offset < records.length; offset += 16) {
+    await Promise.all(records.slice(offset, offset + 16).map(async name => {
+      const meta = await readJson<AgentMetaRecord>(path.join(dir, name));
+      if (meta?.parentSessionId === parentSessionId && typeof meta.agentId === 'string' && isValidAgentId(meta.agentId)
+          && name === `${meta.agentId}.meta.json`) out.push(meta);
+    }));
   }
   return out.sort((a, b) => (a.startedAt ?? 0) - (b.startedAt ?? 0));
 }
@@ -173,10 +199,25 @@ export function toAgentView(meta: AgentMetaRecord): AgentView {
     leaseRejects: meta.leaseRejects ?? 0,
     ...(meta.currentActivity ? { currentActivity: meta.currentActivity } : {}),
     ...(meta.reportPreview ? { reportPreview: meta.reportPreview } : {}),
+    ...(meta.unverified || meta.statusReason === 'completed_unverified' ? {unverified:true} : {}),
     ...(meta.error ? { error: meta.error } : {}),
     ...(meta.interrupted ? { interrupted: true } : {}),
     ...(meta.background ? { background: true } : {}),
+    ...(meta.worktreeState ? { worktreeState: meta.worktreeState } : {}),
+    ...(meta.worktreeRoot ? { worktreeRoot: meta.worktreeRoot } : {}),
+    ...(meta.worktreeConflicts?.length ? { worktreeConflicts:meta.worktreeConflicts } : {}),
   };
+}
+
+export function agentOwnerExited(meta: AgentMetaRecord): boolean {
+  const pid = meta.ownerPid;
+  if (!pid || pid <= 0 || !Number.isSafeInteger(pid)) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ESRCH';
+  }
 }
 
 /** 磁盘上仍为 queued/running、但当前进程并未在跑的记录：进程在子 Agent 运行中退出。 */
@@ -186,7 +227,7 @@ export function normalizeInterruptedAgentMeta(
 ): AgentMetaRecord {
   if (
     (meta.status === 'running' || meta.status === 'queued')
-    && !meta.background
+    && (!meta.background || agentOwnerExited(meta))
     && !isLive(meta.agentId)
   ) {
     return { ...meta, status: 'cancelled', interrupted: true };

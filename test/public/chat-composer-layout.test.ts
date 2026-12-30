@@ -59,7 +59,7 @@ describe('聊天输入区与欢迎页布局审计', () => {
     expect(CHAT_UI_SOURCE).toContain('ice:composer-layout');
     expect(CHAT_UI_SOURCE).toContain("elInput.style.overflowY = 'auto'");
     expect(CHAT_UI_SOURCE).not.toContain("elInput.style.height = '0px'");
-    expect(readPublic('js/session-pet.js')).toContain('ice:composer-layout');
+    expect(readPublic('js/views/pet-position.js')).toContain('ice:composer-layout');
   });
 
   it('ETL 面板使用统一滚动容器且目标摘要可截断', () => {

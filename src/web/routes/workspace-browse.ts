@@ -7,6 +7,8 @@
 import { Router, type Request, type Response } from 'express';
 import path from 'node:path';
 import { listWorkspaceDirectory, searchWorkspaceFiles } from '../workspace-browse.js';
+import { assertWorkspacePath, isLocalWorkbenchRequest, readWorkspaceImage, readWorkspaceText } from '../workspace-access.js';
+import { inspectCode } from '../../tools/builtin/code-intelligence.js';
 import { resolveEffectiveWorkspaceRoot } from '../../harness/session-workspace-store.js';
 import { rejectUnsafeSessionId } from '../session-id-guard.js';
 import '../../cli/paths.js';
@@ -20,6 +22,45 @@ function getSessionsDir(): string {
 
 export function createWorkspaceBrowseRouter(): Router {
   const router = Router();
+
+  router.post(['/text', '/definition', '/relations', '/image'], async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!isLocalWorkbenchRequest(req) || !req.is('application/json') || req.get('X-Ice-Workspace') !== '1') {
+      res.status(403).json({ error: '请在本机窗口查看文件。' });
+      return;
+    }
+    const id = req.body?.sessionId;
+    if (rejectUnsafeSessionId(res, id)) return;
+    try {
+      const { workspaceRoot } = await resolveEffectiveWorkspaceRoot(getSessionsDir(), id, getDefaultWorkDir());
+      if (req.path === '/image') {
+        const { buffer, mime } = await readWorkspaceImage(workspaceRoot, req.body.path);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.type(mime).send(buffer);
+        return;
+      }
+      if (req.path === '/definition' || req.path === '/relations') {
+        const { line, column, path: file } = req.body;
+        const definition = req.path === '/definition';
+        const action = definition ? 'definition' : req.body.action;
+        if (!definition && !['references', 'callers', 'callees'].includes(action)) throw Error('无效的代码查询。');
+        assertWorkspacePath(file);
+        if (![line,column].every(n => Number.isSafeInteger(n) && n >= 1 && n <= 524288)) throw Error('无效的代码位置。');
+        const controller = new AbortController();
+        res.once('close', () => controller.abort());
+        const result = await inspectCode(workspaceRoot, { action, path:file, line, column, limit:definition ? 1 : 50 }, controller.signal);
+        for (const item of result.locations) assertWorkspacePath(item.path);
+        const first = result.locations[0];
+        res.json(definition
+          ? { definition: first ? { path:first.path, line:first.line, column:first.column } : null }
+          : { locations: result.locations, total: result.total });
+        return;
+      }
+      res.json(await readWorkspaceText(workspaceRoot, req.body.path));
+    } catch (error) {
+      res.status(400).json({ error: (error as Error).message });
+    }
+  });
 
   router.get('/browse', async (req: Request, res: Response): Promise<void> => {
     try {

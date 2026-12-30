@@ -28,28 +28,59 @@ function resolveTrayIcon(): Electron.NativeImage {
   return nativeImage.createEmpty();
 }
 
-export function buildTray(
-  mainWindow: BrowserWindow,
-  cb: TrayCallbacks,
-): Tray {
-  const tray = new Tray(resolveTrayIcon());
-  tray.setToolTip('iceCoder');
-
-  const menu = Menu.buildFromTemplate([
+export function createTrayMenu(cb: TrayCallbacks, english: boolean): Menu {
+  return Menu.buildFromTemplate([
     {
-      label: '显示主窗口',
+      id: 'show',
+      label: english ? 'Show iceCoder' : '显示主窗口',
       click: () => cb.showMain(),
     },
     { type: 'separator' },
     {
-      label: '退出',
+      id: 'quit',
+      label: english ? 'Quit' : '退出',
       click: () => cb.quit(),
     },
   ]);
-  tray.setContextMenu(menu);
+}
 
-  tray.on('click', () => cb.showMain());
-  tray.on('double-click', () => cb.showMain());
+export function buildTray(cb: TrayCallbacks) {
+  const icon = resolveTrayIcon();
+  if (icon.isEmpty()) throw new Error('Missing tray icon');
+  const tray = new Tray(icon);
+  let english = false;
+  try {
+    tray.setToolTip('iceCoder');
+    tray.setContextMenu(createTrayMenu(cb, english));
+    tray.on('click', cb.showMain);
+    tray.on('double-click', cb.showMain);
+  } catch (error) {
+    tray.destroy();
+    throw error;
+  }
+  return {
+    tray,
+    setEnglish(next: boolean) {
+      if (next === english || tray.isDestroyed()) return;
+      tray.setContextMenu(createTrayMenu(cb, next));
+      english = next;
+    },
+  };
+}
 
-  return tray;
+export function bindCloseToTray(win: BrowserWindow, quitting: () => boolean, hasTray: () => boolean) {
+  win.on('close', event => {
+    if (quitting()) return;
+    event.preventDefault();
+    // If the system tray could not be created, keep a way back via the taskbar.
+    if (hasTray()) win.hide();
+    else win.minimize();
+  });
+}
+
+export function restoreMainWindow(win: BrowserWindow) {
+  if (win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  if (!win.isVisible()) win.show();
+  win.focus();
 }

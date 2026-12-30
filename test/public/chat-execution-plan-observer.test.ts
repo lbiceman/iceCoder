@@ -4,6 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium, type Browser, type Page } from 'playwright';
 import { classicWindowSource } from './classic-window-source.ts';
+import { createPageRegistry } from '../../src/public/js/views/page-registry';
 
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -23,10 +24,6 @@ const CONFIG_CSS_SOURCE = readFileSync(
   path.join(__dirname, '../../src/public/css/config.css'),
   'utf-8',
 );
-const APP_SOURCE = classicWindowSource(readFileSync(
-  path.join(__dirname, '../../src/public/js/app.ts'),
-  'utf-8',
-));
 
 let browser: Browser;
 const openPages = new Set<Page>();
@@ -127,6 +124,40 @@ function makePlan(stepCount = 1) {
 }
 
 describe('phase 8 — 执行透明层 Observer 红线', () => {
+  it('长会话跳转只渲染选中项和最近记录，键盘展开后保留失败与重试', async () => {
+    const page = await loadPanel();
+    await page.evaluate(() => {
+      const panel = (window as any).ChatExecutionPlan;
+      const chapters = Array.from({ length: 2000 }, (_, i) => ({
+        messageId: 'check-' + i, preview: '工作 ' + i, status: 'done', startTs: 10000 + i,
+        rounds: i ? [] : [{ iteration: 1, status: 'done', tools: ['failed', 'done', 'done'].map((status, j) => ({
+          toolName: 'read_file', preview: 'src/app.ts', toolCallId: 'call-' + j, status,
+        })) }],
+      }));
+      (window as any).EtlChronicle = { assemble: () => ({ chapters }) };
+      (window as any).ChatUI = { scrollToToolCall(id: string) { document.body.dataset.jump = id; } };
+      panel.setVisible(true);
+      panel.hydrateFromStructured([], []);
+      panel.revealChapter('check-0');
+      panel.revealChapter('removed');
+    });
+    const chosen = page.locator('.etl-chapter-node.is-selected');
+    expect(await chosen.getAttribute('data-message-id')).toBe('check-0');
+    expect(await page.locator('.etl-chapter-node').count()).toBe(31);
+    const round = page.locator('.etl-round-node[data-frozen="1"]');
+    const trigger = round.locator('.etl-round-row');
+    expect(await round.locator('.etl-round-action').count()).toBe(0);
+    await trigger.press('Enter');
+    expect(await round.locator('.etl-round-action').count()).toBe(2);
+    expect(await round.locator('.status-done .etl-round-action-name').textContent()).toContain('×2');
+    await round.locator('.etl-round-action.status-failed').press('Space');
+    expect(await page.locator('body').getAttribute('data-jump')).toBe('call-0');
+    await trigger.press('Space');
+    expect(await trigger.getAttribute('aria-expanded')).toBe('false');
+    await trigger.click();
+    expect(await round.locator('.etl-round-action').count()).toBe(2);
+  });
+
   it('主开关关闭时不残留面板 DOM', async () => {
     const page = await loadPanel(false);
     const petHidden = await page.evaluate((plan) => {
@@ -859,9 +890,23 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
     await page.close();
   });
 
-  it('AppRouter 返回已挂载桌面或移动设置页时恢复 ConfigPage 生命周期', () => {
-    expect(APP_SOURCE).toMatch(/activeSettingsPage\.onActivate\(\)/);
-    expect(APP_SOURCE).toMatch(/window\.ConfigPage\.onActivate\(\)/);
+  it.each(['settings','mConfig'])('AppRouter 返回已挂载 %s 时恢复 ConfigPage 生命周期', page => {
+    const calls: string[] = [];
+    const host = {
+      ConfigPage: {
+        render() { calls.push('desktop'); },
+        onActivate() { calls.push('resume'); },
+        onDeactivate() { calls.push('pause'); },
+      },
+      MobileConfigPage: { render() { calls.push('mobile'); } },
+    };
+    const {mount, leave} = createPageRegistry(host as unknown as Window);
+    const root = {} as HTMLElement;
+    mount(page,root);
+    leave(page, page === 'settings' ? 'chat' : 'work');
+    mount(page,root);
+    expect(calls).toEqual(page === 'settings'
+      ? ['desktop','pause','resume'] : ['mobile','pause','mobile','resume']);
   });
 
   it('桌面面板保留公开契约且仅提供最小化按钮', async () => {
@@ -1290,6 +1335,43 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
     await page.close();
   });
 
+  it('下边执行流和本章用分段切换，不同时挤在一页', async () => {
+    const page = await loadPanel();
+    const result = await page.evaluate((plan) => {
+      const panel = (window as any).ChatExecutionPlan;
+      panel.setPlan(plan);
+      const flowPage = document.querySelector('#etl-flow-page');
+      const scenePage = document.querySelector('#etl-chapter-scene');
+      const sceneTab = document.querySelector('#etl-flow-tab-scene') as HTMLButtonElement | null;
+      const flowTab = document.querySelector('#etl-flow-tab-flow') as HTMLButtonElement | null;
+      const before = {
+        flow: flowPage?.classList.contains('is-active') ?? false,
+        scene: scenePage?.classList.contains('is-active') ?? false,
+      };
+      sceneTab?.click();
+      const onScene = {
+        flow: flowPage?.classList.contains('is-active') ?? false,
+        scene: scenePage?.classList.contains('is-active') ?? false,
+      };
+      flowTab?.click();
+      const back = {
+        flow: flowPage?.classList.contains('is-active') ?? false,
+        scene: scenePage?.classList.contains('is-active') ?? false,
+      };
+      sceneTab?.click();
+      const timeline = document.querySelector('#etl-round-timeline');
+      const keptInFlowPage = !!(flowPage && timeline && flowPage.contains(timeline));
+      const sceneOnly = document.querySelector('#etl-panel-flow')?.classList.contains('is-showing-scene') ?? false;
+      return { before, onScene, back, keptInFlowPage, sceneOnly };
+    }, makePlan());
+    expect(result.before).toEqual({ flow: true, scene: false });
+    expect(result.onScene).toEqual({ flow: false, scene: true });
+    expect(result.back).toEqual({ flow: true, scene: false });
+    expect(result.keptInFlowPage).toBe(true);
+    expect(result.sceneOnly).toBe(true);
+    await page.close();
+  });
+
   it('刷新后工作台无 Tab，检查点与执行流同屏', async () => {
     const page = await loadPanel();
     const layout = await page.evaluate((plan) => {
@@ -1642,7 +1724,7 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
     await page.close();
   });
 
-  it('点击变更文件名会请求在文件夹中定位', async () => {
+  it('变更文件名打开工作区，定位按钮单独请求在文件夹中定位', async () => {
     const page = await loadPanel();
     const result = await page.evaluate(async (plan) => {
       const panel = (window as any).ChatExecutionPlan;
@@ -1667,11 +1749,14 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
       panel.setPlan(plan);
       panel.refreshSnapshotTimeline();
       await new Promise((r) => setTimeout(r, 50));
-      const btn = document.querySelector('.etl-snapshot-file-name') as HTMLButtonElement;
+      const file = document.querySelector('.etl-snapshot-file-name') as HTMLButtonElement;
+      const btn = document.querySelector('.etl-snapshot-file-reveal') as HTMLButtonElement;
       btn.click();
       await new Promise((r) => setTimeout(r, 20));
       const openCall = calls.find((c) => c.url.includes('/open-file'));
       return {
+        workspacePath: file.dataset.workspaceFile,
+        workspaceSession: file.dataset.sessionId,
         tag: btn && btn.tagName,
         label: btn && btn.getAttribute('aria-label'),
         openUrl: openCall && openCall.url,
@@ -1681,6 +1766,8 @@ describe('phase 8 — 执行透明层 Observer 红线', () => {
     }, makePlan());
 
     expect(result.tag).toBe('BUTTON');
+    expect(result.workspacePath).toBe('src/foo/bar.ts');
+    expect(result.workspaceSession).toBe('sess-open');
     expect(result.label).toBe('在文件夹中定位 src/foo/bar.ts');
     expect(result.openUrl).toBe('/api/sessions/sess-open/open-file');
     expect(result.method).toBe('POST');

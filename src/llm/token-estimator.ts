@@ -71,6 +71,8 @@ export function estimateMessageTokens(msg: UnifiedMessage): number {
   } else if (Array.isArray(msg.content)) {
     for (const block of msg.content) {
       if (block.text) tokens += estimateStringTokens(block.text);
+      // Provider tiling varies. Count an image allowance, never its base64 transport string.
+      if (block.type === 'image' && block.imageUrl) tokens += 1024;
     }
   }
   if (msg.toolCalls) {
@@ -112,8 +114,9 @@ export function resolveCompactionUsage(input: {
   messages: UnifiedMessage[];
   tools?: ToolDefinition[];
   lastApiPromptTokens?: number;
+  contextTokens?: number;
 }): CompactionUsageSnapshot {
-  const localEstimate = estimateMessagesTokens(input.messages);
+  const localEstimate = estimateMessagesTokens(input.messages) + Math.max(0, input.contextTokens ?? 0);
   const toolsOverhead = estimateToolsTokens(input.tools);
   const apiPrompt = Math.max(0, input.lastApiPromptTokens ?? 0);
   const effectiveUsed = Math.max(localEstimate + toolsOverhead, apiPrompt);

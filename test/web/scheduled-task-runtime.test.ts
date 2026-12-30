@@ -54,6 +54,11 @@ function makeTask(overrides: Partial<ScheduledTask> = {}): ScheduledTask {
 }
 
 describe('buildScheduledTaskInput', () => {
+  it('does not auto-approve legacy tasks and forwards explicit approval', () => {
+    expect(buildScheduledTaskInput(makeTask(), new Set()).autoApprove).toBeUndefined();
+    expect(buildScheduledTaskInput(makeTask({ autoApprove: true }), new Set()).autoApprove).toBe(true);
+  });
+
   it('sends only the prompt when no skills are bound', () => {
     const input = buildScheduledTaskInput(makeTask(), new Set(['a.md']));
     expect(input).toMatchObject({ text: '检查依赖更新', source: 'implicit', scheduledTaskId: 'task-1' });

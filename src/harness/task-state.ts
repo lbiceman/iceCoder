@@ -2,6 +2,7 @@ import type { ToolCall } from '../llm/types.js';
 import type { ToolResult } from '../tools/types.js';
 import {
   classifyChangedFiles,
+  engineeringTestTargetPaths,
   extractDeletedPathsFromCommand,
   deliverableVersionFromMap,
   gateConfirmationPaths,
@@ -29,7 +30,7 @@ export type {
   TaskStateSnapshot,
 } from '../types/runtime-snapshot.js';
 
-const FILE_READ_TOOLS = new Set(['read_file', 'open_file', 'glob', 'grep', 'git', 'file_info']);
+const FILE_READ_TOOLS = new Set(['read_file', 'open_file', 'glob', 'grep', 'code_intelligence', 'review_changes', 'git', 'file_info']);
 const FILE_WRITE_TOOLS = new Set(['write_file', 'edit_file', 'append_file', 'batch_edit_file', 'patch_file']);
 const FS_MUTATING_OPERATIONS = new Set(['create_dir', 'delete', 'move', 'copy']);
 
@@ -39,6 +40,7 @@ export class TaskState {
   private phase: TaskPhase = 'intent';
   private filesRead = new Set<string>();
   private filesChanged = new Set<string>();
+  private verificationPaths = new Set<string>();
   private commandsRun: string[] = [];
   /** 成功落地到工作区的任务级变更版本；与文件交付物确认版本相互独立。 */
   private workspaceMutationVersion = 0;
@@ -74,6 +76,10 @@ export class TaskState {
       const op = String(toolCall.arguments?.operation ?? '');
       if (result.success && FS_MUTATING_OPERATIONS.has(op)) {
         this.bumpWorkspaceMutationVersion();
+        const from = extractPathLikeArg(toolCall.arguments);
+        const to = toolCall.arguments?.target;
+        if (from && (op === 'move' || op === 'delete')) this.noteVerificationPaths([from]);
+        if (typeof to === 'string' && (op === 'move' || op === 'copy')) this.noteVerificationPaths([to]);
       }
       if (op === 'delete' && result.success) {
         const path = extractPathLikeArg(toolCall.arguments);
@@ -121,6 +127,7 @@ export class TaskState {
     if (FILE_READ_TOOLS.has(toolCall.name)) {
       this.phase = this.phase === 'intent' ? 'context' : this.phase;
       if (path) {
+        this.filesRead.delete(path);
         this.filesRead.add(path);
         this.tryConfirmFileDeliverable(toolCall.name, path, result);
       }
@@ -130,6 +137,7 @@ export class TaskState {
       this.phase = 'editing';
       this.bumpWorkspaceMutationVersion();
       if (path) {
+        this.filesChanged.delete(path);
         this.filesChanged.add(path);
         this.bumpFileDeliverableWriteVersion(path);
       }
@@ -142,7 +150,21 @@ export class TaskState {
    */
   recordCommandWorkspaceMutation(paths: readonly string[]): void {
     if (!paths.some(path => typeof path === 'string' && path.trim().length > 0)) return;
+    this.noteVerificationPaths(paths);
     this.bumpWorkspaceMutationVersion();
+  }
+
+  /** A recovered target may have been written before the process recorded the result.
+   * Include it in verification without claiming a successful edit. */
+  noteVerificationPaths(paths: readonly string[]) {
+    for (const file of engineeringTestTargetPaths(paths)) {
+      this.verificationPaths.delete(file);
+      this.verificationPaths.add(file);
+    }
+  }
+
+  verificationTargets(): string[] {
+    return engineeringTestTargetPaths([...new Set([...this.filesChanged, ...this.verificationPaths])]);
   }
 
   deliverableKind(): DeliverableKind {
@@ -207,6 +229,7 @@ export class TaskState {
     if (!matched) return false;
 
     const norm = normalizeDeliverablePath(matched);
+    this.noteVerificationPaths([matched]);
     this.filesChanged.delete(matched);
     this.fileDeliverableWriteVersion.delete(norm);
     this.fileDeliverableConfirmVersion.delete(norm);
@@ -251,6 +274,7 @@ export class TaskState {
       phase: this.phase,
       filesRead: [...this.filesRead],
       filesChanged: [...this.filesChanged],
+      ...(this.verificationPaths.size ? {verificationPaths:[...this.verificationPaths]} : {}),
       commandsRun: [...this.commandsRun],
       workspaceMutationVersion: this.workspaceMutationVersion,
     };
@@ -270,6 +294,8 @@ export class TaskState {
     this.phase = snapshot.phase;
     this.filesRead = new Set(snapshot.filesRead);
     this.filesChanged = new Set(snapshot.filesChanged);
+    this.verificationPaths = new Set(Array.isArray(snapshot.verificationPaths)
+      ? snapshot.verificationPaths.filter(f => typeof f === 'string') : []);
     this.commandsRun = [...snapshot.commandsRun];
     this.workspaceMutationVersion = safeWorkspaceMutationVersion(
       snapshot.workspaceMutationVersion,

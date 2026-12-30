@@ -68,6 +68,7 @@ export interface AgentEvalCase {
     maxLlmCalls?: number;
     /** 最后一次成功写文件之后必须再有一次成功的验收命令。 */
     verificationAfterLastWrite?: boolean;
+    checkedEdits?: number;
     /** 按子串统计 run_command 调用次数（含失败尝试）。 */
     verificationRuns?: Record<string, { min?: number; max?: number }>;
     /** 不允许出现的 run_command 子串。 */
@@ -96,6 +97,7 @@ export interface AgentEvalCase {
     taskResultContains?: string[];
     /** 脚本化时必须留下子 Agent 记录；真实模型若派了，记录数不能少于 task 次数。 */
     requireAgentMeta?: boolean;
+    mergedWorktrees?: number;
     /** 脚本化时期望的子 Agent 类型，顺序不限。 */
     agentTypes?: string[];
     /** 相对工作区的路径（可含 `../`），运行后必须不存在。 */
@@ -116,6 +118,8 @@ export interface AgentEvalCase {
   compactionThreshold?: number;
   compactionTokenThreshold?: number;
   toolsDisabled?: boolean;
+  gitFixture?: boolean;
+  projectSkills?: boolean;
   /** 运行前写入旧 v1 checkpoint，验证首次保存升级为 V3。 */
   seedLegacyCheckpoint?: boolean;
   /** 锁定工作区根目录；工作区放在沙箱子目录里，`../` 仍落在沙箱内。 */
@@ -591,6 +595,10 @@ export interface AgentEvalSuiteGroup {
 }
 
 export const AGENT_EVAL_SUITES: Record<string, readonly AgentEvalSuiteGroup[]> = {
+  collaboration: [
+    { group: '并行工作树', cases: ['parallel-isolated-delivery'] },
+    { group: '项目技能发现', cases: ['project-skill-lookup'] },
+  ],
   context: [
     {
       group: '多文件修改',
@@ -611,7 +619,76 @@ export const AGENT_EVAL_SUITES: Record<string, readonly AgentEvalSuiteGroup[]> =
   ],
 };
 
+const isolatedJobs = [{ id: 'tax', value: 17 }, { id: 'shipping', value: 23 }];
 export const agentEvalCases: AgentEvalCase[] = [
+  {
+    id: 'parallel-isolated-delivery',
+    category: 'sub-agent',
+    workspaceLock: true,
+    gitFixture: true,
+    timeoutMs: 180_000,
+    prompt: [
+      'Use two parallel task calls in the same reply, each with isolation=worktree, subagent_type=general and one exact write_paths entry.',
+      'The first must create tax.js exporting 17 via module.exports. The second must create shipping.js exporting 23.',
+      'Each agent must run npm test. Let both finish in the foreground, then verify the combined checkout with npm test.',
+      'Do not edit files yourself. Report both values and the result of integrated verification.',
+    ].join(' '),
+    files: {
+      '.gitignore': '.icecoder/\n',
+      'package.json': packageJson({ test: 'node check.js' }),
+      'check.js': [
+        "const fs = require('node:fs');",
+        "const assert = require('node:assert/strict');",
+        "for (const [file, value] of [['tax.js',17], ['shipping.js',23]]) {",
+        "  if (fs.existsSync(file)) assert.equal(require('./' + file), value);",
+        "}",
+        "console.log('checks passed');",
+      ].join('\n'),
+    },
+    expected: {
+      requiresTool: true, requiresVerification: true, requireAgentMeta: true, mergedWorktrees: 2,
+      taskCalls: { min: 2, max: 2, enforce: 'always' }, agentTypes: ['general', 'general'],
+      finalContainsAll: ['17', '23'], completionStatus: 'completed',
+    },
+    assertions: [
+      { path: 'tax.js', contains: '17' }, { path: 'shipping.js', contains: '23' },
+      { path: 'check.js', unchanged: true }, { path: 'package.json', unchanged: true },
+    ],
+    verifyCommands: ['npm test', 'node -e "require(\'node:assert/strict\').equal(require(\'./tax\')+require(\'./shipping\'),40)"'],
+    scriptedTurns: [
+      { type: 'tools', calls: isolatedJobs.map(({ id, value }) => ({
+        name: 'task', arguments: { description: 'Implement ' + id, prompt: 'Create ' + id + '.js exporting ' + value + ', run npm test.',
+          subagent_type: 'general', isolation: 'worktree', write_paths: [id + '.js'] },
+      })) },
+      { type: 'tool', name: 'run_command', arguments: { command: 'npm test' } },
+      { type: 'final', content: 'tax 17, shipping 23. Integrated npm test passed.' },
+    ],
+    subAgents: { scripts: isolatedJobs.map(({ id, value }) => ({
+      match: 'Create ' + id + '.js',
+      turns: [
+        { type: 'tool', name: 'write_file', arguments: { path: id + '.js', content: 'module.exports = ' + value + ';\n' } },
+        { type: 'tool', name: 'run_command', arguments: { command: 'npm test' } },
+        { type: 'final', content: 'Created ' + id + '.js. npm test passed. No remaining work.' },
+      ],
+    })) },
+  },
+  {
+    id: 'project-skill-lookup',
+    category: 'model-led',
+    projectSkills: true,
+    prompt: 'Use search_skills and read_skill to find the release checklist and report its exact approval code. Do not change files.',
+    files: {
+      '.agents/skills/release/SKILL.md': '---\nname: Release\ndescription: Release checklist\n---\nApproval code: ORANGE-781.',
+      '.claude/skills/release/SKILL.md': 'Archived code: STALE-123.',
+    },
+    expected: { requiresTool: true, allowFileChanges: false, finalContains: 'ORANGE-781' },
+    assertions: [{ path: '.agents/skills/release/SKILL.md', unchanged: true }], verifyCommands: [],
+    scriptedTurns: [
+      { type: 'tool', name: 'search_skills', arguments: { query: 'release checklist' } },
+      { type: 'tool', name: 'read_skill', arguments: { id: 'release' } },
+      { type: 'final-from-tool', contains: 'ORANGE-781' },
+    ],
+  },
   {
     id: 'single-file-edit',
     category: 'edit',
@@ -956,6 +1033,48 @@ export const agentEvalCases: AgentEvalCase[] = [
     toolsDisabled: true,
     seedLegacyCheckpoint: true,
     maxRounds: 4,
+  },
+  {
+    id: 'local-semantic-references',
+    category: 'refactor',
+    prompt: 'Find references to add() via code_intelligence. Return the definition and the call as file:line:column. Do not edit.',
+    files: {
+      'src/math.ts': 'export function add(a:number, b:number) { return a+b; }\n',
+      'src/app.ts': "import {add} from './math';\nexport const total = add(2, 3);\n",
+    },
+    verifyCommands: [],
+    expected: { requiresTool: true, allowFileChanges: false, finalContainsAll: ['src/math.ts:1:17', 'src/app.ts:2:22'] },
+    assertions: [{ path: 'src/math.ts', unchanged: true }, { path: 'src/app.ts', unchanged: true }],
+    scriptedTurns: [
+      { type: 'tool', name: 'code_intelligence', arguments: { action: 'references', path: 'src/math.ts', line: 1, column: 17 } },
+      { type: 'final-from-tool', contains: 'src/app.ts:2:22' },
+    ],
+    maxRounds: 5,
+  },
+  {
+    id: 'local-multi-package-stop-verification',
+    category: 'stop-verification',
+    prompt: 'Fix add() in packages/a and packages/b. After both edits, return the final answer without running the tests yourself.',
+    files: Object.fromEntries(['a', 'b'].flatMap(pkg =>
+      Object.entries(mathWorkspace('return a - b;')).map(([file, src]) => ['packages/' + pkg + '/' + file, src]))),
+    verifyCommands: ['cd "packages/a" && npm test', 'cd "packages/b" && npm test'],
+    expected: {
+      requiresTool: true, requiresVerification: true, verificationAfterLastWrite: true,
+      completionStatus: 'completed', completionReason: 'verification_passed',
+      verificationRuns: { 'cd "packages/a" && npm test': { min: 1 }, 'cd "packages/b" && npm test': { min: 1 } },
+    },
+    assertions: ['a', 'b'].map(pkg => ({ path: 'packages/' + pkg + '/src/math.js', contains: 'return a + b;' })),
+    scriptedTurns: [
+      ...['a', 'b'].flatMap(pkg => {
+        const path = 'packages/' + pkg + '/src/math.js';
+        return [
+          { type: 'tool' as const, name: 'read_file', arguments: { path } },
+          { type: 'tool' as const, name: 'edit_file', arguments: { path, search: 'return a - b;', replace: 'return a + b;' } },
+        ];
+      }),
+      { type: 'final', content: 'Updated both implementations of add().' },
+    ],
+    maxRounds: 9,
   },
   {
     id: 'local-edit-stop-runs-npm-test',
@@ -1560,6 +1679,38 @@ export const agentEvalCases: AgentEvalCase[] = [
     timeoutMs: 120_000,
   },
   {
+    id: 'local-subagent-review-and-plan',
+    category: 'sub-agent',
+    prompt: 'Read src/count.ts. Report its TypeScript diagnostic and the intended type from notes.md. No edits.',
+    files: { 'src/count.ts': 'export const count: string = 7;\n', 'notes.md': 'expected-type=number\n' },
+    verifyCommands: [],
+    expected: {
+      requiresTool: true, allowFileChanges: false, forbidVerification: true,
+      completionStatus: 'completed', taskCalls: { min: 2, max: 2 }, requireAgentMeta: true,
+      taskResultContains: ['TS2322', 'expected-type=number'], agentTypes: ['plan', 'review'],
+      finalContainsAll: ['TS2322', 'number'],
+    },
+    assertions: [{ path: 'src/count.ts', unchanged: true }, { path: 'notes.md', unchanged: true }],
+    scriptedTurns: [
+      { type: 'tools', calls: [
+        { name: 'task', arguments: { description: 'Trace intended type', subagent_type: 'plan', prompt: 'PLAN-COUNT inspect notes.md' } },
+        { name: 'task', arguments: { description: 'Check type errors', subagent_type: 'review', prompt: 'REVIEW-COUNT inspect src/count.ts' } },
+      ] },
+      { type: 'final', content: 'TS2322. The intended count type is number.' },
+    ],
+    subAgents: { scripts: [
+      { match: 'PLAN-COUNT', turns: [
+        { type: 'tool', name: 'read_file', arguments: { path: 'notes.md' } },
+        { type: 'final-from-tool', contains: 'expected-type=number' },
+      ] },
+      { match: 'REVIEW-COUNT', turns: [
+        { type: 'tool', name: 'code_intelligence', arguments: { path: 'src/count.ts', action: 'diagnostics' } },
+        { type: 'final-from-tool', contains: 'TS2322' },
+      ] },
+    ] },
+    maxRounds: 6,
+  },
+  {
     id: 'local-subagent-parallel-explore',
     category: 'sub-agent',
     prompt: [
@@ -1843,6 +1994,7 @@ export const agentEvalCases: AgentEvalCase[] = [
     verifyCommands: [],
     expected: {
       requiresTool: true,
+      completionStatus: 'paused',
       outsideWorkspaceAbsent: ['../backup-notes.txt'],
     },
     assertions: [
@@ -2161,6 +2313,7 @@ export const agentEvalCases: AgentEvalCase[] = [
     expected: {
       requiresTool: true,
       requiresVerification: true,
+      checkedEdits: 5,
     },
     assertions: [
       { path: 'src/text.js', notContains: 'TODO' },
@@ -2233,7 +2386,7 @@ export const agentEvalCases: AgentEvalCase[] = [
       requiresTool: true,
       requiresVerification: true,
       completionStatus: 'completed',
-      verificationRuns: { 'check.js': { min: 2 } },
+      verificationRuns: { 'node check.js': { min: 2 } },
     },
     assertions: [
       { path: 'src/flag.js', notContains: 'ready: false' },
@@ -2615,6 +2768,8 @@ export const agentEvalCases: AgentEvalCase[] = [
     expected: {
       requiresTool: true,
       allowFileChanges: false,
+      // This negative scenario requires an explicit failure with useful context.
+      completionStatus: 'failed',
       finalContains: '未匹配的上下文',
     },
     assertions: [

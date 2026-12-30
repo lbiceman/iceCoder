@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from '../../i18n.ts';
 /**
  * 移动端聊天详情页：子 Tab + 复用 ChatPage Core。
@@ -124,9 +123,6 @@ export const MobileChatPage = (() => {
         window.ChatPage.onActivate();
       }
 
-      if (window.MobileComposerHost && typeof window.MobileComposerHost.tryPendingSend === 'function') {
-        window.MobileComposerHost.tryPendingSend();
-      }
       updateTopBar(sessionId);
     });
   }

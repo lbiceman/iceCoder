@@ -1,4 +1,6 @@
-import type { LLMResponse, ToolDefinition } from '../llm/types.js';
+import type { LLMResponse, ToolCall, ToolDefinition } from '../llm/types.js';
+import { randomUUID } from 'node:crypto';
+import { stagedLookupIds } from '../mcp/read-batch.js';
 import { buildTotalTokenUsageWithContext } from './context-usage-display.js';
 import type { CheckpointDeps } from './harness-checkpoint.js';
 import { recordTelemetrySummary, saveTaskCheckpoint } from './harness-checkpoint.js';
@@ -21,10 +23,10 @@ import {
   resilienceRecordToolCalls,
   resilienceSaveCheckpoint,
 } from './harness-resilience.js';
-import { collectRepeatedFailures, toolCallSignature } from './harness-permission-runtime.js';
+import { collectRepeatedFailures } from './harness-permission-runtime.js';
 import { prepareAssistantContentForHistory } from './text-tool-call-salvage.js';
 import type { HarnessRunState } from './harness-run-state.js';
-import { classifyRunCommandResult } from './run-command-result.js';
+import { editCheckpoint, requestedEditCheck } from './verification-cadence.js';
 import type { RunCommandResultClassification } from './run-command-result.js';
 import type { StopHandlerDeps } from './harness-stop-handler.js';
 import { handleHarnessStop } from './harness-stop-handler.js';
@@ -33,23 +35,26 @@ import { executeToolCallsStreaming } from './harness-tool-executor.js';
 import type { HarnessLogger } from './logger.js';
 import type { LoopController } from './loop-controller.js';
 import type { HarnessMemoryIntegration } from './harness-memory.js';
-import type { TokenBudgetTracker } from './token-budget.js';
 import { emitLightweightSnapshotBoundary } from './checkpoint-snapshot.js';
 import { classifyToolRoundProgress } from './tool-round-progress.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
 import { redactToolCalls } from '../tools/tool-argument-redaction.js';
+import { isBrowserMutation } from '../tools/browser-actions.js';
+import { browserFollowUp, pendingEffectNames, pendingWriteTargets, stillUninspected, outstandingEffects, repeatsPendingWrite } from './interrupted-writes.js';
+import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 import { recordToolOperationOutcomes } from './operation-outcome.js';
 import {
   importAgentVerificationEvidence,
   mergeAgentFileChanges,
   type AgentTaskOutcome,
 } from './agents/agent-merge.js';
-import { TASK_TOOL_NAME } from './agents/task-tool.js';
+import { CHECK_AGENT_TOOL_NAME, TASK_TOOL_NAME } from './agents/task-tool.js';
 import {
   recordVerificationCommandResult,
   syncVerificationWorkspaceMutation,
 } from './verification-state.js';
 import {
+  isBrokenArgumentEnvelope,
   planTruncatedWriteToolRecovery,
   shouldPlanTruncatedWriteToolRecovery,
 } from './harness-tool-truncation-recovery.js';
@@ -69,12 +74,11 @@ export interface ToolRoundDeps
   workspaceRoot: string;
   loopController: LoopController;
   memoryIntegration: HarnessMemoryIntegration;
-  tokenBudgetTracker?: TokenBudgetTracker;
   /** 单次 LLM max_tokens 上限（与 adapter 对齐，供 write 截断检测）。 */
   agentMaxOutputTokens?: number;
   abortSignal?: AbortSignal;
   /** 本轮 task 调用的子 Agent 结果来源（改动文件与验证证据并入父状态） */
-  agentSpawner?: Pick<import('./agents/agent-spawner.js').AgentSpawner, 'takeOutcome'>;
+  agentSpawner?: Pick<import('./agents/agent-spawner.js').AgentSpawner, 'takeOutcome' | 'takeCheckedOutcomes' | 'reserveAgentId'>;
 }
 
 export interface RunHarnessToolRoundArgs {
@@ -94,6 +98,22 @@ export type RunHarnessToolRoundResult =
   | { action: 'continue' }
   | { action: 'return'; result: HarnessResult };
 
+async function pauseForCheckpointFailure(
+  deps: ToolRoundDeps, args: RunHarnessToolRoundArgs, phase: 'before' | 'after',
+): Promise<RunHarnessToolRoundResult> {
+  const {state, chatFn, currentTools, logger, onStep} = args;
+  state.completionStatus = 'paused';
+  state.completionReason = phase === 'before' ? 'operation_write_failed' : 'operation_pending';
+  const finalContent = phase === 'before'
+    ? '无法保存检查点，已暂停。本批工具尚未执行。请检查磁盘空间、写入权限和同一会话的其他进程。'
+    : '工具已经运行，但执行结果未能保存到检查点。已暂停后续操作，请先核对文件、进程和远端回执，避免重复执行。';
+  const result = await handleHarnessStop(deps, {
+    reason: 'completion_paused', runtimeState: state, messages: state.messages,
+    chatFn, tools: currentTools, logger, onStep, finalContent, checkpointWriteFailed: true,
+  });
+  return {action:'return', result};
+}
+
 /**
  * 有工具调用时：执行工具、记录 checkpoint、连续失败提示与熔断、循环控制。
  */
@@ -101,9 +121,31 @@ export async function runHarnessToolRound(
   deps: ToolRoundDeps,
   args: RunHarnessToolRoundArgs,
 ): Promise<RunHarnessToolRoundResult> {
+  const {state, currentTools, response} = args;
+  const previous = state.verificationState?.workspaceMutationVersion;
+  const batch = await runToolBatch(deps, args, response, false);
+  if (batch.action === 'return' || deps.abortSignal?.aborted || deps.loopController.isAborted() ||
+      !currentTools.some(tool => tool.name === 'run_command')) return batch;
+  const receipt = state.operationOutcomes?.getByToolCallId(response.toolCalls?.[0]?.id ?? '');
+  if (receipt?.disposition !== 'executed' || receipt.status !== 'completed') return batch;
+  const check = requestedEditCheck(state.sessionGoalAnchor || args.userMessage,
+    state.verificationPlanResolution, state.verificationState, previous, response.toolCalls ?? []);
+  if (!check) return batch;
+  // A separate, fully checkpointed batch after the write receipt. All normal
+  // policy, sandbox, confirmation, cancellation and command-result checks apply.
+  return runToolBatch(deps, args, {
+    content: '', finishReason:'tool_calls',
+    toolCalls:[{id:'cadence_'+randomUUID(),name:'run_command',
+      arguments:{command:check.command,timeout:check.timeoutMs}}],
+  }, true);
+}
+
+async function runToolBatch(
+  deps: ToolRoundDeps, args: RunHarnessToolRoundArgs,
+  response: Pick<LLMResponse,'content'|'toolCalls'|'finishReason'>, scheduled: boolean,
+): Promise<RunHarnessToolRoundResult> {
   const {
     state,
-    response,
     userMessage,
     currentTools,
     round,
@@ -118,7 +160,7 @@ export async function runHarnessToolRound(
 
   if (state.justCompacted) state.justCompacted = false;
 
-  onStep?.({
+  if (!scheduled) onStep?.({
     type: 'thinking',
     iteration: round,
     content: prepareAssistantContentForHistory(response.content) || undefined,
@@ -129,14 +171,35 @@ export async function runHarnessToolRound(
     }),
   });
 
+  const beforeBatch = msgs.length;
+  // One result slot per provider ID. Coalesce duplicate frames and reject
+  // conflicting payloads before reserving workers or applying any effects.
+  const byId = new Map<string,ToolCall>();
+  const conflicts = new Set<string>();
+  for (const call of response.toolCalls ?? []) {
+    const prior = byId.get(call.id);
+    if (!prior) byId.set(call.id,call);
+    else if (prior.name !== call.name || JSON.stringify(prior.arguments) !== JSON.stringify(call.arguments)) {
+      conflicts.add(call.id);
+    }
+  }
+  const batch = [...byId.values()];
+  const broken = new Set(batch.filter(call=>conflicts.has(call.id) || isBrokenArgumentEnvelope(call,currentTools)));
   msgs.push({
     role: 'assistant',
     content: prepareAssistantContentForHistory(response.content || ''),
     // 工具仍以 response 中的原始参数执行；历史/checkpoint 只保存脱敏副本。
-    toolCalls: redactToolCalls(response.toolCalls),
+    toolCalls: redactToolCalls(broken.size
+      ? batch.map(call=>broken.has(call) ? {...call,arguments:{}} : call)
+      : batch),
   });
-
-  let executableToolCalls = response.toolCalls ?? [];
+  for (const call of broken) {
+    msgs.push({role:'tool', toolCallId:call.id, content:conflicts.has(call.id)
+      ? '[Tool skipped] Conflicting calls shared this ID. None of them ran. Retry missing steps with unique IDs.'
+      : '[Tool skipped] Incomplete JSON. This call was not executed. Review other results first. Retry only if still needed, with concise, complete arguments. Do not repeat successful calls.'});
+  }
+  let executableToolCalls = broken.size ? batch.filter(call=>!broken.has(call)) : batch;
+  if (!executableToolCalls.length) return {action:'continue'};
   if (shouldPlanTruncatedWriteToolRecovery({
     toolCalls: executableToolCalls,
     finishReason: response.finishReason,
@@ -154,26 +217,68 @@ export async function runHarnessToolRound(
   deps.missingFileAttempts = state.missingFileAttempts;
   deps.harnessPolicyStats = state.harnessPolicyStats;
 
+  // Permit form fills before a single dispatch. A later interaction must wait
+  // for a fresh snapshot, including when the model batches duplicate calls.
+  let dispatched = false;
+  executableToolCalls = executableToolCalls.filter(call => {
+    const interaction = call.name === 'browser' && isBrowserMutation(call.arguments.action);
+    if (!(interaction && dispatched) && !repeatsPendingWrite(call, currentTools, state.interruptedEffects)) {
+      if (interaction && call.arguments.action !== 'fill') dispatched = true;
+      return true;
+    }
+    const hint = interaction ? 'Inspect the original tab with snapshot. Do not repeat a browser action.'
+      : call.name === TASK_TOOL_NAME ? 'Inspect the outstanding agent IDs with check_agent before delegating again.'
+      : call.name === 'run_command' ? 'An interrupted command may have run. Check external results and wait for confirmation.'
+      : 'This operation may have already succeeded. Inspect the same resource with a read-only tool before retrying.';
+    msgs.push({role:'tool', toolCallId:call.id, content:'Not executed. ' + hint});
+    return false;
+  });
+  if (!executableToolCalls.length) return { action:'continue' };
+  const deferred = stagedLookupIds(executableToolCalls, currentTools, state.sessionGoalAnchor || userMessage);
+  if (deferred.size) {
+    for (const id of deferred) {
+      msgs.push({role:'tool',toolCallId:id,
+        content:'Alternative lookup not executed. Inspect the valid search result in this batch before retrying with complete arguments.'});
+    }
+    executableToolCalls = executableToolCalls.filter(call=>!deferred.has(call.id));
+  }
+
   state.taskState.reconcileOrphanFileDeliverableWriteVersions(deps.workspaceRoot);
 
+  // A crash during a mutating batch must leave an explicit uncertainty marker.
+  // Exclude the unpaired assistant call, raw arguments and generated command text.
+  const pendingEffects = pendingEffectNames(executableToolCalls, currentTools,
+    deps.agentSpawner && (call => deps.agentSpawner!.reserveAgentId(call)));
+  if (pendingEffects.length) {
+    const marker = await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage),
+      msgs.slice(0, beforeBatch), state, undefined, undefined, pendingEffects,
+      pendingWriteTargets(deps.workspaceRoot, executableToolCalls));
+    if (marker === 'failed') {
+      msgs.length = beforeBatch;
+      return pauseForCheckpointFailure(deps, args, 'before');
+    }
+  }
   deps.checkpointEngine?.setToolExecutionLock(true);
   deps.checkpointManager?.setPersistBlocked(true);
   let toolStats;
   try {
     toolStats = await executeToolCallsStreaming(deps, {
-    toolCalls: executableToolCalls,
-    messages: msgs,
-    logger,
-    onStep,
-    harnessAbortSignal: deps.abortSignal,
-    taskState: state.taskState,
-    repoContext: state.repoContext,
-    chatFn,
-    currentTools,
-    completionFacts: CompletionFactsView.fromHarnessRunState(state),
-    verificationOutputBuffer: state.verificationOutputBuffer,
-    shellMandatoryConfirmDenials: state.shellMandatoryConfirmDenials,
-  });
+      editCheckpoint: currentTools.some(t => t.name === 'run_command')
+        ? editCheckpoint(state.sessionGoalAnchor || userMessage, state.verificationPlanResolution, state.verificationState)
+        : undefined,
+      toolCalls: executableToolCalls,
+      messages: msgs,
+      logger,
+      onStep,
+      harnessAbortSignal: deps.abortSignal,
+      taskState: state.taskState,
+      repoContext: state.repoContext,
+      chatFn,
+      currentTools,
+      completionFacts: CompletionFactsView.fromHarnessRunState(state),
+      verificationOutputBuffer: state.verificationOutputBuffer,
+      shellMandatoryConfirmDenials: state.shellMandatoryConfirmDenials,
+    });
   } finally {
     deps.checkpointEngine?.setToolExecutionLock(false);
     deps.checkpointManager?.setPersistBlocked(false);
@@ -185,12 +290,57 @@ export async function runHarnessToolRound(
   const recordedOutcomes = recordToolOperationOutcomes(state.operationOutcomes, {
     toolCalls: executableToolCalls,
     messages: msgs,
+    resultsById: toolStats.resultsById,
     failedSignatures: toolStats.failedSignatures,
     policyBlockedSignatures: toolStats.policyBlockedSignatures,
   });
   const workspaceMutatedRunCommandIds = new Set(
     toolStats.workspaceMutatedRunCommandIds,
   );
+  // Require a fresh observation in this process. Restored outcomes, coordination
+  // messages and failed or denied calls cannot satisfy the recovery check.
+  const hadTargets = !!state.interruptedTargets?.length;
+  // A concurrent shell mutation can invalidate an otherwise valid file read.
+  if (state.interruptedTargets?.length && !workspaceMutatedRunCommandIds.size) {
+    const before = state.interruptedTargets.length;
+    const visible = new Map(msgs.slice(beforeBatch).flatMap(m =>
+      m.role === 'tool' && m.toolCallId && m.toolResultMeta ? [[m.toolCallId, m.toolResultMeta] as const] : []));
+    state.interruptedTargets = stillUninspected(deps.workspaceRoot, state.interruptedTargets, executableToolCalls,
+      recordedOutcomes, {visible, versions:state.inspectedVersions ??= new Map()});
+    // Show the next page only after progress. Repeated unrelated reads must not
+    // create an unlimited loop of delivery reminders.
+    if (state.interruptedTargets.length < before) state.deliveryCheckIssued = false;
+    // The model has already read every outstanding output. Asking it to create a
+    // file merely because the interrupted write has no receipt risks replaying it.
+    if (!state.interruptedTargets.length && state.interruptedEffects?.length
+        && state.interruptedEffects.every(isIntentCheckpointWriteTool)) {
+      state.recoveredOutputsChecked = true;
+    }
+  }
+  const checkedAgents = new Map(executableToolCalls.filter(tc => tc.name === CHECK_AGENT_TOOL_NAME)
+    .map(tc => [tc.id, deps.agentSpawner?.takeCheckedOutcomes(tc.id, state.interruptedEffects) ?? []] as const));
+  if (state.interruptedEffects?.length) {
+    const remaining = outstandingEffects(state.interruptedEffects, currentTools, recordedOutcomes,
+      workspaceMutatedRunCommandIds, hadTargets && !state.interruptedTargets?.length, executableToolCalls, checkedAgents);
+    if (remaining.length < state.interruptedEffects.length) state.deliveryCheckIssued = false;
+    state.interruptedEffects = remaining;
+  }
+  // A snapshot in the dispatch batch cannot be independent follow-up evidence.
+  for (const call of executableToolCalls) {
+    if (call.name !== 'browser') continue;
+    const result = toolStats.resultsById?.get(call.id);
+    const marker = browserFollowUp(call, result ??
+      (deps.loopController.isAborted() ? {success:false, output:'', uncertain:true} : undefined));
+    if (marker) {
+      state.interruptedEffects = [...new Set([...(state.interruptedEffects ?? []), marker])];
+      const outcome = state.operationOutcomes?.getByToolCallId(call.id);
+      if (outcome?.toolName === 'browser' && outcome.disposition === 'execution_fail' &&
+          (result?.uncertain || !result)) {
+        state.operationOutcomes?.record({...outcome, status:'pending', receipt:{operationId:marker}});
+      }
+      state.deliveryCheckIssued = false;
+    }
+  }
   for (const outcome of recordedOutcomes) {
     if (!workspaceMutatedRunCommandIds.has(outcome.toolCallId)) continue;
     state.operationOutcomes?.record({ ...outcome, effect: 'local_change' });
@@ -200,6 +350,11 @@ export async function runHarnessToolRound(
   const runCommandClassifications = new Map<string, RunCommandResultClassification>();
   const agentOutcomes: AgentTaskOutcome[] = [];
   for (const tc of executableToolCalls) {
+    if (tc.name === CHECK_AGENT_TOOL_NAME) {
+      for (const outcome of checkedAgents.get(tc.id) ?? []) {
+        mergeAgentFileChanges(tc.id, outcome, state);
+      }
+    }
     if (tc.name !== TASK_TOOL_NAME) continue;
     const outcome = deps.agentSpawner?.takeOutcome(tc.id);
     if (!outcome) continue;
@@ -215,12 +370,7 @@ export async function runHarnessToolRound(
   }
   for (const tc of executableToolCalls) {
     if (tc.name !== 'run_command') continue;
-    const sig = toolCallSignature(tc);
-    const success = !toolStats.failedSignatures.includes(sig)
-      && !toolStats.policyBlockedSignatures.includes(sig);
-    const toolMsg = msgs.find(m => m.role === 'tool' && m.toolCallId === tc.id);
-    const rawOutput = typeof toolMsg?.content === 'string' ? toolMsg.content : '';
-    const classified = classifyRunCommandResult(tc.arguments as Record<string, unknown>, rawOutput, success);
+    const classified = toolStats.commandResults?.get(tc.id);
     if (!classified) continue;
     runCommandClassifications.set(tc.id, classified);
 
@@ -240,6 +390,8 @@ export async function runHarnessToolRound(
 
     if (classified.kind === 'background_failed'
       && state.verificationOutputBuffer) {
+      const toolMsg = msgs.slice(beforeBatch).find(m => m.role === 'tool' && m.toolCallId === tc.id);
+      const rawOutput = typeof toolMsg?.content === 'string' ? toolMsg.content : '';
       state.verificationOutputBuffer.recordFailed(classified.command, rawOutput);
     }
   }
@@ -255,7 +407,9 @@ export async function runHarnessToolRound(
   state.taskState.reconcileMissingChangedFiles(deps.workspaceRoot);
   state.repoContext.reconcileMissingChangedFiles(deps.workspaceRoot);
 
-  const repeatedFailures = collectRepeatedFailures(
+  // Running the same check on a NEW workspace version is intentional.
+  // Keep real failures in the ledger and final gate, without retry warnings.
+  const repeatedFailures = scheduled ? [] : collectRepeatedFailures(
     executableToolCalls,
     toolStats.failedSignatures,
     state.failedToolCallSignatures,
@@ -273,7 +427,7 @@ export async function runHarnessToolRound(
     return {
       action: 'return',
       result: await handleHarnessStop(deps, {
-        reason: 'user_abort',
+        reason: deps.loopController.abortReason(),
         messages: msgs,
         chatFn,
         tools: currentTools,
@@ -345,7 +499,7 @@ export async function runHarnessToolRound(
         'strong',
       );
       console.log(`[harness] 连续 ${failureCount} 轮工具全部失败，注入强警告`);
-    } else if (
+    } else if (!scheduled &&
       failureCount >= FAILURE_EVIDENCE_THRESHOLD_START
       && failureCount <= FAILURE_EVIDENCE_THRESHOLD_END
     ) {
@@ -367,8 +521,8 @@ export async function runHarnessToolRound(
   }
   // 只读空转（如读已有 src 模板）：不清零 consecutiveToolFailures，避免熔断永远达不到阈值。
 
-  // 运行中落盘不挡下一轮 LLM；队列仍串行，终态 save 会排在后面。
-  void saveTaskCheckpoint(
+  // Complete the durable receipt before another model call may start a new batch.
+  const saved = await saveTaskCheckpoint(
     deps,
     'running',
     resolveCheckpointUserGoal(state, userMessage),
@@ -377,6 +531,9 @@ export async function runHarnessToolRound(
     undefined,
     'step_completed',
   );
+  if (saved === 'failed' && pendingEffects.length) {
+    return pauseForCheckpointFailure(deps, args, 'after');
+  }
 
   onStep?.({
     type: 'context_usage',

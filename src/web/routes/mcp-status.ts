@@ -12,6 +12,7 @@
 
 import { Router, type Request, type Response } from 'express';
 import type { MCPManager } from '../../mcp/mcp-manager.js';
+import { createMcpSearch } from '../../mcp/tool-discovery.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import { reloadMcpConfiguration, syncMcpToolsOnRegistry } from '../../mcp/reload-mcp-config.js';
 import {
@@ -134,6 +135,23 @@ export function createMcpStatusRouter(
 
   router.post('/reload', async (_req: Request, res: Response): Promise<void> => {
     await reloadAfterConfigWrite(res);
+  });
+
+  // Preview the current configured catalog. This route never activates or executes tools.
+  router.post('/servers/:name/search', async (req: Request, res: Response): Promise<void> => {
+    const query = req.body?.query;
+    if (typeof query !== 'string' || !query.trim() || query.length > 4096) {
+      res.status(400).json({ success: false, error: 'Expected a search query of 1–4096 characters' });
+      return;
+    }
+    const server = String(req.params.name);
+    if (!mcpManager.getServerInfos().some(s => s.name === server && s.status === 'ready')) {
+      res.status(404).json({ success: false, error: 'MCP server unavailable' });
+      return;
+    }
+    const tools = mcpManager.getRegisteredTools().map(t => t.definition);
+    const { ranked } = await createMcpSearch(tools).hybrid(query.trim(), server);
+    res.json({ success: true, matches: ranked.map(t => t.name) });
   });
 
   router.get('/servers/:name/config', async (req: Request, res: Response): Promise<void> => {

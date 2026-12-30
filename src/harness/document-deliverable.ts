@@ -21,6 +21,14 @@ const ENGINEERING_EXTENSIONS = new Set([
   'tsx',
   'js',
   'jsx',
+  'mts',
+  'cts',
+  'pyi',
+  'kts',
+  'scala',
+  'groovy',
+  'fs',
+  'cc',
   'mjs',
   'cjs',
   'vue',
@@ -59,9 +67,26 @@ export function isEngineeringDeliverablePath(path: string): boolean {
   return ext.length > 0 && ENGINEERING_EXTENSIONS.has(ext);
 }
 
-/** Gate 单测提示目标：工程源码，不含纯样式扩展名 */
+// Keep ordinary JSON/YAML deliverable rules. Build inputs also need the
+// corresponding package's tests, even if no source file was edited.
+const testInputs: Record<string, string> = {
+  'package.json':'js', 'package-lock.json':'js', 'pnpm-lock.yaml':'js', 'pnpm-workspace.yaml':'js',
+  'yarn.lock':'js', 'bun.lock':'js', 'bun.lockb':'js', 'tsconfig.json':'ts', 'jsconfig.json':'js',
+  'pyproject.toml':'py', 'pytest.ini':'py', 'requirements.txt':'py', 'poetry.lock':'py', 'uv.lock':'py',
+  'go.mod':'go', 'go.sum':'go', 'cargo.toml':'rs', 'cargo.lock':'rs', 'pom.xml':'java',
+  'build.gradle':'java', 'settings.gradle':'java', 'package.swift':'swift',
+  'composer.json':'php', 'composer.lock':'php', gemfile:'rb', 'gemfile.lock':'rb',
+};
+
+export function verificationExtension(file: string): string | undefined {
+  if (isEngineeringDeliverablePath(file)) return fileExtension(file);
+  const base = normalizeDeliverablePath(file).split('/').pop()!;
+  if (Object.hasOwn(testInputs, base)) return testInputs[base];
+  if (/\.(?:slnx?|[cf]sproj)$/.test(base)) return 'cs';
+}
+
 export function isEngineeringUnitTestTargetPath(path: string): boolean {
-  return isEngineeringDeliverablePath(path);
+  return !!verificationExtension(path);
 }
 
 /**
@@ -425,7 +450,25 @@ export function isFileDeliverableOrientedTask(
  * 任务明确要求只读时，正文里的 file / write 不再当成未交付文件。
  * 「Do NOT modify any file」和「read-only investigation」都走这里。
  */
-const READ_ONLY_ASSIGNMENT = /read-only|\bdo not\s+modify\b|\bdon't\s+modify\b|不要修改|不要写|只读/i;
+const READ_ONLY_ASSIGNMENT = /\bread[- ]only\b|\b(?:do not|don't|never)\s+(?:modify|edit|change|write)\b|(?:不要|禁止|不得|无需)(?:修改|改动|写|编辑|调整)|只读/i;
+
+// A request can combine an investigation, an edit and a terse reply format.
+// Match an imperative directly naming an observed file. Mentions of actions
+// inside explanations, code and hypothetical questions are not permission.
+const DIRECT_EDIT = /(?:^|[。；，,;\n]|\.\s+)\s*(?:(?:请|帮我|然后|再|只(?:能|允许)?|必须|(?:please|then|only|just)\b)\s*)*(?:修改|编辑|调整|更改|更新|修复|重构|(?:edit|modify|adjust|change|update|fix|refactor)\s+)/gi;
+
+export function pendingObservedEdit(task: TaskStateSnapshot): string | undefined {
+  if (!task.filesRead?.length || READ_ONLY_ASSIGNMENT.test(task.goal)) return;
+  const goal = normalizeDeliverablePath(task.goal);
+  for (const directive of goal.matchAll(DIRECT_EDIT)) {
+    const rest = goal.slice(directive.index + directive[0].length).replace(/^\s*[`"'“]?(?:\.\/)?/, '');
+    for (const file of task.filesRead) {
+      const path = normalizeDeliverablePath(file).replace(/^\.\//, '');
+      if (!path || !rest.startsWith(path) || /^[\w/-]|^\.[\w-]/.test(rest.slice(path.length))) continue;
+      if (!task.filesChanged.some(f => normalizeDeliverablePath(f).replace(/^\.\//, '') === path)) return file;
+    }
+  }
+}
 
 /** 目标要求写文件交付物但尚未写入（拦截无交付物早停） */
 export function hasUnfulfilledFileDeliverableGoal(

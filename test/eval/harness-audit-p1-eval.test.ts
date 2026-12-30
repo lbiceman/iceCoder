@@ -158,7 +158,8 @@ describe('eval: harness audit P1 (completion / stopping)', () => {
     expect(write).not.toHaveBeenCalled();
     expect(llm.inputs).toHaveLength(2);
     expect(result.loopState.stopReason).toBe('model_done');
-    expect(result.completionStatus).toBe('completed');
+    expect(result.completionStatus).toBe('completed_unverified');
+    expect(result.content).toContain('无法确认文件已保存');
     expect(result.content).toContain('请告诉我可写的目录');
     expect(countUserMessagesContaining(result.messages, 'Completion Check')).toBe(1);
   });

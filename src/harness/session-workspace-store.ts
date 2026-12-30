@@ -2,7 +2,7 @@ import path from 'node:path';
 import { promises as fs } from 'node:fs';
 
 import { getDefaultWorkDir } from '../cli/paths.js';
-import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
+import { writeSessionFileAtomic } from '../runtime/data-write.js';
 import {
   detectWorkspaceFromUserMessage,
   emptySessionWorkspaceState,
@@ -139,7 +139,7 @@ export async function saveSessionWorkspace(
   sessionId: string,
   state: SessionWorkspaceState,
 ): Promise<void> {
-  await writeFileAtomic(workspaceFilePath(sessionDir, sessionId), JSON.stringify(state, null, 2));
+  await writeSessionFileAtomic(workspaceFilePath(sessionDir, sessionId), JSON.stringify(state, null, 2));
 }
 
 export async function clearSessionWorkspace(

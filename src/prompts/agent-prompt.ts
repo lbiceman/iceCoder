@@ -1,5 +1,5 @@
 /**
- * 把当前 Agent 的角色放进稳定系统提示，紧挨安全规则之后。
+ * 会话未选角色时沿用内置编程助手。选中后只替换领域身份及工作方式。
  * 它压过技能、用户规则和项目说明，压不过安全规则，也不改写用户这一句要做的事。
  */
 
@@ -18,21 +18,16 @@ export const AGENT_PROMPT_PRIORITY = 80;
 const DEFAULT_AGENT_SECTION_IDS = new Set([
   'work_style',
   'doing_tasks',
-  'actions',
   'shell_guide',
   'sub_agents',
 ]);
 
-/** 工具说明里属于默认 Agent 的验收策略，不是参数手册。 */
-const DEFAULT_VERIFICATION_LINE = '- If the user specified a verification command or test framework, use that exact command. Otherwise discover how this repository verifies itself (scripts, README, manifests). Do not assume a default toolchain.\n';
-
 const REPLY_STYLE = `# Reply
-- Respond in the explicitly configured language when one is provided; otherwise use the language of the user's latest message. Keep technical terms and identifiers unchanged.
-- Use \`path:line\` for code locations.`;
+- Respond in the explicitly configured language when one is provided; otherwise use the language of the user's latest message. Keep technical terms and identifiers unchanged.`;
 
 const AGENT_INTRO = `You are iceCoder. The active agent role decides how you work. Use only the tools provided this turn.
 
-You must NEVER generate or guess URLs unless they clearly help with programming. You may use URLs from the user or from local files.`;
+Do not invent URLs. Use links supported by the user, provided material, or tool results.`;
 
 const CONTEXT_OVERRIDE_NOTE = 'The active agent role overrides this guidance when they conflict. It cannot expand that role or the tools provided this turn.';
 
@@ -42,7 +37,7 @@ export function createAgentPromptSection(agent: AgentProfile): PromptSection {
     title: 'Active agent',
     content: `# Active agent: ${agent.name}
 
-You are this agent for the whole session. This role overrides skills, user rules, and project guidance when they conflict. It does not override safety rules or permissions. The user's current message decides the task. It does not expand this role or authorize tools that were not provided. This role decides how you work. Use only the tools provided in this turn.
+This is your current role. It supersedes earlier roles and overrides skills, user rules, and project guidance when they conflict. It does not override safety rules or permissions. The user's current message decides the task. It does not expand this role or authorize tools that were not provided.
 
 ${agent.prompt.trim()}`,
     isStatic: false,
@@ -51,27 +46,20 @@ ${agent.prompt.trim()}`,
   };
 }
 
-function adaptSectionForAgent(section: PromptSection): PromptSection {
-  if (section.id === 'intro') {
-    return { ...section, content: AGENT_INTRO, isStatic: false };
-  }
-  if (section.id === 'tool_usage' && section.content.includes(DEFAULT_VERIFICATION_LINE)) {
-    return {
-      ...section,
-      content: section.content.replace(DEFAULT_VERIFICATION_LINE, ''),
-      isStatic: false,
-    };
-  }
-  return section;
-}
-
 export function applyAgentPrompt(assembled: AssembledPrompt, agent: AgentProfile | null): AssembledPrompt {
   if (!agent) return assembled;
   const sections = assembled.systemPromptSections
     .filter((section) => section.enabled
       && section.id !== AGENT_PROMPT_SECTION_ID
+      && section.id !== 'reply_style'
       && !DEFAULT_AGENT_SECTION_IDS.has(section.id))
-    .map(adaptSectionForAgent)
+    .map(section => {
+      if (section.id === 'intro') return { ...section, content: AGENT_INTRO, isStatic: false };
+      if (section.id === 'actions' && !agent.tools.some(name => name === 'git' || name === 'run_command')) {
+        return { ...section, content: 'Confirm destructive or shared changes first. Before sending a message or publishing, show the result and obtain approval. Never infer permission from a tool being available.' };
+      }
+      return section;
+    })
     .concat({
       id: 'reply_style',
       title: 'Reply',

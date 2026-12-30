@@ -4,6 +4,7 @@
  * 浏览器里没有 iceDesktop，本文件什么都不挂。
  */
 import { t } from './i18n.ts';
+import { mountCaptionActions, bindWindowShortcuts } from './views/caption-actions.ts';
 
 const ICON_MINIMIZE =
   '<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.25 8h9.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>';
@@ -44,6 +45,7 @@ function syncTitleBarOverlay(caption: HTMLElement): void {
 }
 
 export function mountWindowChrome(): void {
+  bindWindowShortcuts();
   const api = window.iceDesktop;
   if (!api || typeof api.windowMinimize !== 'function') return;
   if (document.querySelector('.window-caption')) return;
@@ -63,17 +65,18 @@ export function mountWindowChrome(): void {
     ? `<div class="window-caption-controls">
         <button type="button" class="window-caption-btn" data-window-action="minimize" aria-label="${attr(label('window.minimize'))}">${ICON_MINIMIZE}</button>
         <button type="button" class="window-caption-btn" data-window-action="maximize" aria-label="${attr(label('window.maximize'))}"><span class="window-caption-glyph is-max">${ICON_MAXIMIZE}</span><span class="window-caption-glyph is-restore">${ICON_RESTORE}</span></button>
-        <button type="button" class="window-caption-btn window-caption-close" data-window-action="close" aria-label="${attr(label('window.close'))}">${ICON_CLOSE}</button>
+        <button type="button" class="window-caption-btn window-caption-close" data-window-action="close" aria-label="${attr(label('window.hideToTray'))}" title="${attr(label('window.hideToTray'))}">${ICON_CLOSE}</button>
       </div>`
     : '';
 
   const caption = document.createElement('header');
   caption.className = 'window-caption';
   caption.setAttribute('aria-label', label('window.caption'));
-  caption.innerHTML = `<span class="window-caption-title">${attr(label('window.appTitle'))}</span>${controls}`;
+  caption.innerHTML = '<div class="window-caption-drag" aria-hidden="true"></div>' + controls;
   const shell = app.querySelector('.app-shell');
   if (shell) app.insertBefore(caption, shell);
   else app.insertBefore(caption, app.firstChild);
+  mountCaptionActions(caption);
 
   const maxBtn = caption.querySelector('[data-window-action="maximize"]');
   const setMaximized = (maximized: boolean) => {
@@ -94,15 +97,13 @@ export function mountWindowChrome(): void {
     api.windowClose?.();
   });
   if (!overlay) {
-    caption.addEventListener('dblclick', (event) => {
-      const target = event.target;
-      if (target instanceof Element && target.closest('.window-caption-controls')) return;
+    caption.querySelector('.window-caption-drag')?.addEventListener('dblclick', () => {
       api.windowToggleMaximize?.();
     });
   }
 
   if (typeof api.windowGetChromeState === 'function') {
-    api.windowGetChromeState().then((state) => {
+    api.windowGetChromeState(document.documentElement.lang).then((state) => {
       if (!state) return;
       setMaximized(!!state.maximized);
       setFocused(state.focused !== false);

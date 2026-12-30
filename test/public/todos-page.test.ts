@@ -6,6 +6,7 @@ import { readClassicWindowSource } from './classic-window-source.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const TABS_SOURCE = readClassicWindowSource(path.join(__dirname, '../../src/public/js/task-tabs.ts'));
+const PREVIEW_SOURCE = readClassicWindowSource(path.join(__dirname, '../../src/public/js/chat-image-preview.ts'));
 const PAGE_SOURCE = readClassicWindowSource(path.join(__dirname, '../../src/public/js/todos-page.ts'));
 
 let browser: Browser;
@@ -78,6 +79,7 @@ async function openTodos(todos: unknown[]): Promise<Page> {
     };
   }, todos);
   await page.addScriptTag({ content: TABS_SOURCE });
+  await page.addScriptTag({ content: PREVIEW_SOURCE });
   await page.addScriptTag({ content: PAGE_SOURCE });
   await page.evaluate(() => {
     (window as any).TodosPage.render(document.getElementById('root'));
@@ -115,9 +117,9 @@ describe('待办页', () => {
     expect(await page.locator('.todo-shot img').getAttribute('src')).toBe('/api/todos/a/image');
 
     await page.locator('.todo-shot').click();
-    expect(await page.locator('.todo-lightbox').getAttribute('hidden')).toBeNull();
+    expect(await page.locator('.image-preview-full').getAttribute('src')).toContain('/api/todos/a/image');
     await page.keyboard.press('Escape');
-    expect(await page.locator('.todo-lightbox').getAttribute('hidden')).not.toBeNull();
+    expect(await page.locator('.image-preview-overlay').count()).toBe(0);
 
     await page.locator('[data-todo-toggle="a"]').check();
     await expect.poll(() => calls(page)).toEqual(expect.arrayContaining([

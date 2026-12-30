@@ -1,8 +1,9 @@
 /**
  * Vite 入口文件。
- * 导入所有页面模块。
+ * 首屏加载聊天与导航，次级页面由 page-registry 按需加载。
  * CSS 通过 index.html 的 <link> 标签加载，兼容非 Vite 环境。
  */
+import { taskStopNoticeApi } from '../../harness/task-stop-notice.ts';
 import './i18n.ts';
 import './window-chrome.ts';
 import './icon.ts';
@@ -23,6 +24,9 @@ import './chat-session-sidebar.ts';
 import './chat-markdown.ts';
 import './chat-ui.ts';
 import './chat-image-preview.ts';
+import './review-actions.ts';
+import './workspace-references.ts';
+import './workspace-search.ts';
 import './chat-welcome.ts';
 import './chat-dropdown.ts';
 import './chat-commands.ts';
@@ -51,12 +55,6 @@ import './shell/mobile-composer-host.ts';
 import './shell/mobile-shell.ts';
 import './pages/mobile/mobile-work-page.ts';
 import './pages/mobile/mobile-chat-page.ts';
-import './pages/mobile/mobile-memory-page.ts';
-import './pages/mobile/mobile-agents-page.ts';
-import './pages/mobile/mobile-skills-page.ts';
-import './pages/mobile/mobile-rules-page.ts';
-import './pages/mobile/mobile-tasks-page.ts';
-import './pages/mobile/mobile-todos-page.ts';
 import './pages/mobile/mobile-config-page.ts';
 import './chat-task-queue.ts';
 import './chat-shell-dock.ts';
@@ -67,12 +65,6 @@ import './chat-ws-bg-task-handlers.ts';
 import './chat-page.ts';
 import './knowledge-tabs.ts';
 import './task-tabs.ts';
-import './memory-page.ts';
-import './scheduled-tasks-page.ts';
-import './tasks-page.ts';
-import './todos-page.ts';
-import './agents-page.ts';
-import './skills-page.ts';
-import './rules-page.ts';
-import './stats-page.ts';
 import './app.ts';
+
+window.TaskStopNotice = taskStopNoticeApi;

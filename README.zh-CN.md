@@ -26,7 +26,7 @@
 
 ![桌面端 — 统计（浅色主题）](./docs/assets/desktop-stats-light.png)
 
-**设置** — `#/settings`（`#/config` 同页）。三个页签：通用、模型配置、MCP 配置。通用里有四套主题（深色 / 浅色 / 现代蓝 / 森绿）、数据目录、子 Agent 开关、执行透明层、任务完成通知，以及 Shell 强制确认规则。
+**设置** — `#/settings`（`#/config` 同页）。三个页签：通用、模型配置、MCP 配置。通用里有四套主题（深色 / 浅色 / 现代蓝 / 森绿）、数据目录、子 Agent 开关、执行透明层、任务完成通知，以及 [Shell 沙箱开关](docs/使用文档.md#shell-沙箱)。
 
 ### 移动端 H5
 
@@ -94,10 +94,11 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 - **权限规则**（allow / confirm / deny），`skipPermissionChecks` 也不能跳过显式 deny；Shell 沙箱、宿主进程保护（HostGuard）、工作区写边界、missing-file 预检。
 - **连续工具全失败阶梯**：第 1 轮只保留工具结果；2~6 轮失败证据包、7~9 轮强警告、≥10 轮熔断（`circuit_breaker`）；「同参数重复失败」会给提示。
 - **D′ 停时验收**：工程改动可跑一次有界验收计划，验收命令走与普通工具轮相同的权限与执行链。
+- 验收会考虑命令行改动、删除的源码和依赖清单。多包工程按受影响目录寻找测试命令。遇到长日志，修复轮会同时收到关键报错和输出末尾。
 - 无工具早停兜底、上下文微/硬压缩与恢复重注入。
 - **TaskState + RepoContext**：跟踪 intent、阶段、改动文件、验证状态与读过的仓库面。
 - **CheckpointEngine v2**：在同一份 `{sessionId}.checkpoint.json` 上叠加 `runtimeV2`（最近工具、失败、验收状态），在 `tool_failed` / `verification_failed` / 压缩 / 最终草稿时单独落盘，每轮收尾再落一次，长会话可续跑。带分支预算、执行档字段的旧 checkpoint 仍能打开，读取时丢弃这些字段。
-- **意图检查点**：每条用户消息发送前快照工作区；回滚到该句会还原文件，并删掉这条及之后的子 Agent 记录。
+- **意图检查点**在每轮开始前记录跟踪文件。界面会预览文件操作，回滚时核对工具最后写入的内容，保留后续手改和无法核验的文件。该轮及之后的对话和子 Agent 记录会被移除。
 
 ### 子 Agent
 
@@ -107,9 +108,13 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 |------|----------|
 | `general` | 读、改、跑命令、自己验证一块边界清楚的实现或修复 |
 | `explore` | 只读搜索和梳理，不改文件、不跑会改工作区的命令 |
+| `review` | 只读审查本地 Git 差异，核对调用方、回归风险和测试缺口，报告文件行号 |
+| `plan` | 只读梳理实施顺序、文件范围、步骤依赖、验收和回滚，不写计划文件 |
 
 - **`run_in_background: true`**：立刻返回 agentId，主 Agent 继续干活；用 **`check_agent`** 查询，或等结束后自动注入报告。
 - **写租约**：并行的子 Agent 不能写同一个文件。子 Agent 不能再派子 Agent，也不能 `git commit` / `push` / `reset` / `checkout` 等改历史的命令。
+- 使用 `agent_team` 发任务时，可设 `require_review: true`。子 Agent 交付后，主 Agent 核对证据并执行 `accept`，下游才能领取任务并收到前置成果摘要。执行 `reopen` 会同步重开依赖任务。
+- 设置 `isolation: "worktree"` 和 `write_paths` 可让子 Agent 独立修改文件。若同一文本文件有未暂存的改动，合并前会在临时索引里尝试三方合并。遇到冲突或目标文件已有暂存改动时，保留独立工作树供复核。
 - **委派卡片**：和本轮的工具列表分开。收起时是标题、状态和当前一句；展开后才是过程、报告和改动。可打开只读子会话。确认弹窗会标明是哪个子 Agent 发起的。
 - 子 Agent 的完整对话不进入主上下文，主 Agent 只看到 `[Agent Result]`。
 
@@ -125,11 +130,29 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 
 输入 `/` 还有：`/also`（运行中追加备注）、`/next`（静默排下一条）、`/open`（确定性列出磁盘和目录，也接受 `~open`）。`+` 打开 `~` 面板：`~scan`、`~tokens`、`~telemetry`。
 
+### 项目工作台
+
+在首页选择**打开项目**，为一个目录创建独立会话。**审查改动**展示整个 Git 仓库的修改，包括手动编辑。可引用代码行、按块暂存和取消暂存、确认撤销已跟踪文件中的文本修改，并在本地提交全部暂存内容。**工作树**支持选择起点、复制已跟踪改动、在新会话打开已有工作树、按共同祖先比较本地分支和复制 PR 草稿。使用这些操作时请打开仓库根目录。
+
+在文件预览中点击标识符，按 **F12** 跳转定义，按 **Shift+F12** 查引用、调用方和调用目标。结果较多时可以按文件或符号筛选。使用 **↑ / ↓** 选择，按 **Enter** 跳到对应行列，按 **Esc** 返回源码。
+
+Agent 用 ripgrep 搜索文本，可直接按名称查 JS/TS 符号，也可通过 `ICE_LSP_SERVERS` 接入本机语言服务。审查面板可检查工作区文件并将诊断带入修复请求。详见[项目工作台](./docs/使用文档.md#项目工作台)。
+
+**上下文**展示已保存消息的 token 估算、最近一次可用的压缩记录和记忆来源。每次 Harness 运行固定当次模型的窗口，记忆召回和压缩后补回共用预算。详见[工作台与回滚说明](docs/使用文档.md#项目工作台)。
+
+**预览**会在右侧打开对话、终端、PR 和 CI 里的网页链接。地址栏可输入网址、本机端口或必应搜索词。桌面版使用 Electron 内置浏览器，支持多标签、前进后退、刷新、窄屏和控制台。点 ↗ 可在系统浏览器中打开。网页版和移动端采用受限的嵌入预览，部分网站可能拒绝显示。
+
+桌面版可以直接对 AI 说“打开本机 5173 端口，检查页面和控制台报错”。内置 `browser` 工具能读取当前会话可见标签页的文字、控件和最近日志，支持滚动、点击、填表和提交。交互操作沿用现有权限确认策略。页面文字和控制台内容可能进入对话，请避开含敏感信息的页面。浏览器存储按会话隔离，退出应用后清除。
+
+可以让 Agent 检查最近的网络请求。诊断结果仅含请求来源、方法、资源类型和状态。使用截图分析时，请先检查页面是否含有隐私信息。确认后，当前可见的网页区域会发给配置的视觉模型，聊天记录只保留分析文字。
+
+点击或提交后，Agent 需要重新查看原标签页并核对实际结果。若页面没有可见变化、标签页已关闭或提交回执丢失，应用会等待核验。请在原网站确认结果，再选择“已核实全部完成”，以免重复提交。
+
 ### 定时任务
 
 **任务**页和 **`scheduled_task`** 工具都能创建。调度可以是间隔、每天、每周、每月，或只跑一次。每个任务有专属会话，出现在侧栏「任务会话」里。
 
-无人值守时，工具确认（含删除文件和高危命令）会自动通过，任务页有明示。不进确认框的灾难性拦截和宿主进程保护仍然生效。上一次还在跑时，本次定时触发会跳过。
+**升级提示**　新旧任务默认拒绝需要确认的操作，无需确认的工具仍可执行。发生拒绝时本次任务记为失败。可信任务可在编辑页单独开启自动批准。Agent 通过工具改写提示词或绑定技能后，自动批准会关闭。显式拒绝规则仍然生效。上一次还在运行时，本次定时触发会跳过。
 
 ### 冰豆（Web 会话指示器）
 
@@ -150,6 +173,8 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 - 可导出 ZIP。导入需要自行把 Markdown 放回记忆目录。
 
 ### Agent Skills 与用户规则
+
+目录型技能可把指南和模板放在 `references/`、`examples/` 或 `assets/` 下。使用 `read_skill` 按需读取列出的文本资源，支持两层子目录，最多列出 40 个文件。
 
 可复用的 **Markdown 技能** 在 `data/skills/`（`ICE_SKILLS_DIR`）。
 
@@ -188,18 +213,24 @@ Node.js **22+**（必需，与 `engines.node >=22` 一致）。仓库 `data/` �
 磁盘 checkpoint 带上任务态和 `runtimeV2`（最近工具、失败、验收状态、后台任务）。写盘在 Harness 里串行，避免文件写坏。
 
 - **硬压缩后**重新注入 TaskState + RepoContext。
+- 恢复快照优先记录中断时的写入目标和最近改动，最多核对 256 个路径。快照不完整或验收输入变化时会要求复验。
 - **F5 / WebSocket 重连**靠 `runningTurn` 和 checkpoint 重放。
 - 没有 `runtimeV2` 的旧 checkpoint 仍能读。
 
 ### 工具（内置 + MCP）
 
+MCP 搜索支持组合参数和指向本地 `$defs`、`definitions` 的引用。检索时只使用参数名、标题、描述和短枚举等提示，不下载外部定义。
+
 默认模式大约 **30** 个内置工具：文件读写与补丁、`glob` / `grep`、Git、`run_command`、搜索与 URL、Office / XMind / notebook 解析、系统文件浏览、`image_read`、`undo_edit`、`env_info`，以及 `task`、`check_agent`、`scheduled_task`。
 
-Shell 协作会话另外使用 `interactive_shell`、`shell_exec`、`shell_wait`、`shell_send_keys`。**MCP** 把外部 Server 的工具注册进同一个 `ToolRegistry`。需要多轮 `input_required` 的 MCP 工具目前会直接返回不支持。
+Shell 协作会话另外使用 `interactive_shell`、`shell_exec`、`shell_wait`、`shell_send_keys`。**MCP** 把外部服务提供的工具注册进同一个 `ToolRegistry`。
+
+现代 MCP 工具调用支持最多 3 轮[表单确认](https://modelcontextprotocol.io/specification/2026-07-28/client/elicitation)。每轮只支持用户明确同意向当前服务发送一个值为 `true` 的布尔字段。拒绝、取消、无人值守、连接更换或工具被撤销时都会停止。需要文本、网址跳转或其他类型输入的请求暂不支持。
 
 - **Shell 双轨**：长命令进后台，短命令在前台；软超时后可以升级为后台，避免 `npm test` 堵住聊天。
 - **Diff**：编辑类工具在聊天里嵌 Git 风格 diff。
-- **权限**：需要确认但没有 UI 回调时默认拒绝。设置里可以跳过普通确认；命中 Shell 强制确认规则的命令仍然要人点通过。灾难性命令和宿主进程保护始终生效。
+- **权限**：需要确认但没有 UI 回调时默认拒绝。可以跳过普通确认。已开启的 Shell 沙箱、灾难性命令拦截和宿主进程保护仍然生效。
+- **Shell 沙箱**参考了 OpenAI Codex 的设计思路。开启后，默认限制工作区外写入，Agent 可以为单次跨目录操作向用户申请授权。iceCoder 独立实现了沙箱，无需安装 Codex。
 - **文档工具按需携带**：解析类工具不必每次都塞进提示词。
 
 ### 遥测与可观测性
@@ -211,9 +242,10 @@ Harness 轮次、记忆操作写入 `data/*/telemetry.jsonl`。Token 用量是�
 
 ### 测试与质量基线
 
-`test/**/*.test.ts` 现有 **384** 个文件，覆盖权限与验收门控、子 Agent、定时任务、记忆、Web 路由和部分前端页面。用例数和覆盖率以本地命令为准，不再沿用旧的「约 2000 条 / 78%」口径。
+`test/**/*.test.ts` 覆盖 Harness、记忆、检查点、Git 审查、定时任务、Web 路由和部分前端页面。用例数以本地运行结果为准。
 
 - `npm test` · `npm run test:coverage` · `npm run lint`
+- **`npm run eval:runtime`** 离线验证 Harness、上下文、压缩和记忆。使用 `npm run eval:runtime -- --seed=42` 更换工具历史样本。JSON 报告按各组通过率乘以 10 计分，列出失败场景，任何失败都会返回非零退出码。详见[用例与评分说明](./docs/harness/runtime-eval.md)。
 - **`npm run eval:agent`**：Agent 行为回归。`--mode=local` 跑带 `scriptedTurns` 的本地改文件用例；`--mode=mock` 不给这些用例发假通过分。`--category=model-led` 只跑「模型主导」类用例（同一文件连改 5 次、同一条失败命令重跑、长时间只读探索，另有两条真实模型用例）；`--case` 支持逗号分隔多个 id。所有用例都会额外检查不得出现任何监管文案和 `execution_mode_*` / `task_graph_*` 事件，报告附行为统计表（轮次、工具次数、写入次数、token、停止原因等）。详见 [`docs/harness/收尾策略-模型停手与验收门控-finish.md`](./docs/harness/收尾策略-模型停手与验收门控-finish.md)。
 - **`npm run telemetry:runtime`**：汇总 runtime 遥测 JSONL。
 
@@ -257,7 +289,7 @@ Harness 轮次、记忆操作写入 `data/*/telemetry.jsonl`。Token 用量是�
 CLI / Web / WS / 移动端 H5
   → 记忆 + 技能 + 用户规则
   → Harness（模型主导单循环：工具、权限、停时验收、压缩）
-       → 子 Harness（task：general / explore，可后台）
+       → 子 Harness（task：general / explore / review / plan，可后台）
   → Checkpoint + 写租约
   → 内置工具 + MCP
 ```
@@ -280,7 +312,7 @@ CLI / Web / WS / 移动端 H5
 | [**使用文档**](./docs/使用文档.md) | **命令大全** — 安装、dev、CLI、测试、Benchmark、命令 |
 | [**Shell 协作（/shell）**](./docs/shell协作模式.md) | SSH / 交互终端：进入方式、安全、与 `run_command` 的区别 |
 | [**使用文档 · 桌面打包**](./docs/使用文档.md#桌面打包electron) | Electron 打包、`node-pty`、VS 2022 / Windows SDK |
-| [**多 Agent 协同**](./docs/requirement/多agent协同.md) | `task` 子 Harness 的设计（含尚未落地的自定义类型与 worktree） |
+| [**多 Agent 协同**](./docs/requirement/多agent协同.md) | `task` 子 Harness 的设计与工作树隔离 |
 | [PROJECT-GUIDE](./docs/PROJECT-GUIDE.md) | 架构与模块（部分段落仍写旧的 `request_analysis`） |
 | [项目介绍](./docs/项目介绍.md) | 中文架构说明（同上，以本 README 和源码为准） |
 | [记忆系统详解](./docs/记忆系统详解.md) | Memory v2 |

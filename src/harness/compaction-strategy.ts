@@ -5,7 +5,7 @@
 import type { UnifiedMessage } from '../llm/types.js';
 import { prepareAssistantContentForHistory } from './text-format-tool-call-parsers.js';
 import { looksLikeFailedRunCommandOutput } from './failed-run-command.js';
-import { isSystemInjectedUserContent } from './harness-message-utils.js';
+import { isSystemInjectedUserContent, userRequestText } from './harness-message-utils.js';
 import { normalizeToolPath, SPILL_ALWAYS_MIN_CHARS, spillReadHint } from './tool-result-budget.js';
 
 /** 硬压缩注入会话笔记的最大字符。全文仍在笔记文件里，注入只留开头和路径。 */
@@ -15,6 +15,7 @@ export const MAX_SESSION_NOTES_COMPACT_CHARS = 12_000;
 export const LIGHT_MICROCLEAR_TOOLS = new Set<string>([
   'glob',
   'grep',
+  'code_intelligence',
   'run_command',
   'web_search',
   'fetch_url',
@@ -43,6 +44,15 @@ export const FILE_TOOLS_PRESERVE_FULL_OUTPUT = FILE_TOOLS_NEVER_MICROCLEAR;
 
 const OLD_TOOL_STUB = '[Old tool result cleared for context]';
 
+/** Prefer the original outcome. Older records and background checks may only carry text. */
+export function failedDuringCompaction(msg: UnifiedMessage, toolName?: string): boolean {
+  if (msg.toolResultMeta?.success === false) return true;
+  const text = typeof msg.content === 'string' ? msg.content : '';
+  if (toolName === 'run_command' && looksLikeFailedRunCommandOutput(text)) return true;
+  return msg.toolResultMeta?.success === undefined &&
+    /^(?:Tool execution error|工具执行错误|工具调用被拒绝|\[failed\]|\[失败\])/i.test(text.trimStart());
+}
+
 /** 硬压缩时必须保留在 recent 后缀的消息（C 类纠偏等） */
 export function shouldPreserveMessageOnCompaction(msg: UnifiedMessage): boolean {
   return msg.preserveOnCompaction === true;
@@ -68,10 +78,17 @@ export function truncateSessionNotesForCompact(
     return { text: sessionNotes, truncated: false };
   }
   const notesPath = sessionNotesPathHint(sessionId);
+  const marker = '\n\n...(session notes truncated for compaction, original ' + sessionNotes.length
+    + ' chars, see ' + notesPath + ' for full file when applicable)\n\n';
+  const budget = Math.max(0, Math.floor(maxChars));
+  if (budget <= marker.length + 32) {
+    return { text: sessionNotes.slice(sessionNotes.length - budget), truncated: true };
+  }
+  // The tail includes recent decisions and the runtime checkpoint appended to long notes.
+  const available = budget - marker.length;
+  const head = Math.floor(available * 0.35);
   return {
-    text:
-      sessionNotes.slice(0, maxChars)
-      + `\n\n...(session notes truncated for compaction, original ${sessionNotes.length} chars; see ${notesPath} for full file when applicable)`,
+    text: sessionNotes.slice(0, head) + marker + sessionNotes.slice(head - available),
     truncated: true,
   };
 }
@@ -125,11 +142,10 @@ export function buildRecentDialogueFocusContent(
 
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
-    if (m.role === 'user' && typeof m.content === 'string') {
-      if (isSyntheticUserBlockContent(m.content)) continue;
-      const raw = m.content.trim();
+    if (m.role === 'user') {
+      const raw = userRequestText(m).trim();
       if (!raw) continue;
-      users.unshift(raw.length > 3_000 ? `${raw.slice(0, 3_000)}\n…(truncated)` : raw);
+      users.unshift(raw.length > 3_000 ? `${raw.slice(0, 1800)}\n…(truncated)\n${raw.slice(-1180)}` : raw);
       if (users.length >= maxUserTurns) break;
     }
   }
@@ -255,9 +271,7 @@ export function buildClearedToolResultStub(input: {
       + `This placeholder is NOT the file content. To see it again: ${reread} — `
       + 'this returns the file\'s CURRENT content, which may differ if the file changed since.';
   }
-  const status = typeof msg.content === 'string' && /^(Tool execution error|工具执行错误|工具调用被拒绝)/.test(msg.content)
-    ? 'failed'
-    : 'succeeded';
+  const status = failedDuringCompaction(msg, toolName) ? 'failed' : msg.toolResultMeta?.success ? 'succeeded' : 'unknown';
   const head = `${OLD_TOOL_STUB} tool=${toolName} status=${status} (${size}).${why} This placeholder is NOT the tool output.`;
   if (meta?.spillPath) {
     return `${head} Full original output saved at: ${meta.spillPath} — read it with ${spillReadHint(meta.spillPath)}.`;
@@ -305,7 +319,7 @@ export function applyLightMicrocompactToolClear(
     } else {
       if (FILE_TOOLS_NEVER_MICROCLEAR.has(toolName)) return msg;
       if (!LIGHT_MICROCLEAR_TOOLS.has(toolName)) return msg;
-      if (toolName === 'run_command' && looksLikeFailedRunCommandOutput(msg.content)) return msg;
+      if (failedDuringCompaction(msg, toolName)) return msg;
       // 没落盘的短结果清掉就找不回，省下的也不多
       if (!msg.toolResultMeta?.spillPath && toolResultViewText(msg).length <= SPILL_ALWAYS_MIN_CHARS) return msg;
       stub = buildClearedToolResultStub({ msg, toolName, args });

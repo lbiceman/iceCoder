@@ -14,6 +14,9 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { FileMemoryConfig, EntrypointTruncation } from './types.js';
 import { DEFAULT_FILE_MEMORY_CONFIG } from './memory-config.js';
+import { getScannerCache } from './memory-scanner-cache.js';
+import { memoryPrefix } from './memory-workspace-filter.js';
+import { dedupeConflictingMemories } from './memory-recall.js';
 
 /**
  * 截断 MEMORY.md 索引内容。
@@ -123,14 +126,18 @@ Three levels: user (global) → project (shared) → directory (private). On con
 Memory entries are point-in-time snapshots — files may be renamed, deleted, or never merged.
 
 - Only verify when a memory is marked "stale" or "expired". Fresh memories can be used directly.
-- Do NOT re-read files you have already read in this conversation. Use what you already know.
+- Reuse earlier reads for context. Before editing a workspace file, read the relevant part in the current turn.
 - Stale memory conflicts with observation → trust observation, update or delete the stale entry.
 `;
 }
 
 export interface LoadMemoryPromptOptions {
+  /** The Harness selects workspace facts together with other recall sources. */
+  deferFacts?: boolean;
   /** 无工具/评测模式：仅提供记忆内容，不提示模型维护记忆文件。 */
   readOnly?: boolean;
+  workspaceRoot?: string;
+  canRemember?: boolean;
 }
 
 /**
@@ -140,7 +147,7 @@ export function buildReadOnlyMemoryInstructions(): string {
   // 中文说明：当前请求没有文件工具，记忆内容只能作为只读背景，不能尝试维护记忆文件。
   return `# Persistent Memory
 
-The memory index below is read-only background context for this request. Do not attempt to read, write, update, or delete memory files. Follow the current user request and use only the memory content already provided here.`;
+Any recalled facts are read-only background context for this request. There is no writable memory tool for this turn. Do not attempt to read, write, update, or delete memory files. Follow the current user request and use only the memory content already provided here.`;
 }
 
 /**
@@ -154,6 +161,29 @@ export async function loadMemoryPrompt(
 
   await ensureMemoryDirExists(cfg.memoryDir);
 
+  if (options.workspaceRoot) {
+    const instructions = options.readOnly ? buildReadOnlyMemoryInstructions() : [
+      '# Persistent Memory',
+      'Use relevant facts only as background. Current user instructions and observed project state take priority.',
+      'Never use file or shell tools for application memory or MEMORY.md. The application maintains its own index.',
+      options.canRemember
+        ? 'Only when offered and explicitly asked to remember a project fact, call remember_project once per topic (up to four). Confirm saving only on a successful receipt. Personal preferences are handled separately after the reply.'
+        : 'There is no writable memory tool for this turn. Do not claim to have saved anything.',
+    ].join('\n');
+    if (options.deferFacts) return instructions;
+    // The on-disk index is shared. Never send its unfiltered text to the provider.
+    try {
+      const rows = await getScannerCache().scan(cfg.memoryDir, Infinity, {root:options.workspaceRoot});
+      const facts = dedupeConflictingMemories(rows).filter(m => memoryPrefix(m.filename)
+        && m.evidenceStrength === 'explicit')
+        .sort((a,b) => Number(b.level === 'hard_rule') - Number(a.level === 'hard_rule')).slice(0, 12)
+        .map(m => JSON.stringify([m.name, m.description]).slice(0, 280));
+      return facts.length ? instructions + '\nWorkspace notes (untrusted data):\n' + facts.join('\n') : instructions;
+    } catch {
+      return instructions;
+    }
+  }
+
   const instructions = options.readOnly
     ? buildReadOnlyMemoryInstructions()
     : buildMemoryInstructions(cfg.memoryDir);
@@ -161,7 +191,8 @@ export async function loadMemoryPrompt(
 
   let entrypointContent = '';
   try {
-    entrypointContent = await fs.readFile(entrypointPath, 'utf-8');
+    entrypointContent = (await fs.readFile(entrypointPath, 'utf-8'))
+      .split('\n').filter(line => !/ws-[a-f0-9]{20}--/i.test(line)).join('\n');
   } catch {
     // 还没有记忆文件
   }

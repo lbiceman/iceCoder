@@ -22,16 +22,18 @@
  */
 
 import type { MemoryHeader } from './types.js';
-import { scanMemoryFiles, formatMemoryManifest } from './memory-scanner.js';
+import { recordMemoryRecall } from './memory-revision.js';
 import { getScannerCache } from './memory-scanner-cache.js';
 import type { LLMAdapterInterface, UnifiedMessage } from '../../llm/types.js';
 import { parseLLMJsonObject } from './json-parser.js';
 import { getFactIndex, type FactEntry } from './memory-fact-index.js';
 import { tokenize, extractEntities } from './memory-tokenizer.js';
-import { memoryDecayFactor } from './memory-age.js';
+import { memoryDecayFactor, retirementReason } from './memory-age.js';
 import { promises as fs } from 'node:fs';
 import { writeFileAtomic } from './atomic-write.js';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { userRequestText } from '../../harness/harness-message-utils.js';
 import {
   type RelevanceGateConfig,
   DEFAULT_RELEVANCE_GATE_CONFIG,
@@ -39,8 +41,9 @@ import {
   DEFAULT_CONFIDENCE_FALLBACK,
   STALE_THRESHOLD_DAYS,
   EXPIRED_THRESHOLD_DAYS,
+  resolveUserMemoryDir,
 } from './memory-config.js';
-import { filterMemoriesByWorkspace } from './memory-workspace-filter.js';
+import { memoryPrefix } from './memory-workspace-filter.js';
 
 /** 时间范围加权倍数 */
 const TIME_RANGE_BOOST = 1.5;
@@ -88,7 +91,9 @@ const TAGS_JACCARD_THRESHOLD = 0.2;
  */
 /** 召回选项 */
 export interface RecallOptions {
-  /** 粗召回：降低过滤阈值，零命中时按活跃度兜底 */
+  /** Harness confirms the final evidence set after the provider accepts the request. */
+  deferAccounting?: boolean;
+  /** 粗召回降低过滤阈值，仍需有相关性证据。 */
   relaxed?: boolean;
   /** 当前工作区；用于丢掉明确属于其它项目的 project/feedback */
   workspaceRoot?: string;
@@ -133,7 +138,29 @@ export function filterByMemoryLevelForIntent(memories: MemoryHeader[], intent: R
   });
 }
 
-export function dedupeConflictingMemories(memories: MemoryHeader[]): MemoryHeader[] {
+/** A recall is not a confirmation. Expiry must use the last content edit, even
+ * when reading the file updates its counters. Keep explicit rules until retired. */
+export function memoryRetirements(memories: MemoryHeader[], now = Date.now()) {
+  const retired = new Map<string,string>();
+  const byPath = new Map(memories.map(m=>[path.resolve(m.filePath),m]));
+  for(const m of memories) {
+    const reason = retirementReason(m, now);
+    if (reason) retired.set(m.filePath, reason);
+    if(m.evidenceStrength!=='explicit' || m.level==='session_state')continue;
+    for(const file of m.supersedes??[]) {
+      if(!/^[^\\/]{1,180}\.md$/i.test(file))continue;
+      const prior=byPath.get(path.resolve(path.dirname(m.filePath),file));
+      if(!prior || memoryPrefix(prior.filename) !== memoryPrefix(m.filename)
+        || prior.mtimeMs>=m.mtimeMs || (prior.level==='hard_rule' && m.level!=='hard_rule')) continue;
+      retired.set(prior.filePath,'superseded by '+m.filename);
+    }
+  }
+  return retired;
+}
+
+export function dedupeConflictingMemories(candidates: MemoryHeader[]): MemoryHeader[] {
+  const retired = memoryRetirements(candidates);
+  const memories = candidates.filter(m=>!retired.has(m.filePath));
   const groups = new Map<string, MemoryHeader[]>();
   for (const memory of memories) {
     const key = conflictKey(memory);
@@ -144,10 +171,12 @@ export function dedupeConflictingMemories(memories: MemoryHeader[]): MemoryHeade
   }
 
   const suppressed = new Set<string>();
-  for (const group of groups.values()) {
+  for (const [key, group] of groups) {
     if (group.length <= 1) continue;
     const winner = [...group].sort(compareMemoryPriority)[0];
     for (const memory of group) {
+      // Sharing a tool does not make two explicit decisions mutually exclusive.
+      if (key.includes(':tool:') && memory.evidenceStrength === 'explicit') continue;
       if (memory.filePath !== winner.filePath) suppressed.add(memory.filePath);
     }
   }
@@ -156,8 +185,10 @@ export function dedupeConflictingMemories(memories: MemoryHeader[]): MemoryHeade
 
 function conflictKey(memory: MemoryHeader): string | null {
   if (!memory.level || !memory.evidenceStrength) return null;
-  const topicTag = memory.tags.find(tag => /^(pref|preference|rule|topic|tool|lang|framework):/.test(tag));
-  if (topicTag) return `${memory.level}:${topicTag.toLowerCase()}`;
+  // More specific decision keys outrank broad tool labels regardless of tag order.
+  const topicTag = [/^(pref|preference|rule):/i,/^topic:/i,/^tool:/i]
+    .map(re=>memory.tags.find(tag=>re.test(tag))).find(Boolean);
+  if (topicTag) return memory.level+':'+topicTag.toLowerCase().replace(/^preference:/,'pref:');
   if (!isConflictProneLevel(memory.level)) return null;
   const topic = inferPreferenceConflictTopic(memory);
   if (topic) return `${memory.level}:${topic}`;
@@ -186,6 +217,7 @@ function compareMemoryPriority(a: MemoryHeader, b: MemoryHeader): number {
   const evidenceRank: Record<string, number> = { explicit: 4, repeated: 3, inferred: 2, weak: 1 };
   const evidenceDelta = (evidenceRank[b.evidenceStrength] ?? 0) - (evidenceRank[a.evidenceStrength] ?? 0);
   if (evidenceDelta !== 0) return evidenceDelta;
+  if (a.evidenceStrength === 'explicit' && a.mtimeMs !== b.mtimeMs) return b.mtimeMs - a.mtimeMs;
   const confidenceDelta = b.confidence - a.confidence;
   if (confidenceDelta !== 0) return confidenceDelta;
   return b.mtimeMs - a.mtimeMs;
@@ -209,6 +241,19 @@ Guidelines:
 - **Fact selection**: From the selected files, pick only the specific facts most relevant to answering or executing the query. Limit to 30 facts total.
 - Return ONLY valid JSON, no other text.
 Example: {"selected": ["user_role.md", "feedback_testing.md"], "selected_facts": [{"id": "F1", "reasoning": "Directly answers the query about user role"}, {"id": "F5", "reasoning": "Provides context about testing preferences"}]}`;
+
+/** Share the same project/user precedence for fresh recall and retained context. */
+export async function scanRecallSources(memoryDir: string, workspaceRoot?: string): Promise<MemoryHeader[]> {
+  const scanner = getScannerCache();
+  const userDir = resolveUserMemoryDir();
+  const includeUser = !!path.relative(memoryDir, userDir);
+  const [local, global] = await Promise.all([
+    scanner.scan(memoryDir, Infinity, {root:workspaceRoot}),
+    includeUser ? scanner.scan(userDir, Infinity, {root:workspaceRoot}).catch(() => []) : [],
+  ]);
+  const names = new Set(local.map(m => m.filename));
+  return [...local, ...global.filter(m => !names.has(m.filename))];
+}
 
 /**
  * LLM 驱动的记忆召回。
@@ -235,44 +280,15 @@ export async function recallRelevantMemories(
   const scoreThreshold = relaxed ? 0.01 : SCORE_FILTER_THRESHOLD;
   const startTime = Date.now();
 
-  // ── 空目录快速跳过 ──
-  // 如果扫描缓存已知该目录为空（且未过期），直接返回，避免重复扫描
-  const scannerCache = getScannerCache();
-  const cachedCount = scannerCache.getCachedCount(memoryDir);
-  if (cachedCount === 0) {
-    return { memories: [], facts: [], duration: Date.now() - startTime, usedLLM: false };
-  }
-
-  // 扫描记忆文件（项目级 + 用户级，使用扫描缓存）
-  const allMemories = await scannerCache.scan(memoryDir, 200);
-  // 用户级记忆：只在非测试环境且目录存在时扫描
-  if (!memoryDir.includes('__test') && !memoryDir.includes('nonexistent')) {
-    const userMemoryDir = path.resolve(process.env.ICE_USER_MEMORY_DIR ?? 'data/user-memory');
-    const resolvedMemoryDir = path.resolve(memoryDir);
-    if (resolvedMemoryDir !== userMemoryDir) {
-      try {
-        const userMemories = await scannerCache.scan(userMemoryDir, 50);
-        const seen = new Set(allMemories.map(m => m.filename));
-        for (const um of userMemories) {
-          if (!seen.has(um.filename)) {
-            allMemories.push(um);
-          }
-        }
-      } catch { /* 用户级目录不存在，正常 */ }
-    }
-  }
-  const memories = allMemories.filter(m => !alreadySurfaced.has(m.filePath));
+  const allMemories = await scanRecallSources(memoryDir, options?.workspaceRoot);
 
   // 过滤极低置信度和不适合当前任务类型的记忆（减少噪声，降低幻觉）
   const filteredMemories = dedupeConflictingMemories(
-    filterMemoriesByWorkspace(
-      filterByMemoryLevelForIntent(
-        memories.filter(m => m.confidence >= confidenceThreshold),
-        inferRecallIntent(query),
-      ),
-      options?.workspaceRoot,
+    filterByMemoryLevelForIntent(
+      allMemories.filter(m => m.confidence >= confidenceThreshold),
+      inferRecallIntent(query),
     ),
-  );
+  ).filter(m => !alreadySurfaced.has(m.filePath));
 
   if (filteredMemories.length === 0) {
     return { memories: [], facts: [], duration: Date.now() - startTime, usedLLM: false };
@@ -292,12 +308,11 @@ export async function recallRelevantMemories(
   // 构建 Fact Index（缓存，mtime 失效）
   // FactIndex 现在自行管理文件内容缓存，无需外部读取
   const factIndex = getFactIndex();
-  await factIndex.buildIndex(filteredMemories);
 
   // 如果有 LLM 适配器且候选数足够，使用 LLM 召回（v7：一次调用同时选文件和精排 facts）
   // 先关键词粗筛，缩小 LLM 候选池
   const llmPoolLimit = Math.max(maxResults * COARSE_LIMIT_MULTIPLIER, COARSE_LIMIT_MIN);
-  const llmCandidatePool = filteredMemories.length > llmPoolLimit
+  const llmCandidatePool = llmAdapter && filteredMemories.length > llmPoolLimit
     ? keywordFallback(
       query,
       filteredMemories,
@@ -311,6 +326,8 @@ export async function recallRelevantMemories(
     : filteredMemories;
 
   if (llmAdapter && llmCandidatePool.length >= LLM_RECALL_MIN_CANDIDATES) {
+    // Full documents are only needed for the shortlist. Keyword recall reads its winners below.
+    await factIndex.buildIndex(llmCandidatePool);
     const timeoutMs = options?.sideQueryTimeoutMs ?? LLM_RECALL_TIMEOUT_MS;
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -335,16 +352,17 @@ export async function recallRelevantMemories(
       ]);
       // ── 关联扩展（1 跳）──
       const expanded = expandRelatedMemories(llmResult.selectedMemories, filteredMemories, alreadySurfaced);
-      const allSelected = [...llmResult.selectedMemories, ...expanded];
+      const allSelected = [...llmResult.selectedMemories, ...expanded].slice(0, maxResults);
       if (allSelected.length > 0) {
         // 如果有关联扩展的文件，补充它们的 facts
         let selectedFacts = llmResult.selectedFacts;
-        if (expanded.length > 0) {
-          const expandedFacts = await extractFactsFromSelected(query, expanded, factIndex);
+        const added = allSelected.slice(llmResult.selectedMemories.length);
+        if (added.length > 0) {
+          const expandedFacts = await extractFactsFromSelected(query, added, factIndex);
           selectedFacts = [...selectedFacts, ...expandedFacts].slice(0, FACT_SELECTION_LIMIT);
         }
         // 异步更新召回计数（不阻塞返回）
-        updateRecallMetadata(allSelected).catch(() => {});
+        if (!options?.deferAccounting) updateRecallMetadata(allSelected).catch(() => {});
         return {
           memories: allSelected,
           facts: selectedFacts,
@@ -362,7 +380,7 @@ export async function recallRelevantMemories(
   }
 
   // 回退：关键词匹配
-  let fallbackResults = keywordFallback(
+  const fallbackResults = keywordFallback(
     query,
     filteredMemories,
     maxResults,
@@ -372,15 +390,13 @@ export async function recallRelevantMemories(
     topicSwitched,
     scoreThreshold,
   );
-  if (relaxed && fallbackResults.length === 0 && filteredMemories.length > 0) {
-    fallbackResults = recallActivityFallback(filteredMemories, maxResults);
-  }
+  // Popularity alone is not evidence that an unrelated preference applies to the current query.
   // ── 关联扩展（关键词回退路径也支持）──
   const fallbackExpanded = expandRelatedMemories(fallbackResults, filteredMemories, alreadySurfaced);
-  const allFallback = [...fallbackResults, ...fallbackExpanded];
+  const allFallback = [...fallbackResults, ...fallbackExpanded].slice(0, maxResults);
   const fallbackFacts = await extractFactsFromSelected(query, allFallback, factIndex);
   // 异步更新召回计数
-  updateRecallMetadata(allFallback).catch(() => {});
+  if (!options?.deferAccounting) updateRecallMetadata(allFallback).catch(() => {});
   return {
     memories: allFallback,
     facts: fallbackFacts,
@@ -458,7 +474,7 @@ async function llmSelectAndRankMemories(
 
   try {
     // 解析选中的文件
-    const selectedFilenames = parsed.selected
+    const selectedFilenames = [...new Set(parsed.selected)]
       .filter((f: string) => validFilenames.has(f))
       .slice(0, maxResults);
 
@@ -471,9 +487,10 @@ async function llmSelectAndRankMemories(
     let selectedFacts: FactEntry[] = [];
     if (parsed.selected_facts && factIdMap.size > 0) {
       const factEntries: FactEntry[] = [];
-      for (const sf of parsed.selected_facts) {
-        const fact = factIdMap.get(sf.id);
-        if (fact) factEntries.push(fact);
+      const selectedPaths = new Set(selectedMemories.map(m => m.filePath));
+      for (const id of new Set(parsed.selected_facts.map(sf => sf?.id))) {
+        const fact = factIdMap.get(id);
+        if (fact && selectedPaths.has(fact.sourceFilePath)) factEntries.push(fact);
       }
       if (factEntries.length > 0) {
         selectedFacts = factEntries.slice(0, FACT_SELECTION_LIMIT);
@@ -790,6 +807,11 @@ function computeTimeBoost(memory: MemoryHeader, range: TimeRange): number {
 
 // ─── v5: TF-IDF 加权 ───
 
+function searchableLabels(memory: MemoryHeader): string {
+  const tags = (memory.tags ?? []).filter(t => !/^project:/i.test(t)).map(t => t.replace(/^[^:]+:/, ''));
+  return [memory.name, ...tags].filter(Boolean).join(' ');
+}
+
 /**
  * 构建逆文档频率（IDF）表。
  *
@@ -810,6 +832,7 @@ export function buildIdfMap(memories: MemoryHeader[]): Map<string, number> {
     const docTokens = new Set<string>();
     for (const t of tokenize(mem.description ?? '')) docTokens.add(t);
     for (const t of tokenize(mem.filename)) docTokens.add(t);
+    for (const t of tokenize(searchableLabels(mem))) docTokens.add(t);
     for (const t of tokenize(mem.contentPreview ?? '')) docTokens.add(t);
 
     for (const token of docTokens) {
@@ -845,15 +868,10 @@ let idfCache: IdfCacheEntry | null = null;
  */
 function computeMemoriesFingerprint(memories: MemoryHeader[]): string {
   const sorted = memories
-    .map(m => `${m.filename}:${m.mtimeMs}`)
+    .map(m => JSON.stringify([m.filePath, m.filename, m.mtimeMs, m.description, m.contentPreview, m.tags, m.name]))
     .sort()
     .join('|');
-  // 简单 hash：将完整字符串压缩为确定性短字符串
-  let hash = 0;
-  for (let i = 0; i < sorted.length; i++) {
-    hash = ((hash << 5) - hash + sorted.charCodeAt(i)) | 0;
-  }
-  return `${memories.length}:${Math.abs(hash).toString(36)}`;
+  return createHash('sha256').update(sorted).digest('hex');
 }
 
 /**
@@ -899,17 +917,6 @@ export function invalidateIdfCache(): void {
  * - TF-IDF 加权：稀有 token 命中权重更高（"typescript" > "the"）
  * - description/filename 命中权重 ×2（比 contentPreview 更重要）
  */
-/** 粗召回零命中时按活跃度兜底 */
-function recallActivityFallback(memories: MemoryHeader[], maxResults: number): MemoryHeader[] {
-  return [...memories]
-    .sort((a, b) => {
-      const scoreA = (a.recallCount || 0) * 2 + (a.confidence || 0.5) + (a.type === 'user' ? 1.5 : 0);
-      const scoreB = (b.recallCount || 0) * 2 + (b.confidence || 0.5) + (b.type === 'user' ? 1.5 : 0);
-      return scoreB - scoreA;
-    })
-    .slice(0, maxResults);
-}
-
 function keywordFallback(
   query: string,
   memories: MemoryHeader[],
@@ -920,7 +927,8 @@ function keywordFallback(
   topicSwitched: boolean = false,
   scoreFilterThreshold: number = SCORE_FILTER_THRESHOLD,
 ): MemoryHeader[] {
-  const queryLower = query.toLowerCase();
+  const queryLower = query.trim().toLowerCase();
+  if (!queryLower || maxResults <= 0) return [];
   const queryTokens = tokenize(query);
 
   // v6: 提取实体名（大写开头的连续英文词），用于精确匹配加权
@@ -957,7 +965,7 @@ function keywordFallback(
     } else {
       // v5: TF-IDF 加权 token 匹配
       const descTokens = tokenize(memory.description ?? '');
-      const filenameTokens = tokenize(memory.filename);
+      const filenameTokens = tokenize(memory.filename + ' ' + searchableLabels(memory));
       const previewTokens = tokenize(memory.contentPreview ?? '');
 
       let weightedHits = 0;
@@ -1111,31 +1119,14 @@ async function flushRecallMetadata(): Promise<void> {
 
   for (const [filePath, { count, lastRecalledAt }] of updates) {
     try {
+      const before = await fs.stat(filePath);
       const content = await fs.readFile(filePath, 'utf-8');
-
-      let updated = content;
-      if (updated.includes('recallCount:')) {
-        // 读取当前值并加上增量
-        const currentMatch = updated.match(/recallCount:\s*(\d+)/);
-        const currentCount = currentMatch ? parseInt(currentMatch[1], 10) : 0;
-        updated = updated.replace(/recallCount:\s*\d+/, `recallCount: ${currentCount + count}`);
-      } else {
-        const fmEnd = updated.indexOf('---', updated.indexOf('---') + 3);
-        if (fmEnd > 0) {
-          updated = updated.slice(0, fmEnd) + `recallCount: ${count}\n` + updated.slice(fmEnd);
-        }
-      }
-      if (updated.includes('lastRecalledAt:')) {
-        updated = updated.replace(/lastRecalledAt:\s*\S+/, `lastRecalledAt: ${lastRecalledAt}`);
-      } else {
-        const fmEnd = updated.indexOf('---', updated.indexOf('---') + 3);
-        if (fmEnd > 0) {
-          updated = updated.slice(0, fmEnd) + `lastRecalledAt: ${lastRecalledAt}\n` + updated.slice(fmEnd);
-        }
-      }
+      const updated = recordMemoryRecall(content, before.mtimeMs, count, lastRecalledAt);
 
       if (updated !== content) {
         // 原子写：避免与 dream/extractor 并发改同一 frontmatter 时写入中途崩溃损坏文件（P1-14）。
+        const current = await fs.stat(filePath);
+        if (before.mtimeMs !== current.mtimeMs || before.size !== current.size || before.ino !== current.ino) continue;
         await writeFileAtomic(filePath, updated, 'utf-8');
       }
     } catch (err) {
@@ -1151,7 +1142,7 @@ async function flushRecallMetadata(): Promise<void> {
 }
 
 /** 记录召回计数到内存（不立即写文件） */
-function updateRecallMetadata(memories: MemoryHeader[]): Promise<void> {
+export function updateRecallMetadata(memories: MemoryHeader[]): Promise<void> {
   const now = new Date().toISOString();
   for (const mem of memories) {
     const existing = pendingUpdates.get(mem.filePath);
@@ -1236,8 +1227,20 @@ export function expandRelatedMemories(
  * 计算两组 tags 的 Jaccard 系数。
  */
 function computeTagJaccard(tagsA: string[], tagsB: string[]): number {
-  const setA = new Set(tagsA.map(t => t.trim().toLowerCase()));
-  const setB = new Set(tagsB.map(t => t.trim().toLowerCase()));
+  // A workspace is a retrieval boundary. It says nothing about whether two facts are related.
+  const related = (tags: string[]) => new Set(tags.map(t => t.trim().toLowerCase())
+    .filter(t => t && !/^(?:project|workspace|organization):/.test(t)));
+  const specific = (tags: Set<string>) =>
+    new Set([...tags].filter(t => !/^(?:lang|platform):/.test(t)));
+  let setA = related(tagsA);
+  let setB = related(tagsB);
+  // Keep language-only notes discoverable. Two specific notes need a topic in common.
+  const topicsA = specific(setA);
+  const topicsB = specific(setB);
+  if (topicsA.size && topicsB.size) {
+    setA = topicsA;
+    setB = topicsB;
+  }
   let intersection = 0;
   for (const tag of setA) {
     if (setB.has(tag)) intersection++;
@@ -1375,7 +1378,11 @@ async function extractFactsFromSelected(
  * 合并用户消息和助手消息的文本内容，统一 tokenize。
  */
 function extractContextKeywords(messages: UnifiedMessage[], maxMessages: number): Set<string> {
-  const recentMessages = messages.slice(-maxMessages);
+  const recentMessages = messages
+    .map(m => m.role === 'user' ? { ...m, content: userRequestText(m) } : m)
+    .filter(m => (m.role === 'user' || m.role === 'assistant') && m.content)
+    .slice(-maxMessages)
+    .reverse();
   const combinedText = recentMessages
     .map(m => {
       if (typeof m.content === 'string') return m.content;
@@ -1407,7 +1414,7 @@ function hasKeywordOverlap(
 
   // 构建记忆的关键词集合：tags + description + contentPreview
   const memoryText = [
-    memory.tags.join(' '),
+    searchableLabels(memory), memory.filename,
     memory.description || '',
     memory.contentPreview || '',
   ].join(' ');
@@ -1479,7 +1486,7 @@ Return ONLY the JSON object, no other text.`;
       const indices: number[] = parsed.relevant || [];
       return new Set(
         indices
-          .filter(i => i >= 1 && i <= memories.length)
+          .filter(i => Number.isInteger(i) && i >= 1 && i <= memories.length)
           .map(i => i - 1),
       );
     }
@@ -1487,8 +1494,8 @@ Return ONLY the JSON object, no other text.`;
     console.debug('[memory-recall] LLM relevance check failed:', err instanceof Error ? err.message : err);
   }
 
-  // Fallback: 全部通过
-  return new Set(memories.map((_, i) => i));
+  // Only keyword-confirmed entries survive malformed or failed side queries.
+  return new Set();
 }
 
 async function runRelevanceCheck(
@@ -1522,27 +1529,18 @@ async function runRelevanceCheck(
 
 /** rescue 结果缓存（LRU）：key = 过滤记忆 ID 哈希，value = rescue 后应召回的索引集 */
 const rescueCache = new Map<string, Set<number>>();
-/** 缓存最大条目数（从配置读取，运行时更新） */
-let rescueCacheMaxSize = 20;
-
-/**
- * 计算过滤记忆集的缓存键。
- * 基于排序后的文件名拼接，快速确定性哈希。
- */
-function rescueCacheKey(memories: MemoryHeader[]): string {
-  const sorted = memories.map(m => m.filename).sort().join('|');
-  let hash = 0;
-  for (let i = 0; i < sorted.length; i++) {
-    hash = ((hash << 5) - hash + sorted.charCodeAt(i)) | 0;
-  }
-  return `${memories.length}:${Math.abs(hash).toString(36)}`;
+// Indices refer to the exact order seen by the model. Reordering must be a cache miss.
+function rescueCacheKey(memories: MemoryHeader[], context: Set<string>, switched: boolean, threshold: number, hasModel: boolean): string {
+  return createHash('sha256').update(JSON.stringify([
+    [...context], switched, threshold, hasModel,
+    memories.map(m => [m.filePath, m.filename, m.mtimeMs, m.description, m.contentPreview, m.tags]),
+  ])).digest('hex');
 }
 
-/**
- * 向 rescue 缓存写入结果（LRU 淘汰）。
- */
-function setRescueCache(key: string, indices: Set<number>): void {
-  if (rescueCache.size >= rescueCacheMaxSize) {
+function setRescueCache(key: string, indices: Set<number>, limit: number): void {
+  if (limit <= 0 || !indices.size) return;
+  rescueCache.delete(key);
+  while (rescueCache.size >= limit) {
     // LRU：删除最早的条目
     const firstKey = rescueCache.keys().next().value;
     if (firstKey !== undefined) rescueCache.delete(firstKey);
@@ -1657,23 +1655,23 @@ export async function filterByContextRelevance(
   }
 
   // 通过率太低 → rescue（缓存 > 短预览匹配 > LLM）
-  rescueCacheMaxSize = cfg.rescueCacheSize || 20;
+  const previewThreshold = cfg.rescueShortPreviewThreshold || 500;
+  const limit = cfg.rescueCacheSize ?? 20;
 
   // 1. 检查 rescue 缓存
-  const cacheKey = rescueCacheKey(layer1Failed);
-  let layer2Indices = rescueCache.get(cacheKey);
+  const cacheKey = rescueCacheKey(layer1Failed, contextKeywords, topicSwitched, previewThreshold, !!llmAdapter);
+  let layer2Indices = limit > 0 ? rescueCache.get(cacheKey) : undefined;
 
   if (layer2Indices) {
     console.debug(`[memory-recall] Relevance gate: rescue cache hit`);
   } else {
     // 2. 短预览关键词匹配（避免 LLM 调用）
     const previewMatch = shortPreviewMatch(
-      layer1Failed, contextKeywords, cfg.rescueShortPreviewThreshold || 500,
+      layer1Failed, contextKeywords, previewThreshold,
     );
 
     if (previewMatch) {
       layer2Indices = previewMatch;
-      setRescueCache(cacheKey, layer2Indices);
     } else {
       // 3. LLM rescue（兜底）
       if (!llmAdapter) {
@@ -1682,10 +1680,10 @@ export async function filterByContextRelevance(
       }
       console.debug(`[memory-recall] Relevance gate: ${layer1Passed.length}/${memories.length} passed (${(passRate * 100).toFixed(0)}%), triggering LLM rescue`);
       layer2Indices = await runRelevanceCheck(layer1Failed, contextKeywords, llmAdapter, topicSwitched, sideQueryTimeoutMs);
-      setRescueCache(cacheKey, layer2Indices);
     }
   }
 
+  setRescueCache(cacheKey, layer2Indices, limit);
   const rescued = layer1Failed.filter((_, i) => layer2Indices!.has(i));
 
   const result = [...layer1Passed, ...rescued];

@@ -10,7 +10,10 @@ import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import path from 'path';
 import '../../cli/paths.js';
-import { resolveEffectiveWorkspaceRoot } from '../../harness/session-workspace-store.js';
+import { isPlausibleWorkspaceRoot } from '../../harness/workspace-lock.js';
+import { registerReviewRoutes } from './session-review.js';
+import { resolveEffectiveWorkspaceRoot, saveSessionWorkspace } from '../../harness/session-workspace-store.js';
+import { getRuntimeRestoreCoordinator } from '../../harness/runtime-restore-coordinator.js';
 import { getDefaultWorkDir } from '../../cli/paths.js';
 import { backfillPlaceholderSessionTitles } from '../session-title.js';
 import {
@@ -43,7 +46,12 @@ import {
   readSessionBgTasks,
   syncSessionBgTasksFromManager,
 } from '../../session/bg-tasks-store.js';
-import { loadCheckpointIndex } from '../../harness/intent-checkpoint-store.js';
+import { isSafeIntentMessageId, loadCheckpointIndex } from '../../harness/intent-checkpoint-store.js';
+import {
+  readChapterScene,
+  readChapterSceneDiff,
+  readChapterScenes,
+} from '../../harness/chapter-scene-read.js';
 import { readUiSessionMessages } from '../../harness/intent-checkpoint-capture.js';
 import { buildCheckpointChangedFiles, type CheckpointChangedFile } from '../session-changed-files.js';
 import { openWorkspaceChangedFile } from '../open-workspace-file.js';
@@ -134,16 +142,24 @@ async function ensureDir(): Promise<void> {
 async function buildWorkspaceIndex(sessionIds: string[]): Promise<{
   defaultWorkDir: string;
   workspaces: Record<string, string>;
+  activity: Record<string, number>;
 }> {
   const defaultWorkDir = getDefaultWorkDir();
   const workspaces: Record<string, string> = {};
+  const activity: Record<string, number> = {};
   await Promise.all(
     sessionIds.map(async (id) => {
+      if (!isSafeSessionId(id)) return;
       const ws = await resolveEffectiveWorkspaceRoot(SESSIONS_DIR, id, defaultWorkDir);
       workspaces[id] = ws.workspaceRoot;
+      // Older indexes can report zero messages for active chats. The UI transcript
+      // is atomically written as compact JSON (an empty session is exactly "[]").
+      // Read metadata only, without parsing long transcripts or changing the index.
+      const file = await fs.stat(path.join(SESSIONS_DIR, id + '.json')).catch(() => null);
+      if (file?.isFile()) activity[id] = file.size > 2 ? Math.round(file.mtimeMs) : 0;
     }),
   );
-  return { defaultWorkDir, workspaces };
+  return { defaultWorkDir, workspaces, activity };
 }
 
 const CHECKPOINT_PREVIEW_MAX = 140;
@@ -251,13 +267,16 @@ function rejectUnsafeSessionId(res: Response, sessionId: string): boolean {
 }
 
 /** 新建空会话并写入 index（REST 与定时任务共用）。 */
-export async function createSessionRecord(title: string): Promise<SessionMeta> {
+export async function createSessionRecord(title: string, workspaceRoot?: string): Promise<SessionMeta> {
   const id = randomUUID().slice(0, 8);
   const now = Date.now();
   const meta: SessionMeta = { id, title, createdAt: now, updatedAt: now, messageCount: 0 };
   await mutateSessionIndex(async (index) => {
     index.unshift(meta);
     await ensureDir();
+    if (workspaceRoot) await saveSessionWorkspace(SESSIONS_DIR, id, {
+      lockedRoot: workspaceRoot, lockedAt: new Date().toISOString(), changeCount: 0, referenceReads: [],
+    });
     await writeJsonArrayAtomic(path.join(SESSIONS_DIR, `${id}.json`), []);
     return index;
   });
@@ -315,7 +334,9 @@ export async function deleteSessionRecord(sessionId: string): Promise<boolean> {
     found = index.some(s => s.id === sessionId);
     if (!found) return index;
     // 先摘掉消息文件，避免并发 GET 对账时把已删会话补回 index
-    await fs.unlink(path.join(SESSIONS_DIR, `${sessionId}.json`)).catch(() => {});
+    await fs.unlink(path.join(SESSIONS_DIR, `${sessionId}.json`)).catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== 'ENOENT') throw err;
+    });
     return index.filter(s => s.id !== sessionId);
   });
   if (!found) return false;
@@ -339,7 +360,7 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
     let index = await ensureDefaultInIndex();
     index = await backfillPlaceholderSessionTitles(index);
     const sessionIds = index.map((s) => s.id);
-    const [{ defaultWorkDir, workspaces }, shellCollabActive, agentMode, activeSessionId, scheduledTasks] = await Promise.all([
+    const [{ defaultWorkDir, workspaces, activity }, shellCollabActive, agentMode, activeSessionId, scheduledTasks] = await Promise.all([
       buildWorkspaceIndex(sessionIds),
       buildShellCollabActiveIndex(sessionIds, SESSIONS_DIR),
       buildAgentModeIndex(sessionIds, SESSIONS_DIR),
@@ -349,7 +370,7 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
     let localUser = '';
     try { localUser = os.userInfo().username || ''; } catch { /* 无用户信息时侧栏用本地昵称 */ }
     res.json({
-      sessions: index,
+      sessions: index.map(entry => ({ ...entry, lastActivityAt: activity[entry.id] })),
       localUser,
       defaultWorkDir,
       workspaces,
@@ -365,9 +386,17 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
    * POST /api/sessions - 创建新会话
    */
   router.post('/', async (req: Request, res: Response): Promise<void> => {
-    const meta = await createSessionRecord((req.body?.title as string) || '新会话');
+    const project = req.body?.project;
+    if (project !== undefined && (typeof project !== 'string' || !path.isAbsolute(project)
+      || !isPlausibleWorkspaceRoot(project) || !(await fs.stat(project).catch(() => null))?.isDirectory())) {
+      res.status(400).json({ code: 'invalid_project_directory', error: '请选择存在的项目目录，并使用完整路径。' });
+      return;
+    }
+    const meta = await createSessionRecord((req.body?.title as string) || '新会话', project);
     res.json({ success: true, session: meta });
   });
+
+  registerReviewRoutes(router, { sessionsDir: SESSIONS_DIR, rejectUnsafeSessionId, createSessionRecord });
 
   /**
    * GET /api/sessions/workspace/:id - 获取会话有效工作目录
@@ -475,6 +504,77 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
     if (rejectUnsafeSessionId(res, id)) return;
     const timeline = await readCheckpointTimeline(id);
     res.json(timeline);
+  });
+
+  /**
+   * GET /api/sessions/:id/chapter-scenes
+   * 每一章的文件数和测试结果。由相邻检查点哈希现算，不落盘。
+   */
+  router.get('/:id/chapter-scenes', async (req: Request, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    const id = String(req.params.id || SESSION_ID);
+    if (rejectUnsafeSessionId(res, id)) return;
+    const chapters = await readChapterScenes(SESSIONS_DIR, id);
+    res.json({ chapters });
+  });
+
+  /** Preview the same file plan used by WebSocket restore, without changing the session. */
+  router.get('/:id/chapters/:messageId/restore-preview', async (req, res): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-store');
+    const id = String(req.params.id);
+    if (rejectUnsafeSessionId(res, id)) return;
+    const messageId = String(req.params.messageId);
+    if (!isSafeIntentMessageId(messageId)) {
+      res.status(400).json({ error: 'invalid message id' });
+      return;
+    }
+    try {
+      res.json(await getRuntimeRestoreCoordinator().preview({
+        requireWriteReceipts: true,
+        sessionDir: SESSIONS_DIR, sessionId: id, messageId, defaultWorkDir: getDefaultWorkDir(),
+      }));
+    } catch {
+      res.status(409).json({ error: 'Cannot read checkpoint' });
+    }
+  });
+
+  router.get('/:id/chapters/:messageId/scene', async (req: Request, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    const id = String(req.params.id || SESSION_ID);
+    if (rejectUnsafeSessionId(res, id)) return;
+    const messageId = String(req.params.messageId || '');
+    if (!isSafeIntentMessageId(messageId)) {
+      res.status(400).json({ error: 'invalid message id' });
+      return;
+    }
+    const scene = await readChapterScene(SESSIONS_DIR, id, messageId);
+    if (!scene) {
+      res.status(404).json({ error: 'chapter not found' });
+      return;
+    }
+    res.json(scene);
+  });
+
+  /**
+   * GET /api/sessions/:id/chapters/:messageId/scene/diff?path=
+   * 展开某一个文件时才读正文。
+   */
+  router.get('/:id/chapters/:messageId/scene/diff', async (req: Request, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+    const id = String(req.params.id || SESSION_ID);
+    if (rejectUnsafeSessionId(res, id)) return;
+    const messageId = String(req.params.messageId || '');
+    if (!isSafeIntentMessageId(messageId)) {
+      res.status(400).json({ error: 'invalid message id' });
+      return;
+    }
+    const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+    const diff = await readChapterSceneDiff(SESSIONS_DIR, id, messageId, relPath);
+    if (!diff) {
+      res.status(404).json({ error: 'diff not found' });
+      return;
+    }
+    res.json(diff);
   });
 
   /**
@@ -634,6 +734,28 @@ export function createSessionsRouter(deps: SessionsRouterDeps = {}): Router {
       ok: true,
       agents: messageId ? views.filter((v) => v.messageId === messageId) : views,
     });
+  });
+
+  router.post('/:id/agents/:agentId/messages', async (req: Request, res: Response): Promise<void> => {
+    const id = String(req.params.id);
+    const target = String(req.params.agentId);
+    if (rejectUnsafeSessionId(res,id)) return;
+    const text=req.body?.text;
+    const messageId=req.body?.messageId;
+    if(!req.is('application/json') || req.get('X-Ice-Team')!=='1' || !isValidAgentId(target)
+      || typeof text!=='string' || !text.trim() || text.length>1200 || typeof messageId!=='string' || !isValidAgentId(messageId)){
+      res.status(400).json({error:'Invalid team message'});
+      return;
+    }
+    const spawner=await liveAgentSpawner(id);
+    const {workspaceRoot}=await resolveEffectiveWorkspaceRoot(SESSIONS_DIR,id);
+    if(!spawner?.isLive(target)) {
+      res.status(409).json({error:'Agent is no longer running'});
+      return;
+    }
+    const result=await spawner.coordinate(workspaceRoot,'parent',{id:'ui-'+messageId,name:'agent_team',arguments:{action:'send',target,text}});
+    if(!result.success)res.status(409).json({error:result.error});
+    else res.json({queued:true});
   });
 
   /**

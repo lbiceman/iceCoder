@@ -76,7 +76,7 @@ function enteredMessage(name: string, toolCount: number): string {
   const tools = toolCount > 0
     ? `这一会话只会使用你为它勾选的 ${toolCount} 个工具。`
     : '这一会话没有勾选工具，只会根据提示词回答。';
-  return `已进入 Agent「${name}」。${tools}\n\n角色提示词优先于技能。点工作区左边芯片的 ×，或发送 /命令 exit 即可退出。`;
+  return `当前会话已切换到「${name}」。${tools}\n\n角色提示词优先于技能。点角色旁的 × 或发送 /命令 exit 可恢复编程助手。`;
 }
 
 function buildUserMessage(
@@ -240,7 +240,7 @@ export async function handleAgentModeExit(
       await appendMessages([userMessage], sessionId);
       broadcastToSession(sessionId, { type: 'user_message_appended', sessionId, message: userMessage });
     }
-    sendJSON(ws, { type: 'info', sessionId, message: '当前没有启用 Agent。' });
+    sendJSON(ws, { type: 'info', sessionId, message: '当前没有启用自定义 Agent。' });
     broadcastToSession(sessionId, {
       type: 'agent_mode_exited',
       sessionId,
@@ -254,7 +254,7 @@ export async function handleAgentModeExit(
   await setAgentMode(sessionId, null, SESSIONS_DIR);
   const agentMessage = {
     role: 'agent' as const,
-    content: `已退出 Agent「${name}」。`,
+    content: `已退出「${name}」，当前会话已恢复编程助手。`,
     id: randomUUID(),
     completedAt: now,
   };

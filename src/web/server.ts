@@ -241,14 +241,15 @@ export function startServer(app: Express, port: number): Promise<Server> {
 }
 
 async function startServerWithLoopbackProbe(app: Express, port: number): Promise<Server> {
+  const localOnly = process.env.ICE_LOOPBACK_ONLY === '1';
   let server = http.createServer(app);
   try {
-    await listenOnce(server, { port, host: '::', ipv6Only: false });
+    await listenOnce(server, localOnly ? { port, host: '127.0.0.1' } : { port, host: '::', ipv6Only: false });
   } catch {
     await closeHttpServer(server).catch(() => {});
     server = http.createServer(app);
     try {
-      await listenOnce(server, { port });
+      await listenOnce(server, localOnly ? { port, host: '127.0.0.1' } : { port });
     } catch (err) {
       await closeHttpServer(server).catch(() => {});
       const e = err as NodeJS.ErrnoException;
@@ -274,7 +275,7 @@ async function startServerWithLoopbackProbe(app: Express, port: number): Promise
 
   console.log(`API server listening on http://127.0.0.1:${actualPort}`);
 
-  if (!v6) {
+  if (!v6 && !localOnly) {
     console.warn(
       `[web] 「http://localhost:${actualPort}/」在本机 [::1]:${actualPort} 仍可能指向其它程序（你已看到 404）。`
         + ` 请使用 http://127.0.0.1:${actualPort}/ ，或换端口：iceCoder web -p <port> 或设置 PORT`,

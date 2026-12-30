@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 输入框上方浮动任务队列卡片。
@@ -42,7 +41,7 @@ export const ChatTaskQueue = (() => {
     let shown = 0;
     for (let i = 0; i < images.length && shown < 3; i++) {
       if (!isSafeImageSrc(images[i])) continue;
-      html += `<img class="chat-task-queue-thumb" src="${escapeHtml(images[i])}" alt="${escapeHtml(t('common.imageAlt'))}">`;
+      html += `<img class="chat-task-queue-thumb" role="button" tabindex="0" src="${escapeHtml(images[i])}" alt="${escapeHtml(t('common.imageAlt'))}">`;
       shown += 1;
     }
     if (images.length > shown && shown > 0) {

@@ -147,6 +147,8 @@ export interface BuildUserMessageWithImagesParams {
   imageAbsolutePaths: string[];
   imageDataUrls: string[];
   supportsVision: boolean;
+  /** 自定义角色与受限模式只推荐允许的附件读取工具。 */
+  allowedTools?: readonly string[];
 }
 
 export function buildUserMessageWithImages(params: BuildUserMessageWithImagesParams): {
@@ -155,16 +157,17 @@ export function buildUserMessageWithImages(params: BuildUserMessageWithImagesPar
 } {
   const { userText, filePaths, imageAbsolutePaths, imageDataUrls, supportsVision } = params;
 
-  const baseText = userText;
-
-  const fileHint = filePaths.length > 0
-    ? '请使用 parse_document 或 read_file 工具读取上述文件路径来分析文件内容。'
-    : '';
-
-  const imagePathHint = buildImagePathHint(imageAbsolutePaths, supportsVision);
-
-  const textParts = [baseText, fileHint, imagePathHint].filter(Boolean).join('\n\n');
-  const harnessUserMessage = textParts || baseText;
+  const canUse = (name: string) => !params.allowedTools || params.allowedTools.includes(name);
+  const readers = ['parse_document', 'read_file', 'open_file'].filter(canUse);
+  const fileHint = !filePaths.length ? '' : readers.length
+    ? `如需文件内容，请按文件类型选用 ${readers.join(' 或 ')}。`
+    : '附件路径不代表文件内容。没有适用的读取工具时，请用户粘贴需要处理的内容。';
+  const inline = supportsVision && imageDataUrls.length > 0;
+  const imagePathHint = !inline && imageAbsolutePaths.length && !canUse('image_read')
+    ? '当前无法读取图片，请用户提供图片中的文字或描述。'
+    : buildImagePathHint(imageAbsolutePaths, inline);
+  const textParts = [userText, fileHint, imagePathHint].filter(Boolean).join('\n\n');
+  const harnessUserMessage = textParts;
 
   if (imageDataUrls.length === 0) {
     return { content: harnessUserMessage, harnessUserMessage };

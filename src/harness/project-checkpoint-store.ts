@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, promises as fs } from 'node:fs';
 import path from 'node:path';
+import { publishDataFile } from '../runtime/data-write.js';
 
 import {
   PROJECT_CHECKPOINT_VERSION,
@@ -108,6 +109,7 @@ export function hasProjectCheckpointWriteState(sessionDir: string, sessionId: st
 export class ProjectCheckpointStore {
   readonly checkpointPath: string;
   readonly legacyBackupPath: string;
+  readonly previousPath: string;
   readonly recoveryDisplacedPath: string;
   readonly recoveryMarkerPath: string;
   readonly lockPath: string;
@@ -120,6 +122,7 @@ export class ProjectCheckpointStore {
     this.projectId = options.projectId ?? path.resolve(options.sessionDir);
     this.checkpointPath = path.join(options.sessionDir, `${this.sessionId}.checkpoint.json`);
     this.legacyBackupPath = `${this.checkpointPath}.legacy.backup.json`;
+    this.previousPath = this.checkpointPath + '.previous';
     this.recoveryDisplacedPath = `${this.checkpointPath}.replace`;
     this.recoveryMarkerPath = `${this.checkpointPath}.replace.json`;
     this.lockPath = `${this.checkpointPath}.lock`;
@@ -165,9 +168,13 @@ export class ProjectCheckpointStore {
           parsed = JSON.parse(raw);
         } catch (error) {
           await this.quarantineUnreadable('corrupt JSON', error);
-          return null;
+          return this.recoverPrevious();
         }
         if (isProjectCheckpointV3(parsed)) {
+          if (parsed.identity.sessionId !== this.sessionId) {
+            await this.quarantineUnreadable('wrong session');
+            return this.recoverPrevious();
+          }
           setLatest(this.writeState, parsed, fingerprint);
           this.writeState.generation = parsed.snapshotMeta.sequence ?? 0;
           return cloneProjectCheckpointV3(parsed);
@@ -176,7 +183,7 @@ export class ProjectCheckpointStore {
         // empty-adapted; callers would then persist a blank stand-in.
         if (isRecord(parsed) && parsed.version === PROJECT_CHECKPOINT_VERSION) {
           await this.quarantineUnreadable('v3 schema validation failed');
-          return null;
+          return this.recoverPrevious();
         }
         let checkpoint: ProjectCheckpointV3;
         try {
@@ -268,6 +275,12 @@ export class ProjectCheckpointStore {
         snapshot.snapshotMeta.parentGeneration = durableGeneration;
         snapshot.snapshotMeta.sequence = generation;
         if (!cached) await this.backupLegacyOnce();
+        if (!restoreOverride && durable && durable.identity.sessionId === this.sessionId
+            && durable.workspace.root === snapshot.workspace.root) {
+          await this.rotatePrevious(durable);
+        } else {
+          await fs.unlink(this.previousPath).catch(() => undefined);
+        }
         const hash = await this.recoverableReplace(snapshot);
         this.writeState.generation = generation;
         setLatest(this.writeState, snapshot, await this.durableFingerprint());
@@ -300,6 +313,7 @@ export class ProjectCheckpointStore {
         return;
       }
       await this.withFileLock(async () => {
+        await fs.unlink(this.previousPath).catch(() => undefined);
         await fs.unlink(this.checkpointPath).catch(() => undefined);
       });
     });
@@ -404,6 +418,42 @@ export class ProjectCheckpointStore {
     return `${this.checkpointPath}.corrupt.${Date.now()}`;
   }
 
+  private async rotatePrevious(durable: ProjectCheckpointV3): Promise<void> {
+    const tmp = this.previousPath + '.' + randomUUID() + '.tmp';
+    try {
+      const content = JSON.stringify(durable);
+      await fs.writeFile(tmp, sha256(content) + '\n' + content, { flag: 'wx' });
+      await publishDataFile(tmp, this.previousPath, undefined, 'session');
+    } catch (error) {
+      console.warn('[checkpoint] Could not rotate previous generation', errorMessage(error));
+      await fs.unlink(this.previousPath).catch(() => undefined);
+    } finally {
+      await fs.unlink(tmp).catch(() => undefined);
+    }
+  }
+
+  private async recoverPrevious(): Promise<ProjectCheckpointV3 | null> {
+    this.discardCachedLatest();
+    try {
+      const raw = await fs.readFile(this.previousPath, 'utf8');
+      const split = raw.indexOf('\n');
+      const content = raw.slice(split + 1);
+      if (split < 0 || sha256(content) !== raw.slice(0, split)) return null;
+      const previous: unknown = JSON.parse(content);
+      if (!isProjectCheckpointV3(previous) || previous.identity.sessionId !== this.sessionId) return null;
+      previous.extensions.recoveredPrevious = true;
+      previous.snapshotMeta.parentGeneration = previous.snapshotMeta.sequence ?? 0;
+      previous.snapshotMeta.sequence = previous.snapshotMeta.parentGeneration + 2;
+      await this.recoverableReplace(previous);
+      this.writeState.generation = previous.snapshotMeta.sequence;
+      setLatest(this.writeState, previous, await this.durableFingerprint());
+      return cloneProjectCheckpointV3(previous);
+    } catch (error) {
+      if (!isNodeError(error, 'ENOENT')) console.warn('[checkpoint] Previous generation unavailable', errorMessage(error));
+      return null;
+    }
+  }
+
   private async copyLegacyBackupOnce(): Promise<boolean> {
     try {
       await fs.copyFile(this.checkpointPath, this.legacyBackupPath, constants.COPYFILE_EXCL);
@@ -472,7 +522,7 @@ export class ProjectCheckpointStore {
         throw new Error('Temporary checkpoint verification failed');
       }
       try {
-        await fs.rename(tmp, this.checkpointPath);
+        await publishDataFile(tmp, this.checkpointPath, undefined, 'session');
       } catch (error) {
         if (!isWindowsReplaceError(error)) throw error;
         try {

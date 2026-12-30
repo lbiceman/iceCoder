@@ -1,5 +1,6 @@
 // @ts-nocheck
 import { t } from './i18n.ts';
+import { showWorkspace, useReviewPrompt } from './review-ui.ts';
 /**
  * 子 Agent 卡片：主 Agent 的 `task` 工具行渲染为卡片，实时展示子 Agent 的工具轨迹、计时与结果。
  *
@@ -43,6 +44,7 @@ export const ChatAgentCards = (() => {
     run_command: 'agent.runningCmd',
     fs_operation: 'agent.browsing',
     fetch_url: 'agent.opening',
+    browser: 'agent.opening',
     web_search: 'agent.searching',
   };
   const TERMINAL = { completed: 1, failed: 1, timeout: 1, max_rounds: 1, cancelled: 1 };
@@ -140,6 +142,7 @@ export const ChatAgentCards = (() => {
   function headMetaParts(view) {
     const parts = [];
     if (view.background) parts.push(t('agent.background'));
+    if (view.worktreeState) parts.push(t('agent.worktree.' + view.worktreeState));
     parts.push(statusText(view));
     const elapsed = elapsedOf(view);
     if (elapsed > 0) parts.push(formatElapsed(elapsed));
@@ -204,6 +207,10 @@ export const ChatAgentCards = (() => {
     head.appendChild(lease);
     head.appendChild(el('span', 'agent-card__meta'));
     const stop = el('button', 'agent-card__stop', t('agent.stop'));
+    const guide = el('button','agent-card__guide',t('agent.follow'));
+    guide.type='button';
+    guide.hidden=true;
+    head.appendChild(guide);
     stop.type = 'button';
     stop.hidden = true;
     head.appendChild(stop);
@@ -213,6 +220,48 @@ export const ChatAgentCards = (() => {
     const now = el('div', 'agent-card__now');
     now.hidden = true;
     card.appendChild(now);
+    const compose=el('form','agent-card__compose');
+    compose.hidden=true;
+    const field=el('input');
+    field.placeholder=t('agent.followHint');
+    field.ariaLabel=field.placeholder;
+    field.maxLength=1200;
+    const submit=el('button','',t('agent.sendNote'));
+    submit.type='submit';
+    const message=el('span','agent-card__receipt');
+    message.setAttribute('role','status');
+    compose.appendChild(field);
+    compose.appendChild(submit);
+    compose.appendChild(message);
+    card.appendChild(compose);
+    guide.addEventListener('click',ev=>{
+      ev.stopPropagation();
+      compose.hidden=!compose.hidden;
+      guide.setAttribute('aria-expanded',String(!compose.hidden));
+      if(!compose.hidden)field.focus();
+      notifyLayout(card);
+    });
+    let nonce='';
+    field.oninput=()=>{nonce='';message.textContent='';};
+    compose.onsubmit=async ev=>{
+      ev.preventDefault();
+      const sid=activeSessionId();
+      const target=card.getAttribute('data-agent-id');
+      if(!target||submit.disabled||!field.value.trim())return;
+      nonce ||= crypto.randomUUID?.() ?? Date.now()+'-'+Math.random().toString(36).slice(2);
+      field.disabled=submit.disabled=true;
+      try {
+        const response=await fetch('/api/sessions/'+encodeURIComponent(sid)+'/agents/'+encodeURIComponent(target)+'/messages',{
+          method:'POST',headers:{'Content-Type':'application/json','X-Ice-Team':'1'},
+          body:JSON.stringify({text:field.value,messageId:nonce}),
+        });
+        if(!response.ok || !(await response.json()).queued)throw new Error();
+        field.value='';
+        nonce='';
+        message.textContent=t('agent.noteQueued');
+      }catch{message.textContent=t('agent.noteFailed');}
+      finally{field.disabled=submit.disabled=false;}
+    };
     now.addEventListener('click', () => onHeadClick(card));
 
     const body = el('div', 'agent-card__body');
@@ -238,6 +287,7 @@ export const ChatAgentCards = (() => {
       onHeadClick(card);
     });
     head.addEventListener('keydown', (ev) => {
+      if (ev.target !== head) return;
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         onHeadClick(card);
@@ -359,6 +409,10 @@ export const ChatAgentCards = (() => {
     const stop = card.querySelector('.agent-card__stop');
     const running = view.status === 'running' || view.status === 'queued';
     stop.hidden = !running;
+    const guide=card.querySelector('.agent-card__guide');
+    if(guide)guide.hidden=!running;
+    const compose=card.querySelector('.agent-card__compose');
+    if(compose&&!running)compose.hidden=true;
     if (running && stop.disabled && stop.getAttribute('data-stopping') !== '1') stop.disabled = false;
     if (!running) {
       stop.disabled = false;
@@ -467,10 +521,32 @@ export const ChatAgentCards = (() => {
   /** 结果区：报告、改动文件、命令、用量、打开子会话；卡片与移动端抽屉共用 */
   function fillResult(box, state, opts) {
     const view = state.view;
+    const session = activeSessionId();
     const detail = state.detail;
     const errorText = view.error || (detail && detail.statusReason) || '';
     if (errorText) box.appendChild(el('div', 'agent-card__error', errorText));
 
+    if (view.worktreeRoot && view.worktreeState !== 'merged') {
+      const conflicts = view.worktreeConflicts;
+      if (Array.isArray(conflicts) && conflicts.length) {
+        box.appendChild(el('div', 'agent-card__section-title', t('agent.worktree.conflicts', {n:conflicts.length})));
+        for (const path of conflicts) {
+          const inspect = el('button','agent-card__file');
+          inspect.type = 'button';
+          inspect.appendChild(el('span','agent-card__file-path',path));
+          inspect.title = path;
+          inspect.addEventListener('click', ev => {
+            ev.stopPropagation();
+            if (session !== activeSessionId()) return;
+            window.ChatAgentDrawer?.close?.();
+            void showWorkspace('file',path);
+          });
+          box.appendChild(inspect);
+        }
+      }
+      box.appendChild(el('div', 'agent-card__section-title', t('agent.worktree.path')));
+      box.appendChild(el('code', 'agent-card__report', view.worktreeRoot));
+    }
     const report = (detail && detail.report) || view.reportPreview || '';
     if (report) {
       box.appendChild(el('div', 'agent-card__section-title', t('agent.report')));
@@ -516,6 +592,18 @@ export const ChatAgentCards = (() => {
 
     const foot = el('div', 'agent-card__foot');
     foot.appendChild(el('span', 'agent-card__usage', t('agent.rounds', { rounds: view.rounds || 0, tokens: formatTokens(view.tokens) })));
+    if ((view.interrupted || ['failed','timeout','cancelled','max_rounds'].includes(view.status)) &&
+        /^[a-z0-9_.-]{1,128}$/i.test(view.agentId)) {
+      const resume = el('button', 'agent-card__open', t('agent.resumeDraft'));
+      resume.type = 'button';
+      resume.addEventListener('click', ev => {
+        ev.stopPropagation();
+        if (session !== activeSessionId() || !isTerminal(state.view) || state.view.status === 'completed') return;
+        window.ChatAgentDrawer?.close?.();
+        useReviewPrompt(t('agent.resumePrompt',{id:view.agentId}));
+      });
+      foot.appendChild(resume);
+    }
     if (opts && opts.withOpenSession) {
       const open = el('button', 'agent-card__open', t('agent.openSession'));
       open.type = 'button';
@@ -734,6 +822,32 @@ export const ChatAgentCards = (() => {
   // 数据入口
   // ---------------------------------------------------------------------------
 
+  let summaryQueued = false;
+  function notifySummary() {
+    if (summaryQueued || !window.dispatchEvent) return;
+    summaryQueued = true;
+    queueMicrotask(() => {
+      summaryQueued = false;
+      window.dispatchEvent(new Event('ice:agents-changed'));
+    });
+  }
+
+  function summary() {
+    return Object.values(agents).map(state => state.view).filter(Boolean).reverse()
+      .sort((a, b) => summaryPriority(a) - summaryPriority(b))
+      .map(view => ({
+        id: view.agentId, name: view.description || typeLabel(view.type),
+        state: view.interrupted ? 'failed' : view.status,
+        label: view.worktreeConflicts?.length ? t('agent.mergeConflict') : statusText(view),
+      }));
+  }
+
+  function summaryPriority(view) {
+    if (view.worktreeConflicts?.length || view.interrupted) return 0;
+    if (!isTerminal(view)) return 1;
+    return view.status === 'completed' ? 3 : 2;
+  }
+
   function applyView(view) {
     if (!view || !view.agentId) return;
     const state = ensureState(view.agentId);
@@ -742,6 +856,7 @@ export const ChatAgentCards = (() => {
     if (becameTerminal) state.detail = null;
     if (view.parentToolCallId) byParentCall[view.parentToolCallId] = view.agentId;
     renderAll(state);
+    notifySummary();
   }
 
   function upsertRow(state, row) {
@@ -868,26 +983,30 @@ export const ChatAgentCards = (() => {
   function scheduleHistoryFetch() {
     const sid = activeSessionId();
     const now = Date.now();
-    if (historyFetch.pending) return;
-    if (historyFetch.sid === sid && now - historyFetch.at < HISTORY_REFETCH_GAP_MS) return;
-    historyFetch = { sid, at: now, pending: true };
+    if (historyFetch.sid === sid && (historyFetch.pending || now - historyFetch.at < HISTORY_REFETCH_GAP_MS)) return;
+    const request = { sid, at: now, pending: true };
+    historyFetch = request;
+    // The same session can be reopened while its previous request is still in flight.
+    const previous = new Map(Object.values(agents).map(state => [state.agentId, state.view]));
     setTimeout(() => {
+      if (request !== historyFetch) return;
       fetch(`/api/sessions/${encodeURIComponent(sid)}/agents`, { cache: 'no-store' })
         .then((res) => (res.ok ? res.json() : null))
         .then((body) => {
-          historyFetch.pending = false;
-          historyFetch.at = Date.now();
+          if (request !== historyFetch) return;
+          request.pending = false;
+          request.at = Date.now();
           if (!body || !Array.isArray(body.agents) || sid !== activeSessionId()) return;
           for (let i = 0; i < body.agents.length; i++) {
             const view = body.agents[i];
-            const state = ensureState(view.agentId);
-            const liveNewer = state.view && !isTerminal(state.view) && isTerminal(view) === false;
-            if (liveNewer) continue;
+            if (!view?.agentId) continue;
+            const live = agents[view.agentId]?.view;
+            if (live && (live !== previous.get(view.agentId) || isTerminal(live) || !isTerminal(view))) continue;
             applyView(view);
           }
         })
         .catch(() => {
-          historyFetch.pending = false;
+          request.pending = false;
         });
     }, 0);
   }
@@ -895,6 +1014,7 @@ export const ChatAgentCards = (() => {
   /** 会话切换：清掉上一会话的卡片状态 */
   function reset() {
     for (const id in agents) delete agents[id];
+    notifySummary();
     for (const k in byParentCall) delete byParentCall[k];
     historyFetch = { sid: '', at: 0, pending: false };
     if (tickTimer) {
@@ -921,6 +1041,8 @@ export const ChatAgentCards = (() => {
   }
 
   return {
+    summary,
+    refreshSummary: scheduleHistoryFetch,
     decorateTaskBlock,
     applyView,
     onAgentToolCall,

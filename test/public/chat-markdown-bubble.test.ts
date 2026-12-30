@@ -55,6 +55,24 @@ async function loadChat(page: Page) {
 }
 
 describe('助手气泡 Markdown 渲染', () => {
+  it('用户消息保留原文并可点开网址，流式回复和工具参数也能生成安全链接', async () => {
+    const page = await browser.newPage();
+    openPages.add(page);
+    await loadChat(page);
+    const text = '**原样** <img src=x> https://example.org/?a=1&b=2';
+    await page.evaluate(raw => {
+      const ui = (window as any).ChatUI;
+      ui.appendMessageEl({ role:'user', content:raw }, (s:string) => s);
+      ui.appendStreamChunk('参考素材 docs.example.com。', [], (s:string) => s);
+      ui.appendToolAction('fetch_url', 'https://docs.example.com/api', 'pending', 'fetch-1');
+    }, text);
+    expect(await page.locator('.user .msg-content').textContent()).toBe(text);
+    expect(await page.locator('.user .msg-content img, .user strong').count()).toBe(0);
+    expect(await page.locator('.user a').getAttribute('href')).toBe('https://example.org/?a=1&b=2');
+    expect(await page.locator('#streaming-msg a').getAttribute('href')).toBe('https://docs.example.com');
+    expect(await page.locator('.tool-detail a').getAttribute('href')).toBe('https://docs.example.com/api');
+  });
+
   it('只渲染助手正文，用户气泡和解析失败都保持原文', async () => {
     const page = await browser.newPage();
     openPages.add(page);

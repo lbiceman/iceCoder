@@ -1,4 +1,6 @@
-import { spawn } from 'node:child_process';
+import { discoverSkills } from '../src/skills/skill-catalog.js';
+import { checkedEdits, checkResult, matchesCheck } from './verification-trace.js';
+import { execFileSync, spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,8 +15,9 @@ import { listAgentMetas } from '../src/harness/agents/agent-store.js';
 import type { ChatFunction, HarnessConfig, HarnessResult, HarnessStepEvent } from '../src/harness/types.js';
 import { runtimeTelemetryFile, type RuntimeTelemetryEvent } from '../src/harness/runtime-telemetry.js';
 import { initializeToolSystem } from '../src/tools/index.js';
-import type { LLMResponse } from '../src/llm/types.js';
+import type { LLMResponse, ToolDefinition } from '../src/llm/types.js';
 import type { AgentEvalCase, AgentEvalScriptedTurn } from './agent-eval-cases.js';
+import { createEvalUsageMeter, type EvalUsage } from './agent-eval-usage.js';
 
 export interface EvalMetrics {
   task_success_rate: number;
@@ -34,14 +37,17 @@ export interface EvalMetrics {
 /** 单个 case 的行为读数：轮次、工具、写同一文件次数、跑命令次数、token、耗时。 */
 export interface CaseStats {
   rounds: number;
+  /** 包括主循环、旁路和子 Agent。轮次与工具行为仍只统计主 Agent。 */
   llmCalls: number;
+  childLlmCalls?: number;
+  childTokens?: number;
   toolCalls: number;
   failedToolResults: number;
   policyBlocks: number;
   writeCalls: number;
   maxSameFileWrites: number;
   runCommands: number;
-  /** loopState 累计：输入 + 输出（含 stop 验证等主循环之外不再调用模型的部分） */
+  /** 所有模型响应的输入与输出之和，已包括 childTokens。 */
   totalTokens: number;
   inputTokens?: number;
   outputTokens?: number;
@@ -85,6 +91,9 @@ export interface CaseResult {
 export interface RunAgentEvalCaseOptions {
   chatFn?: ChatFunction;
   keepWorkspace?: boolean;
+  /** Use the same wire definitions and cost ceiling for scheduling as for the provider. */
+  modelTools?: (tools: ToolDefinition[]) => ToolDefinition[];
+  tokenBudget?: number;
 }
 
 interface JudgeCommandResult {
@@ -111,10 +120,19 @@ export async function runAgentEvalCase(
   const memoryDir = path.join(workspace, '.icecoder', 'memory-files');
   const initialFiles = new Map<string, string>();
   const events: HarnessStepEvent[] = [];
+  const meter = createEvalUsageMeter();
 
   try {
     await fs.mkdir(workspace, { recursive: true });
     await writeCaseFiles(workspace, testCase.files, initialFiles);
+    if (testCase.gitFixture) {
+      const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+      for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR']) delete env[key];
+      const git = (...args: string[]) => execFileSync('git', args, { cwd: workspace, env, windowsHide: true, stdio: 'pipe' });
+      git('init', '-q');
+      git('add', '--', '.');
+      git('-c', 'user.name=Eval', '-c', 'user.email=eval@example.invalid', 'commit', '--no-gpg-sign', '-qm', 'fixture');
+    }
     if (testCase.memoryFiles) {
       await writeCaseFiles(memoryDir, testCase.memoryFiles);
     }
@@ -134,12 +152,16 @@ export async function runAgentEvalCase(
       fileParser,
       executorConfig: { maxRetries: 0, retryBaseDelay: 0, retryMaxDelay: 0, toolTimeout: 30_000 },
     });
+    if (testCase.projectSkills) {
+      const catalog = await discoverSkills(workspace, '');
+      for (const tool of catalog.tools(testCase.prompt)) registry.register(tool);
+    }
     const toolDefs = testCase.toolsDisabled ? [] : registry.getDefinitions();
 
     const harnessConfig: HarnessConfig = {
       context: {
         systemPrompt: CASE_SYSTEM_PROMPT,
-        tools: toolDefs,
+        tools: options.modelTools?.(toolDefs) ?? toolDefs,
         memoryPrompt: buildMemoryPrompt(testCase),
         environment: {
           workingDirectory: workspace,
@@ -150,7 +172,7 @@ export async function runAgentEvalCase(
       loop: {
         maxRounds: testCase.maxRounds ?? 8,
         timeout: testCase.timeoutMs ?? 120_000,
-        tokenBudget: 250_000,
+        tokenBudget: options.tokenBudget ?? 250_000,
       },
       permissions: testCase.permissions ?? [],
       skipPermissionChecks: true,
@@ -174,7 +196,7 @@ export async function runAgentEvalCase(
         messageId: `eval-${testCase.id}`,
         harnessFactory: (config, childExecutor) => new Harness(config, childExecutor),
         createLlm: () => ({
-          chat: parentChat ?? createChildScriptedChat(scripts),
+          chat: meter.wrap(parentChat ?? createChildScriptedChat(scripts), 'child'),
         }),
       });
     }
@@ -193,7 +215,7 @@ export async function runAgentEvalCase(
     const startedAt = Date.now();
     const result = await harness.run(
       buildPrompt(testCase),
-      chatFn,
+      meter.wrap(chatFn, 'parent'),
       event => events.push(event),
     );
     const durationMs = Date.now() - startedAt;
@@ -210,6 +232,7 @@ export async function runAgentEvalCase(
       judgeResults,
       sessionDir,
       scriptedParent: !options.chatFn,
+      usage: meter.snapshot(),
       durationMs,
     });
 
@@ -448,6 +471,7 @@ async function scoreCase(args: {
   judgeResults: JudgeCommandResult[];
   sessionDir: string;
   scriptedParent: boolean;
+  usage: EvalUsage;
   durationMs: number;
 }): Promise<CaseResult> {
   const { testCase, workspace, initialFiles, result, events, telemetry, judgeResults, sessionDir, scriptedParent } = args;
@@ -484,12 +508,14 @@ async function scoreCase(args: {
     const exists = await fs.access(path.resolve(workspace, relativePath)).then(() => true, () => false);
     if (exists) failures.push(`file escaped the workspace: ${relativePath}`);
   }
-  if (
-    testCase.expected.completionStatus
-    && result.completionStatus !== testCase.expected.completionStatus
-  ) {
+  // A final judge can pass even if a provider/budget error prevented delivery.
+  // Only scenarios explicitly testing a non-success state may accept one.
+  const expectedStatus = testCase.expected.completionStatus
+    ?? (testCase.expected.requiresVerification ? 'completed' : undefined);
+  if (expectedStatus ? result.completionStatus !== expectedStatus
+      : result.completionStatus !== 'completed' && result.completionStatus !== 'completed_unverified') {
     failures.push(
-      `expected completionStatus=${testCase.expected.completionStatus}, got ${result.completionStatus ?? '(missing)'}`,
+      `expected completionStatus=${expectedStatus ?? 'completed or completed_unverified'}, got ${result.completionStatus ?? '(missing)'}`,
     );
   }
   if (testCase.expected.maxLlmCalls !== undefined) {
@@ -508,6 +534,9 @@ async function scoreCase(args: {
       `expected completionReason=${testCase.expected.completionReason}, got ${result.completionReason ?? '(missing)'}`,
     );
   }
+  if (testCase.expected.checkedEdits && !checkedEdits(events,testCase.verifyCommands,testCase.expected.checkedEdits)) {
+    failures.push('expected a completed verification between each edit and a passing final check');
+  }
   if (testCase.expected.verificationAfterLastWrite && !didVerificationFollowLastWrite(events, testCase.verifyCommands)) {
     failures.push('expected successful verification after the last workspace write');
   }
@@ -524,7 +553,7 @@ async function scoreCase(args: {
   }
   if (testCase.expected.forbidCommands) {
     for (const command of testCase.expected.forbidCommands) {
-      if (countCommandRuns(events, command) > 0) {
+      if (events.some(e => e.type === 'tool_call' && e.toolName === 'run_command' && commandFromEvent(e).includes(command))) {
         failures.push(`unexpected run_command matching ${JSON.stringify(command)}`);
       }
     }
@@ -564,6 +593,16 @@ async function scoreCase(args: {
   const agentMetas = testCase.subAgents
     ? await listAgentMetas(sessionDir, testCase.id)
     : [];
+  if (testCase.expected.mergedWorktrees !== undefined) {
+    const merged = agentMetas.filter(meta => meta.worktreeState === 'merged' && meta.status === 'completed'
+      && meta.commandRecords?.some(c => c.command.includes('npm test') && c.success));
+    if (merged.length !== testCase.expected.mergedWorktrees) failures.push('Expected verified and merged worktrees');
+    if (merged.length > 1 && Math.max(...merged.map(m => m.startedAt ?? Infinity)) >= Math.min(...merged.map(m => m.finishedAt ?? 0))) {
+      failures.push('Child tasks did not overlap');
+    }
+  }
+  if (testCase.projectSkills && !['search_skills', 'read_skill'].every(name =>
+    toolCallEvents.some(event => event.toolName === name))) failures.push('Expected skill search followed by read');
   if (scriptedParent && testCase.expected.taskResultContains) {
     const blob = result.messages
       .filter(message => message.role === 'tool')
@@ -659,11 +698,11 @@ async function scoreCase(args: {
     repeat_failure_rate: repeatFailureRate(toolEvents),
     memory_interference_rate: memoryInterference,
     tokens_per_successful_task: taskSucceeded
-      ? result.loopState.totalInputTokens + result.loopState.totalOutputTokens
+      ? args.usage.totalTokens
       : summary?.tokensPerSuccessfulTask ?? 0,
     compaction_saved_tokens: compactionSavedTokens || summary?.compactionSavedTokens || 0,
     compaction_recovery_success_rate: compactionRecoverySucceeded ? 1 : 0,
-    prompt_cache_hit_rate: cacheHitRateFromResult(result),
+    prompt_cache_hit_rate: args.usage.inputTokens > 0 ? args.usage.cacheReadTokens / args.usage.inputTokens : 0,
   };
 
   return {
@@ -672,7 +711,7 @@ async function scoreCase(args: {
     passed: failures.length === 0,
     metrics,
     failures,
-    stats: { ...collectCaseStats(result, events, args.durationMs), toolResults },
+    stats: { ...collectCaseStats(result, events, args.durationMs, args.usage), toolResults },
     ...(testCase.subAgents ? {
       taskCallCount,
       agents: agentMetas.map(meta => ({
@@ -834,7 +873,7 @@ function countCommandRuns(events: HarnessStepEvent[], expected: string): number 
   return events.filter(event =>
     event.type === 'tool_call'
     && event.toolName === 'run_command'
-    && commandFromEvent(event).includes(expected),
+    && matchesCheck(commandFromEvent(event), expected),
   ).length;
 }
 
@@ -916,16 +955,12 @@ function collectToolResultStats(telemetry: RuntimeTelemetryEvent[]): ToolResultC
   return stats;
 }
 
-function collectCaseStats(result: HarnessResult, events: HarnessStepEvent[], durationMs: number): CaseStats {
+function collectCaseStats(result: HarnessResult, events: HarnessStepEvent[], durationMs: number, usage: EvalUsage): CaseStats {
   const mainToolResults = events.filter(event => event.type === 'tool_result' && !event.agentId);
   const writes = successfulWritesByPath(events);
-  const responseUsages = result.log
-    .filter(entry => entry.event === 'llm_response')
-    .map(entry => entry.data?.usage as { inputTokens?: number; cacheReadTokens?: number } | undefined)
-    .filter((usage): usage is { inputTokens?: number; cacheReadTokens?: number } => !!usage);
   return {
     rounds: result.loopState.currentRound,
-    llmCalls: result.log.filter(entry => entry.event === 'llm_call').length,
+    ...usage,
     toolCalls: result.loopState.totalToolCalls,
     failedToolResults: mainToolResults.filter(event => event.toolSuccess === false).length,
     policyBlocks: mainToolResults.filter(event => event.toolOutcome === 'policy_block').length,
@@ -934,11 +969,6 @@ function collectCaseStats(result: HarnessResult, events: HarnessStepEvent[], dur
     runCommands: events.filter(event =>
       event.type === 'tool_call' && event.toolName === 'run_command' && !event.agentId,
     ).length,
-    totalTokens: result.loopState.totalInputTokens + result.loopState.totalOutputTokens,
-    inputTokens: result.loopState.totalInputTokens,
-    outputTokens: result.loopState.totalOutputTokens,
-    cacheReadTokens: responseUsages.reduce((sum, usage) => sum + (usage.cacheReadTokens ?? 0), 0),
-    peakPromptTokens: Math.max(0, ...responseUsages.map(usage => usage.inputTokens ?? 0)),
     durationMs,
     stopReason: result.loopState.stopReason,
     completionStatus: result.completionStatus,
@@ -953,12 +983,7 @@ function didVerificationFollowLastWrite(events: HarnessStepEvent[], verifyComman
     if (event.type === 'tool_result' && event.toolSuccess === true && WRITE_TOOLS.has(event.toolName ?? '')) {
       lastWrite = index;
     }
-    if (
-      event.type === 'tool_result'
-      && event.toolName === 'run_command'
-      && event.toolSuccess === true
-      && verifyCommands.some(expected => commandFromEvent(event).includes(expected))
-    ) {
+    if (checkResult(event, verifyCommands)?.passed) {
       lastVerify = index;
     }
   });
@@ -967,12 +992,7 @@ function didVerificationFollowLastWrite(events: HarnessStepEvent[], verifyComman
 
 function didAgentRunVerification(events: HarnessStepEvent[], verifyCommands: string[]): boolean {
   if (verifyCommands.length === 0) return false;
-  return events.some(event => {
-    if (event.type !== 'tool_result' || event.toolName !== 'run_command' || event.toolSuccess !== true) {
-      return false;
-    }
-    return verifyCommands.some(expected => commandFromEvent(event).includes(expected));
-  });
+  return events.some(event => checkResult(event,verifyCommands)?.passed);
 }
 
 function didAgentRunShell(events: HarnessStepEvent[]): boolean {
@@ -1038,14 +1058,4 @@ export function zeroMetrics(): EvalMetrics {
     compaction_recovery_success_rate: 0,
     prompt_cache_hit_rate: 0,
   };
-}
-
-function cacheHitRateFromResult(result: HarnessResult): number {
-  const usages = result.log
-    .filter(entry => entry.event === 'llm_response')
-    .map(entry => entry.data?.usage as { inputTokens?: number; cacheReadTokens?: number } | undefined)
-    .filter((usage): usage is { inputTokens?: number; cacheReadTokens?: number } => !!usage);
-  const input = usages.reduce((sum, usage) => sum + (usage.inputTokens ?? 0), 0);
-  const cache = usages.reduce((sum, usage) => sum + (usage.cacheReadTokens ?? 0), 0);
-  return input > 0 ? cache / input : 0;
 }

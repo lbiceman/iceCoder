@@ -17,6 +17,7 @@ import type { AgentStatus } from './agent-result.js';
 export interface BackgroundAgentEntry {
   agentId: string;
   sessionId: string;
+  workspaceRoot?: string;
   /** 启动它的 task 工具调用 id（用于取回改动汇总） */
   toolCallId: string;
   type: string;
@@ -88,6 +89,20 @@ export class AgentBackgroundHub {
     const out = found.entry.output;
     this.remove(found.entry);
     return out;
+  }
+
+  /** A failed or cancelled provider call leaves the results available for the next run. */
+  pendingOutputs(sessionId: string): DrainedBackgroundResult[] {
+    return this.list(sessionId).flatMap(({agentId, toolCallId, output}) =>
+      output === undefined ? [] : [{agentId, toolCallId, output}]);
+  }
+
+  acknowledgeOutputs(sessionId: string, delivered: readonly DrainedBackgroundResult[]): void {
+    const bucket = this.bySession.get(sessionId);
+    for (const item of delivered) {
+      const entry = bucket?.get(item.agentId);
+      if (entry && entry.toolCallId === item.toolCallId && entry.output === item.output) this.remove(entry);
+    }
   }
 
   /** 取走该会话所有已结束、尚未注入的报告（取走的登记随之移除）。 */

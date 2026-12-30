@@ -10,7 +10,7 @@ import {
   resolveEnableSubAgents,
   resolveSkipPermissionChecks,
   writeEnableSubAgentsToMainConfig,
-  writeShellBlacklistToMainConfig,
+  writeSandboxEnabledToMainConfig,
   writeSkipPermissionChecksToMainConfig,
 } from '../../src/config/main-config.js';
 
@@ -78,19 +78,15 @@ describe('main-config', () => {
     expect(await readEnableSubAgentsFromMainConfig(configPath)).toBe(true);
   });
 
-  it('writeShellBlacklistToMainConfig persists patterns', async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'ice-config-'));
-    const configPath = path.join(dir, 'config.json');
-    await fs.writeFile(
-      configPath,
-      JSON.stringify({ providers: [] }, null, 2),
-      'utf-8',
-    );
-
-    const saved = await writeShellBlacklistToMainConfig(configPath, ['  rm\\s+-rf  ', '', 'git\\s+push']);
-    expect(saved).toEqual(['rm\\s+-rf', 'git\\s+push']);
-    const raw = JSON.parse(await fs.readFile(configPath, 'utf-8')) as { shellBlacklist?: string[] };
-    expect(raw.shellBlacklist).toEqual(['rm\\s+-rf', 'git\\s+push']);
+  it('migrates old shell rules without changing unrelated preferences', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(),'ice-config-'));
+    const file = path.join(dir,'config.json');
+    try {
+      await fs.writeFile(file,JSON.stringify({providers:[],shellBlacklist:['.*'],skipPermissionChecks:true}));
+      await writeSandboxEnabledToMainConfig(file,true);
+      expect(await readMainConfigFile(file)).toEqual({providers:[],sandboxEnabled:true,skipPermissionChecks:true});
+      await writeSandboxEnabledToMainConfig(file,false);
+      expect((await readMainConfigFile(file)).sandboxEnabled).toBe(false);
+    } finally { await fs.rm(dir,{recursive:true,force:true}); }
   });
-
 });

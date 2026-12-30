@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from '../i18n.ts';
 /**
  * 移动端会话列表抽屉：复用 ChatSessionStore，UI 对齐桌面侧栏会话区。

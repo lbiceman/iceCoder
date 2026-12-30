@@ -62,10 +62,35 @@ export function resolveMcpHttpUrl(config: MCPServerConfig): URL {
   try {
     parsed = new URL(raw);
   } catch {
-    throw new Error(`远程 MCP url 无效: ${raw}`);
+    throw new Error('远程 MCP url 无效');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`远程 MCP url 必须是 http(s) 地址: ${raw}`);
+    throw new Error('远程 MCP url 必须是 http(s) 地址');
+  }
+  if (parsed.username || parsed.password) throw new Error('请不要在 MCP 地址中携带账号或密码');
+  if (config.bearerTokenEnv !== undefined) {
+    if (typeof config.bearerTokenEnv !== 'string' || !/^ICE_MCP_[A-Z0-9_]{1,80}_TOKEN$/.test(config.bearerTokenEnv)) {
+      throw new Error('bearerTokenEnv 必须填写环境变量名 ICE_MCP_服务名_TOKEN（服务名用大写英文、数字或下划线）');
+    }
+    if (parsed.protocol !== 'https:' && !['localhost','127.0.0.1','[::1]'].includes(parsed.hostname)) {
+      throw new Error('MCP 环境变量授权仅支持 HTTPS 或本机回环地址');
+    }
+    if (Object.keys(normalizeMcpHeaders(config.headers)).some(k => k.toLowerCase() === 'authorization')) {
+      throw new Error('bearerTokenEnv 与 headers.Authorization 不能同时设置');
+    }
   }
   return parsed;
+}
+
+export function mcpHttpHeaders(config: MCPServerConfig): Record<string, string> {
+  const headers = normalizeMcpHeaders(config.headers);
+  if (config.bearerTokenEnv !== undefined) {
+    resolveMcpHttpUrl(config);
+    const token = process.env[config.bearerTokenEnv]?.trim();
+    if (!token || !/^[\x21-\x7e]+$/.test(token)) {
+      throw new Error('未配置有效的服务端环境变量 ' + config.bearerTokenEnv + '，请设置后重启服务');
+    }
+    headers.Authorization = 'Bearer ' + token;
+  }
+  return headers;
 }

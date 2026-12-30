@@ -14,10 +14,13 @@ import type { ToolExecutor } from '../../tools/tool-executor.js';
 import type { ToolRegistry } from '../../tools/tool-registry.js';
 import { fetchQuickTunnelPublicUrl } from '../quicktunnel-url.js';
 import { isTunnelDevEnabled } from '../../runtime/tunnel-feature.js';
+import { isSafeSessionId } from '../session-id-guard.js';
 
 // ---- 类型定义 ----
 
 export interface RemoteSession {
+  /** Preferred chat on first connection. Never part of the public QR URL. */
+  chatSessionId?: string;
   /** 远程鉴权会话 id（非聊天 session） */
   sessionId: string;
   token: string;
@@ -122,7 +125,13 @@ export function createRemoteRouter(_options: RemoteRouterOptions): Router {
    * POST /api/remote/session - 创建远程控制会话
    * 会清除所有旧会话，新会话长期有效直到下次生成。
    */
-  router.post('/session', async (_req: Request, res: Response): Promise<void> => {
+  router.post('/session', async (req: Request, res: Response): Promise<void> => {
+    res.setHeader('Cache-Control','no-store');
+    const chatSessionId = req.body?.chatSessionId;
+    if (chatSessionId !== undefined && (!isSafeSessionId(chatSessionId) || chatSessionId.length > 256)) {
+      res.status(400).json({success:false,error:'无效的会话标识'});
+      return;
+    }
     // 使所有旧会话失效
     invalidateAllSessions();
 
@@ -131,6 +140,7 @@ export function createRemoteRouter(_options: RemoteRouterOptions): Router {
     const now = Date.now();
 
     const session: RemoteSession = {
+      ...(chatSessionId ? { chatSessionId } : {}),
       sessionId,
       token,
       createdAt: now,

@@ -1,5 +1,24 @@
-// @ts-nocheck
+import { createPanelLayout } from './views/panel-layout.ts';
+import { createPlanSteps } from './views/plan-steps.ts';
+import { createRoundStatus } from './models/round-status.ts';
+import { createRoundTimeline } from './views/round-timeline.ts';
+import { createChapterTimeline } from './views/chapter-timeline.ts';
+import { createActivitySheet } from './views/activity-sheet.ts';
+import { copyFlowRecords, indexFlowRecords, createFlowPersistence } from './models/flow-snapshot.ts';
 import { getLocale, t } from './i18n.ts';
+import { chapterKey, createChapterDirectory } from './models/chapter-directory.ts';
+import { createHistoricalRoundView } from './views/historical-round.ts';
+import { createCheckpointTimeline } from './models/checkpoint-timeline.ts';
+import { createSnapshotFilesView } from './views/snapshot-files.ts';
+import { createChapterScene } from './views/chapter-scene.ts';
+import { createWorkspaceSummary } from './views/workspace-summary.ts';
+import { createWorkspaceSwitch } from './views/workspace-switch.ts';
+import { countFinished, hasSafePlanShape, isPlanComplete, pickActiveStep, hasRunningStep } from './models/plan-progress.ts';
+import { formatElapsedHuman, formatStepDuration, formatToolDuration, formatThousands, formatCompactCount } from './models/plan-format.ts';
+import {
+  clamp40, extractToolTarget, formatToolArgsPreview,
+  inferToolIntent, isWriteTool, shortPath, toolStatusClass,
+} from './models/tool-activity.ts';
 /**
  * 执行透明层（ETL）— 右侧停靠侧边栏。
  *
@@ -13,39 +32,9 @@ import { getLocale, t } from './i18n.ts';
 export const ChatExecutionPlan = (() => {
 
   const PANEL_ID = 'exec-transparency-panel';
-  // Observer 必须同步、快速返回；异常大的计划不应把浏览器事件循环拖死。
-  const MAX_RENDER_STEPS = 500;
+
   const MAX_TOOL_HISTORY = 4000;
   const MAX_ROUND_HISTORY = 400;
-  const MAX_TOOLS_PER_ROUND_DOM = 80;
-
-  const STATE_LABELS = {
-    get pending() { return t('etl.state.pending'); },
-    get running() { return t('etl.state.running'); },
-    get done() { return t('etl.state.done'); },
-    get failed() { return t('etl.state.failed'); },
-    get skipped() { return t('etl.state.skipped'); },
-    get fallback() { return t('etl.state.fallback'); },
-  };
-
-  const STATE_ICONS = {
-    pending: '⬜',
-    running: '🔄',
-    done: '✅',
-    failed: '❌',
-    skipped: '⏭️',
-    fallback: '🔀',
-  };
-
-  const INTENT_LABELS = {
-    get edit() { return t('etl.intent.edit'); },
-    get debug() { return t('etl.intent.debug'); },
-    get test() { return t('etl.intent.test'); },
-    get refactor() { return t('etl.intent.refactor'); },
-    get inspect() { return t('etl.intent.inspect'); },
-    get docs() { return t('etl.intent.docs'); },
-    get question() { return t('etl.intent.question'); },
-  };
 
   function listSep() {
     return getLocale() === 'en' ? ', ' : '、';
@@ -67,30 +56,44 @@ export const ChatExecutionPlan = (() => {
   let minimized = false;
 
   let rootEl = null;
+  let summary = null;
   let listEl = null;
   let currentStepEl = null;
   let emptyStateEl = null;
-  let footerEl = null;
   let llmActivityEl = null;
   let taskOverviewEl = null;
   let roundTimelineEl = null;
   let snapshotFilesEl = null;
   /** 底栏弹出层：'' 关闭；files 变更文件；tools 本会话工具名。 */
-  let dockSheetKind = '';
+
   let snapshotRestoreHandler = null;
   let snapshotCanRestoreFn = null;
-  let snapshotFetchGeneration = 0;
-  /** 最近一次 /checkpoints 时间轴上的 messageId，比聊天气泡内存集合更权威。 */
-  let snapshotCheckpointIds = Object.create(null);
-  let snapshotCheckpointEntries = [];
-  let snapshotCursorMessageId = '';
-  let snapshotCursorRestored = false;
-  /** 检查点时间轴下发的会话改动文件（只读 sessionTouchedPaths，不另存）。 */
-  let snapshotChangedFiles = [];
-  let snapshotFilesRefreshTimer = 0;
+  const checkpointTimeline = createCheckpointTimeline({
+    activeSession: getActiveSessionIdForSnapshot,
+    request: (url, init) => fetch(url, init),
+    onChange: renderCheckpointTimeline,
+    onReset: () => scene.resetChapterSceneCache(),
+    onError: safeWarn,
+  });
+  const {
+    hasSnapshotCheckpoint, getSnapshotCheckpointEntries, getSnapshotCursorMessageId,
+    isSnapshotCursorMessage, isSnapshotCursorRestored, isSnapshotRestoreHidden,
+    schedule: scheduleSnapshotTimelineRefresh,
+  } = checkpointTimeline;
+  const paintSnapshotFiles = createSnapshotFilesView({
+    activeSession: getActiveSessionIdForSnapshot,
+    notify: notifySnapshotFileOpen,
+    warn: safeWarn,
+  });
+  const scene = createChapterScene({
+    checkpointTimeline, getSelectedChapter, getActiveSessionIdForSnapshot,
+    isSyntheticLiveId, renderChapterDirectory: () => renderChapterDirectory(), safeWarn, isWriteTool,
+  });
+  const { renderChapterScene, fetchChapterScenes, fillChapterSceneLine } = scene;
 
   // 挂载模式与承载容器：桌面 = 右侧停靠 aside；移动 = 顶部条 + 底部 sheet（设计 §6）。
   let mountedMode = null;      // 'desktop' | 'mobile'
+  let workspaceSlot = null;
   let hostEl = null;          // 承载工作台/footer 的容器（桌面=rootEl，移动=mobileSheetEl）
   let mobileBarEl = null;      // 移动端顶部一行入口「执行 X/N ▸」
   let mobileSheetEl = null;    // 移动端底部 sheet
@@ -113,29 +116,16 @@ export const ChatExecutionPlan = (() => {
   // 本轮模型循环，只保存结构化执行信息；绝不保存 thinking/reasoning 正文。
   let roundRecords = [];
   let roundRecordByIteration = Object.create(null);
-  let expandedRounds = Object.create(null);
-  let roundVisibleLimit = 20;
-  let roundTimelineBound = false;
-  let roundTimelineBoundEl = null;
-  let roundTimelineClickHandler = null;
-  let roundTimelineKeydownHandler = null;
-  let cachedLoadMoreHidden = -1;
-  let flowPersistTimer = null;
-  let flowPersistHandler = null;
+
+  const { registerFlowPersist, scheduleFlowPersist, flushFlowPersist, cancelFlowPersist } =
+    createFlowPersistence(safeWarn);
   /** 已封存的历史章（不含当前活章）。 */
   let sealedChapters = [];
   /** 当前活章元数据：{ messageId, preview, startedAt, markers, status } */
   let liveChapterMeta = null;
-  let selectedChapterKey = '';
-  let userPinnedChapter = false;
-  let chapterVisibleLimit = 30;
+  const directory = createChapterDirectory();
   let chapterTimelineEl = null;
   let sealedToolCount = 0;
-  let pendingRevealMessageId = '';
-  let chapterTimelineBound = false;
-  let chapterClickHandler = null;
-  let filesSheetBound = false;
-  let filesSheetDocHandler = null;
 
   function safeWarn(where, err) {
     try {
@@ -181,268 +171,28 @@ export const ChatExecutionPlan = (() => {
     }
   }
 
-  const PANEL_WIDTH_MIN = 240;
-  const PANEL_WIDTH_MAX = 640;
-  const PANEL_WIDTH_DEFAULT = 320;
-  let endPanelDrag = null;
-
-  function clampPanelWidth(value) {
-    const w = typeof value === 'number' ? value : parseInt(value, 10);
-    const base = isFinite(w) ? w : PANEL_WIDTH_DEFAULT;
-    const room = Math.max(PANEL_WIDTH_MIN, (window.innerWidth || PANEL_WIDTH_MAX) - 280);
-    const max = Math.min(PANEL_WIDTH_MAX, room);
-    return Math.round(Math.min(max, Math.max(PANEL_WIDTH_MIN, base)));
-  }
-
-  function applyPanelWidth(value) {
-    try {
-      let w = value;
-      if (w == null) w = pref('panelWidth', PANEL_WIDTH_DEFAULT);
-      w = clampPanelWidth(w);
-      document.documentElement.style.setProperty('--etl-w', `${w}px`);
-      const handle = hostEl && hostEl.querySelector('.etl-panel-resizer');
-      if (handle) handle.setAttribute('aria-valuenow', String(w));
-      return w;
-    } catch (_e) {
-      return PANEL_WIDTH_DEFAULT;
-    }
-  }
-
-  function commitPanelWidth(value) {
-    const next = applyPanelWidth(value);
-    if (!window.EtlPrefs || typeof window.EtlPrefs.set !== 'function') return;
-    const stored = pref('panelWidth', PANEL_WIDTH_DEFAULT);
-    if (next === stored) return;
-    window.EtlPrefs.set({ panelWidth: next }).catch(() => {
-      applyPanelWidth(pref('panelWidth', PANEL_WIDTH_DEFAULT));
-    });
-  }
-
-  function bindPanelResizer(panel) {
-    if (!panel) return;
-    const handle = panel.querySelector('.etl-panel-resizer');
-    if (!handle || handle.dataset.bound === '1') return;
-    handle.dataset.bound = '1';
-    applyPanelWidth();
-
-    let dragging = false;
-    const stop = () => {
-      if (!dragging) return;
-      dragging = false;
-      document.body.classList.remove('pane-resizing');
-      const current = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--etl-w'), 10);
-      commitPanelWidth(current);
-      if (endPanelDrag === stop) endPanelDrag = null;
-    };
-    endPanelDrag = stop;
-    handle.addEventListener('pointerdown', (event) => {
-      if (event.button !== 0) return;
-      dragging = true;
-      handle.setPointerCapture(event.pointerId);
-      document.body.classList.add('pane-resizing');
-      applyPanelWidth(panel.getBoundingClientRect().right - event.clientX);
-      event.preventDefault();
-    });
-    handle.addEventListener('pointermove', (event) => {
-      if (!dragging) return;
-      applyPanelWidth(panel.getBoundingClientRect().right - event.clientX);
-    });
-    handle.addEventListener('pointerup', stop);
-    handle.addEventListener('pointercancel', stop);
-    handle.addEventListener('keydown', (event) => {
-      const current = parseInt(getComputedStyle(document.documentElement).getPropertyValue('--etl-w'), 10) || PANEL_WIDTH_DEFAULT;
-      const step = event.shiftKey ? 32 : 16;
-      if (event.key === 'ArrowLeft') commitPanelWidth(current + step);
-      else if (event.key === 'ArrowRight') commitPanelWidth(current - step);
-      else if (event.key === 'Home') commitPanelWidth(PANEL_WIDTH_DEFAULT);
-      else return;
-      event.preventDefault();
-    });
-  }
-
-  // ── 时间格式化 ──
-
-  function pad2(n) {
-    return n < 10 ? `0${n}` : `${n}`;
-  }
-
-  function formatClock(ms) {
-    if (!isFinite(ms) || ms < 0) ms = 0;
-    const total = Math.floor(ms / 1000);
-    const m = Math.floor(total / 60);
-    const s = total % 60;
-    return `${pad2(m)}:${pad2(s)}`;
-  }
-
-  /** 检查点耗时：带单位，避免 09:09 被看成钟点。 */
-  function formatElapsedHuman(ms) {
-    if (!isFinite(ms) || ms < 0) ms = 0;
-    const total = Math.floor(ms / 1000);
-    const h = Math.floor(total / 3600);
-    const m = Math.floor((total % 3600) / 60);
-    const s = total % 60;
-    if (h > 0) return t('time.hms', { h, m, s });
-    if (m > 0) {
-      if (s === 0) return t('time.m', { m });
-      return t('time.ms', { m, s });
-    }
-    return t('time.s', { s });
-  }
-
-  function formatStepDuration(step) {
-    if (!step || typeof step.startedAt !== 'number') return '';
-    const end = typeof step.endedAt === 'number' ? step.endedAt : Date.now();
-    let ms = end - step.startedAt;
-    if (ms < 0) ms = 0;
-    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-    return formatClock(ms);
-  }
-
-  function formatThousands(n) {
-    try {
-      return Number(n).toLocaleString('en-US');
-    } catch (_e) {
-      return `${n}`;
-    }
-  }
-
-  /** 底栏上下文：小于 1K 原样，1K–1M 用 K，更大用 M。 */
-  function formatCompactCount(n) {
-    const num = Number(n);
-    if (!isFinite(num) || num < 0) return '0';
-    if (num < 1000) return String(Math.round(num));
-    function oneDecimal(x) {
-      return String(Math.round(x * 10) / 10);
-    }
-    if (num < 1000000) {
-      return (num < 10000 ? oneDecimal(num / 1000) : String(Math.round(num / 1000))) + 'K';
-    }
-    return `${oneDecimal(num / 1000000)}M`;
-  }
-
-  // ── 计划状态工具 ──
-
-  function countFinished(steps) {
-    let n = 0;
-    for (let i = 0; i < steps.length; i++) {
-      const s = steps[i].status;
-      if (s === 'done' || s === 'failed' || s === 'skipped') n++;
-    }
-    return n;
-  }
-
-  function hasSafePlanShape(plan) {
-    if (!plan || typeof plan !== 'object' || !Array.isArray(plan.steps)) return false;
-    for (let i = 0; i < plan.steps.length; i++) {
-      if (!plan.steps[i] || typeof plan.steps[i] !== 'object') return false;
-    }
-    return true;
-  }
-
-  /** 计划是否已全部结束（进度 100 或所有步骤进入终态） */
-  function isPlanComplete(plan) {
-    if (!plan) return true;
-    if (typeof plan.progress === 'number' && plan.progress >= 100) return true;
-    if (!plan.steps || !plan.steps.length) return false;
-    for (let i = 0; i < plan.steps.length; i++) {
-      const s = plan.steps[i].status;
-      if (s !== 'done' && s !== 'failed' && s !== 'skipped') return false;
-    }
-    return true;
-  }
-
-  function pickActiveStep(plan) {
-    if (!plan || !plan.steps) return null;
-    if (plan.activeStepId) {
-      for (let i = 0; i < plan.steps.length; i++) {
-        if (plan.steps[i].id === plan.activeStepId) return plan.steps[i];
-      }
-    }
-    for (let j = 0; j < plan.steps.length; j++) {
-      if (plan.steps[j].status === 'running') return plan.steps[j];
-    }
-    for (let k = 0; k < plan.steps.length; k++) {
-      if (plan.steps[k].status === 'pending') return plan.steps[k];
-    }
-    return plan.steps[plan.steps.length - 1] || null;
-  }
-
-  function hasRunningStep() {
-    if (!currentPlan || !currentPlan.steps) return false;
-    for (let i = 0; i < currentPlan.steps.length; i++) {
-      const st = currentPlan.steps[i];
-      if (st.status === 'running' && typeof st.startedAt === 'number' && typeof st.endedAt !== 'number') {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function clamp40(s) {
-    if (!s) return '';
-    const str = String(s);
-    return str.length > 40 ? `${str.slice(0, 39)}…` : str;
-  }
-
-  function clamp24(s) {
-    if (!s) return '';
-    const str = String(s);
-    return str.length > 24 ? `${str.slice(0, 23)}…` : str;
-  }
-
-  /** 路径过长时只留文件名，短路径原样保留。 */
-  function shortPath(raw) {
-    const s = String(raw || '').replace(/\\/g, '/').trim();
-    if (!s) return '';
-    if (s.length <= 32) return s;
-    const base = s.slice(s.lastIndexOf('/') + 1);
-    return base || clamp24(s);
-  }
-
-  function displayTarget(tool) {
-    const raw = String((tool && (tool.target || tool.detail)) || '').trim();
-    if (!raw) return '';
-    const name = (tool && tool.toolName) || '';
-    if (name === 'run_command' || name === 'grep' || name === 'glob' || name === 'web_search' || name === 'fetch_url' || name === 'task') {
-      return clamp40(raw);
-    }
-    return shortPath(raw);
-  }
-
-  // ── 挂载 ──
-
-  function minimizeIconHtml() {
-    return '<span class="etl-min-icon" aria-hidden="true"></span>';
-  }
-
-  function headerActionsHtml() {
-    return `<button type="button" class="etl-minimize" title="${t('etl.minimize')}" aria-label="${t('etl.minimizePanel')}">${minimizeIconHtml()}</button>`;
-  }
-
-  function filesSheetHtml() {
-    return `<div class="etl-files-sheet hidden" id="etl-snapshot-files"><div class="etl-files-sheet-head"><span class="etl-files-sheet-title">${t('etl.changedFiles')}</span><span class="etl-snapshot-header-count" id="etl-snapshot-files-count">${t('etl.noFiles')}</span><button type="button" class="etl-files-sheet-close" id="etl-files-sheet-close" title="${t('common.collapse')}" aria-label="${t('common.collapse')}">${minimizeIconHtml()}</button></div><div class="etl-files-sheet-body"><div class="etl-empty etl-snapshot-files-empty">${t('etl.noChanges')}</div><ol class="etl-snapshot-files-list hidden" id="etl-snapshot-files-list"></ol></div></div>`;
-  }
-
-  /** 单工作台：上检查点章节，下本章执行流，文件层叠在底栏上方。 */
-  function workbenchHtml() {
-    return `<div class="etl-body etl-workbench"><section class="etl-wb-chapters" id="etl-chapter-timeline"><div class="etl-wb-section-head"><div class="etl-wb-section-header"><span class="etl-wb-section-title">${t('etl.checkpoints')}</span><span class="etl-wb-section-count" id="etl-chapter-node-count"></span></div><p class="etl-wb-desc">${t('etl.checkpointDesc')}</p></div><div class="etl-chapter-empty etl-empty">${t('etl.waiting')}</div><button type="button" class="etl-chapter-load-more hidden" id="etl-chapter-load-more">${t('etl.olderChapters')}</button><ol class="etl-chapter-list"></ol></section><div class="etl-wb-splitter" id="etl-wb-splitter" role="separator" aria-orientation="horizontal" tabindex="0" aria-label="${t('etl.resizeSplit')}"></div><section class="etl-wb-flow" id="etl-panel-flow"><div class="etl-wb-section-head"><div class="etl-wb-section-header"><span class="etl-wb-section-title">${t('etl.flow')}</span><span class="etl-wb-section-count" id="etl-flow-step-count"></span></div></div><div class="etl-task-overview hidden" id="etl-task-overview"></div><div class="etl-current-step hidden" id="etl-current-step"></div><div class="etl-round-timeline" id="etl-round-timeline"><div class="etl-round-empty etl-empty hidden">${t('etl.waiting')}</div><div class="etl-round-prefix-hint hidden" id="etl-round-prefix-hint" role="note"></div><button type="button" class="etl-round-load-more hidden" id="etl-round-load-more">${t('etl.olderRounds')}</button><ol class="etl-round-list"></ol></div><div class="etl-empty etl-plan-empty hidden">${t('etl.noPlan')}</div><ol class="exec-plan-list" id="exec-plan-list"></ol><div class="etl-llm-activity hidden" id="etl-llm-activity" aria-live="polite"></div></section>${filesSheetHtml()}</div>`;
-  }
-
-  function sharedBodyHtml() {
-    return workbenchHtml();
-  }
-
-  /** 从 host 抓取渲染所需元素引用（模块级变量，后续渲染均以此为准）。 */
   function grabHostRefs(host) {
+    const switches = createWorkspaceSwitch('summary', closeSummary);
+    summary = createWorkspaceSummary(switches.group, {
+      session: getActiveSessionIdForSnapshot,
+      open: openSummaryDetail,
+      showList: toggleDockSheet,
+    });
+    summary.root.addEventListener('keydown', (event) => {
+      if (event.key !== 'Escape' || document.documentElement.classList.contains('agent-drawer-open')) return;
+      event.stopPropagation();
+      closeSummary();
+    });
+    host.append(summary.root);
     listEl = host.querySelector('#exec-plan-list');
     currentStepEl = host.querySelector('#etl-current-step');
     emptyStateEl = host.querySelector('.etl-plan-empty');
-    footerEl = host.querySelector('#etl-footer');
     llmActivityEl = host.querySelector('#etl-llm-activity');
     taskOverviewEl = host.querySelector('#etl-task-overview');
     roundTimelineEl = host.querySelector('#etl-round-timeline');
     chapterTimelineEl = host.querySelector('#etl-chapter-timeline');
     snapshotFilesEl = host.querySelector('#etl-snapshot-files');
+    scene.mount(host);
     bindRoundTimelineEvents();
     bindChapterTimelineEvents();
     bindFilesSheetControls();
@@ -454,109 +204,6 @@ export const ChatExecutionPlan = (() => {
       if (window.ChatPage && typeof window.ChatPage.syncShellDockOnMount === 'function') {
         window.ChatPage.syncShellDockOnMount();
       }
-    }
-  }
-
-  // 检查点 / 执行流分隔线。比例只留在内存，整页刷新回到 46/54；面板重建会重新绑定。
-  const WB_TOP_DEFAULT_RATIO = 46;
-  const WB_MIN_PX = 72;
-  let wbTopRatio = WB_TOP_DEFAULT_RATIO;
-  let splitterBound = false;
-  let endSplitterDrag = null;
-
-  function applyWorkbenchRatio() {
-    const top = chapterTimelineEl;
-    const flow = hostEl && hostEl.querySelector('#etl-panel-flow');
-    if (!top || !flow) return;
-    // 按分隔线以外的剩余高度分配，避免固定高度的分隔线把底栏挤出容器
-    top.style.flex = `${wbTopRatio} 1 0px`;
-    flow.style.flex = `${100 - wbTopRatio} 1 0px`;
-  }
-
-  function workbenchBox(bench) {
-    const rect = bench.getBoundingClientRect();
-    const splitter = bench.querySelector('#etl-wb-splitter');
-    const splitterPx = splitter ? splitter.offsetHeight : 0;
-    return {
-      top: rect.top,
-      height: rect.height,
-      splitterPx,
-      available: Math.max(1, rect.height - splitterPx),
-    };
-  }
-
-  function clampWorkbenchRatio(available, ratio) {
-    const min = Math.min(50, (WB_MIN_PX / available) * 100);
-    return Math.min(100 - min, Math.max(min, ratio));
-  }
-
-  function resetWorkbenchRatio() {
-    wbTopRatio = WB_TOP_DEFAULT_RATIO;
-    applyWorkbenchRatio();
-  }
-
-  function bindWorkbenchSplitter() {
-    if (splitterBound || !hostEl) return;
-    const splitter = hostEl.querySelector('#etl-wb-splitter');
-    const bench = hostEl.querySelector('.etl-workbench');
-    if (!splitter || !bench) return;
-    splitterBound = true;
-    applyWorkbenchRatio();
-
-    const ratioFromClientY = (clientY) => {
-      const box = workbenchBox(bench);
-      if (box.height <= 0) return wbTopRatio;
-      const raw = ((clientY - box.top - box.splitterPx / 2) / box.available) * 100;
-      return clampWorkbenchRatio(box.available, raw);
-    };
-
-    let dragging = false;
-    const stop = () => {
-      if (!dragging) return;
-      dragging = false;
-      document.removeEventListener('pointermove', onMove);
-      document.removeEventListener('pointerup', stop);
-      document.removeEventListener('pointercancel', stop);
-      document.body.classList.remove('etl-splitter-dragging');
-    };
-    endSplitterDrag = stop;
-    const onMove = (event) => {
-      if (!dragging) return;
-      wbTopRatio = ratioFromClientY(event.clientY);
-      applyWorkbenchRatio();
-      event.preventDefault();
-    };
-    const start = (event) => {
-      if (event.button !== undefined && event.button !== 0) return;
-      dragging = true;
-      document.body.classList.add('etl-splitter-dragging');
-      document.addEventListener('pointermove', onMove);
-      document.addEventListener('pointerup', stop);
-      document.addEventListener('pointercancel', stop);
-      event.preventDefault();
-    };
-
-    splitter.addEventListener('pointerdown', start);
-    splitter.addEventListener('dblclick', resetWorkbenchRatio);
-    splitter.addEventListener('keydown', (event) => {
-      const step = event.shiftKey ? 10 : 2;
-      if (event.key === 'ArrowUp') wbTopRatio -= step;
-      else if (event.key === 'ArrowDown') wbTopRatio += step;
-      else if (event.key === 'Home') wbTopRatio = WB_TOP_DEFAULT_RATIO;
-      else return;
-      wbTopRatio = clampWorkbenchRatio(workbenchBox(bench).available, wbTopRatio);
-      applyWorkbenchRatio();
-      event.preventDefault();
-    });
-  }
-
-  /** 绑定最小化按钮（桌面/移动共用）。 */
-  function bindHostControls(host) {
-    const minBtn = host.querySelector('.etl-minimize');
-    if (minBtn) {
-      minBtn.addEventListener('click', () => {
-        minimize();
-      });
     }
   }
 
@@ -579,11 +226,9 @@ export const ChatExecutionPlan = (() => {
   }
 
   function teardownMounts() {
-    if (endSplitterDrag) endSplitterDrag();
-    endSplitterDrag = null;
-    splitterBound = false;
-    if (endPanelDrag) endPanelDrag();
-    endPanelDrag = null;
+    summary?.dispose();
+    summary = null;
+    disposeResizers();
     try {
       stopTick();
       if (rootEl && rootEl.parentNode) rootEl.parentNode.removeChild(rootEl);
@@ -601,12 +246,12 @@ export const ChatExecutionPlan = (() => {
     listEl = null;
     currentStepEl = null;
     emptyStateEl = null;
-    footerEl = null;
     llmActivityEl = null;
     taskOverviewEl = null;
     roundTimelineEl = null;
     chapterTimelineEl = null;
     snapshotFilesEl = null;
+    scene.detach();
     unbindRoundTimelineEvents();
     unbindChapterTimelineEvents();
     unbindFilesSheetControls();
@@ -625,13 +270,12 @@ export const ChatExecutionPlan = (() => {
     rootEl.setAttribute('aria-hidden', 'true');
 
     rootEl.innerHTML =
-      `<div class="etl-panel-resizer" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${t('etl.resize')}" aria-valuemin="${PANEL_WIDTH_MIN}" aria-valuemax="${PANEL_WIDTH_MAX}"></div><header class="etl-header"><span class="etl-title">${t('etl.workbench')}</span>${headerActionsHtml()}</header><div class="etl-main-scroll">${sharedBodyHtml()}</div><div class="etl-shell-dock-host" id="etl-shell-dock-host"></div><footer class="etl-footer" id="etl-footer"></footer>`;
+      `<div class="etl-panel-resizer" role="separator" aria-orientation="vertical" tabindex="0" aria-label="${t('etl.resize')}" aria-valuemin="${PANEL_WIDTH_MIN}" aria-valuemax="${PANEL_WIDTH_MAX}"></div><div class="etl-main-scroll">${sharedBodyHtml()}</div><div class="etl-shell-dock-host" id="etl-shell-dock-host"></div>`;
 
     document.body.appendChild(rootEl);
     hostEl = rootEl;
     mountedMode = 'desktop';
     grabHostRefs(rootEl);
-    bindHostControls(rootEl);
     bindPanelResizer(rootEl);
   }
 
@@ -661,7 +305,7 @@ export const ChatExecutionPlan = (() => {
     mobileSheetEl.setAttribute('aria-label', t('etl.workbench'));
     mobileSheetEl.setAttribute('aria-hidden', 'true');
     mobileSheetEl.innerHTML =
-      `<div class="etl-msheet-handle" aria-hidden="true"></div><header class="etl-header"><span class="etl-title">${t('etl.workbench')}</span>${headerActionsHtml()}</header><div class="etl-main-scroll">${sharedBodyHtml()}</div><div class="etl-shell-dock-host" id="etl-shell-dock-host"></div><footer class="etl-footer" id="etl-footer"></footer>`;
+      `<div class="etl-msheet-handle" aria-hidden="true"></div><div class="etl-main-scroll">${sharedBodyHtml()}</div><div class="etl-shell-dock-host" id="etl-shell-dock-host"></div>`;
 
     document.body.appendChild(mobileBackdropEl);
     document.body.appendChild(mobileSheetEl);
@@ -670,7 +314,6 @@ export const ChatExecutionPlan = (() => {
     hostEl = mobileSheetEl;
     mountedMode = 'mobile';
     grabHostRefs(mobileSheetEl);
-    bindHostControls(mobileSheetEl);
     bindMobileEscape();
     layoutMobileBar();
   }
@@ -681,7 +324,7 @@ export const ChatExecutionPlan = (() => {
     mobileEscapeBound = true;
     document.addEventListener('keydown', (event) => {
       try {
-        if (event.key === 'Escape' && mountedMode === 'mobile'
+        if (event.key === 'Escape' && mountedMode === 'mobile' && !document.documentElement.classList.contains('agent-drawer-open')
           && mobileSheetEl && mobileSheetEl.classList.contains('etl-msheet--open')) {
           minimize();
         }
@@ -750,17 +393,23 @@ export const ChatExecutionPlan = (() => {
     document.body.classList.toggle('etl-pet-hidden-by-panel', !!panelCoversPet);
   }
 
+  // The mobile work home shares the chat shell, but opens its summary only on request.
+  function summaryPageActive() {
+    return pageActive || (document.body.dataset.page === 'work' && document.body.classList.contains('summary-requested'));
+  }
+
   /** 是否应呈现透明层（桌面面板 / 移动顶部条的共同前置条件）。 */
   function shouldShow() {
     if (isPanelSuppressed()) return false;
     if (!capabilityEnabled) return false;
-    if (!pageActive) return false;
+    if (!summaryPageActive()) return false;
     if (!visible) return false;
     return true;
   }
 
   /** 当前形态是否处于「呈现中」（供 tick 判活）。 */
   function isShowing() {
+    if (workspaceSlot && hostEl?.parentNode === workspaceSlot) return !!workspaceSlot.getClientRects().length;
     if (mountedMode === 'mobile') {
       return !!(mobileBarEl && mobileBarEl.classList.contains('etl-mbar--open'));
     }
@@ -769,12 +418,36 @@ export const ChatExecutionPlan = (() => {
 
   function applyVisibility() {
     try {
+      document.body.classList.toggle('summary-disabled', !capabilityEnabled || isPanelSuppressed());
+      if (workspaceSlot) {
+        const available = capabilityEnabled && !isPanelSuppressed();
+        workspaceSlot.dataset.unavailable = !available ? 'true' : 'false';
+        // The mobile work home shares the composer but has no standalone activity sheet.
+        if (available && (pageActive || document.body.dataset.page === 'work')) {
+          const previous = hostEl;
+          const panel = ensureMounted();
+          if (panel) {
+            if (panel.parentNode !== workspaceSlot) workspaceSlot.append(panel);
+            closeSheetDom();
+            document.body.classList.remove('etl-panel-open');
+            syncPetVisibility(false);
+            mobileBarEl?.classList.remove('etl-mbar--open');
+            panel.classList.remove('etl-panel--open');
+            panel.setAttribute('aria-hidden', 'false');
+            if (panel !== previous) fullRender();
+            startTick();
+            return;
+          }
+          workspaceSlot.dataset.unavailable = 'true';
+        }
+        if (hostEl?.parentNode === workspaceSlot) document.body.append(hostEl);
+      }
       // 主开关关闭时不得残留面板 DOM；计划状态仍保留，重新开启时再按需挂载。
       if (isPanelSuppressed()) {
         teardownMounts();
         return;
       }
-      if (!capabilityEnabled || !pageActive) {
+      if (!capabilityEnabled || !summaryPageActive()) {
         if (rootEl) {
           rootEl.classList.remove('etl-panel--open');
           rootEl.setAttribute('aria-hidden', 'true');
@@ -788,6 +461,7 @@ export const ChatExecutionPlan = (() => {
       }
       if (isMobileShell()) {
         applyVisibilityMobile();
+        if (shouldShow() && !minimized) summary?.onShow();
         return;
       }
       if (shouldShow()) {
@@ -799,6 +473,7 @@ export const ChatExecutionPlan = (() => {
         rootEl.classList.add('etl-panel--open');
         rootEl.setAttribute('aria-hidden', 'false');
         document.body.classList.add('etl-panel-open');
+        summary?.onShow();
         syncPetVisibility(true);
         startTick();
       } else {
@@ -814,6 +489,17 @@ export const ChatExecutionPlan = (() => {
       safeWarn('applyVisibility', e);
       teardownMounts();
     }
+  }
+
+  // Reuse the live panel, including its listeners, chapter selection and shell dock.
+  // Docking must never change the user's standalone visibility preferences.
+  function setWorkspaceSlot(slot) {
+    if (!slot && workspaceSlot && hostEl?.parentNode === workspaceSlot) {
+      document.body.append(hostEl);
+      hostEl.setAttribute('aria-hidden', 'true');
+    }
+    workspaceSlot = slot;
+    applyVisibility();
   }
 
   /**
@@ -881,7 +567,7 @@ export const ChatExecutionPlan = (() => {
           return;
         }
         updateLiveTimes();
-        if (isPlanComplete(currentPlan) && !hasRunningStep() && turnEndedAt !== null) {
+        if (isPlanComplete(currentPlan) && !hasRunningStep(currentPlan) && turnEndedAt !== null) {
           stopTick();
         }
       } catch (e) {
@@ -924,139 +610,12 @@ export const ChatExecutionPlan = (() => {
         if (roundTime) roundTime.textContent = roundDuration(roundRecords[rr]);
       }
     }
-    const timeElFoot = footerEl && footerEl.querySelector('.etl-foot-time');
-    if (timeElFoot && timeElFoot.parentNode) timeElFoot.parentNode.removeChild(timeElFoot);
     patchCurrentChapterChrome();
     // 移动端顶部条进度计数
     if (mountedMode === 'mobile') updateMobileBar();
   }
 
   // ── 渲染：当前步骤卡 ──
-
-  function renderCurrentStep() {
-    if (!currentStepEl) return;
-    if (!currentPlan || !currentPlan.steps || !currentPlan.steps.length) {
-      currentStepEl.innerHTML = '';
-      currentStepEl.classList.add('hidden');
-      return;
-    }
-    currentStepEl.classList.remove('hidden');
-
-    const steps = currentPlan.steps;
-    const total = steps.length;
-    const active = pickActiveStep(currentPlan);
-    const idx = active ? steps.indexOf(active) : -1;
-    const stepNo = idx >= 0 ? idx + 1 : countFinished(steps);
-    const done = countFinished(steps);
-    const pct = total ? Math.round((done / total) * 100) : 0;
-    const statusLabel = active ? (STATE_LABELS[active.status] || active.status) : '';
-    const icon = active ? (STATE_ICONS[active.status] || '') : '';
-    const dur = active ? formatStepDuration(active) : '';
-    const title = active ? clamp40(active.title) : '';
-    const complete = isPlanComplete(currentPlan);
-
-    currentStepEl.innerHTML = '';
-
-    const head = document.createElement('div');
-    head.className = 'etl-cs-head';
-    const titleSpan = document.createElement('span');
-    titleSpan.className = 'etl-cs-title';
-    titleSpan.textContent = t('etl.stepTitle', { no: stepNo, total, title });
-    const elapsed = document.createElement('span');
-    elapsed.className = 'etl-cs-elapsed';
-    elapsed.textContent = dur;
-    head.appendChild(titleSpan);
-    head.appendChild(elapsed);
-    currentStepEl.appendChild(head);
-
-    const bar = document.createElement('div');
-    bar.className = 'etl-cs-progress';
-    const fill = document.createElement('div');
-    fill.className = 'etl-cs-bar';
-    fill.style.width = `${pct}%`;
-    bar.appendChild(fill);
-    currentStepEl.appendChild(bar);
-
-    const statusRow = document.createElement('div');
-    statusRow.className = 'etl-cs-status status-' + (active ? active.status : 'pending');
-    statusRow.textContent = complete
-      ? t('etl.doneTime', { time: formatPlanTotalTime() })
-      : (icon ? `${icon} ` : '') + statusLabel;
-    currentStepEl.appendChild(statusRow);
-
-    if (active && active.evidence) {
-      const ev = document.createElement('div');
-      ev.className = 'etl-cs-evidence';
-      ev.textContent = clamp40(active.evidence);
-      ev.title = active.evidence;
-      currentStepEl.appendChild(ev);
-    }
-  }
-
-  // ── 渲染：执行计划列表 ──
-
-  function renderStepNode(step, isActive) {
-    const li = document.createElement('li');
-    const branchClass = step.isFallback ? ' exec-plan-step--fallback' : (step.isResumed ? ' exec-plan-step--resumed' : '');
-    li.className = 'exec-plan-step status-' + step.status + (isActive ? ' active' : '') + branchClass;
-    li.dataset.stepId = step.id;
-    if (step.isFallback) li.dataset.branch = 'fallback';
-    else if (step.isResumed) li.dataset.branch = 'resumed';
-
-    const head = document.createElement('div');
-    head.className = 'exec-plan-step-head';
-    const titleSpan = document.createElement('span');
-    titleSpan.className = 'exec-plan-step-title';
-    titleSpan.textContent = clamp40(step.title);
-    const badge = document.createElement('span');
-    badge.className = 'exec-plan-step-badge';
-    badge.textContent = STATE_LABELS[step.status] || step.status;
-    const dur = document.createElement('span');
-    dur.className = 'exec-plan-step-dur';
-    dur.textContent = formatStepDuration(step);
-    head.appendChild(titleSpan);
-    head.appendChild(badge);
-    head.appendChild(dur);
-    li.appendChild(head);
-
-    if (step.suggestedTools && step.suggestedTools.length > 0) {
-      const tools = document.createElement('div');
-      tools.className = 'exec-plan-step-tools';
-      tools.textContent = t('etl.suggestedTools', { list: step.suggestedTools.join(listSep()) });
-      li.appendChild(tools);
-    }
-
-    if (step.evidence) {
-      const ev = document.createElement('div');
-      ev.className = 'exec-plan-step-evidence';
-      ev.textContent = t('etl.evidence', { text: clamp40(step.evidence) });
-      ev.title = step.evidence;
-      li.appendChild(ev);
-    }
-
-    if (step.status === 'failed' && step.error) {
-      const err = document.createElement('div');
-      err.className = 'exec-plan-step-error';
-      err.textContent = step.error;
-      err.title = step.error;
-      li.appendChild(err);
-    }
-
-    return li;
-  }
-
-  function renderList() {
-    if (!listEl || !currentPlan) return;
-    listEl.innerHTML = '';
-    const steps = currentPlan.steps || [];
-    if (!Array.isArray(steps) || steps.length > MAX_RENDER_STEPS) return;
-    for (let i = 0; i < steps.length; i++) {
-      const step = steps[i];
-      if (!step || typeof step !== 'object') continue;
-      const isActive = step.id === currentPlan.activeStepId;
-      listEl.appendChild(renderStepNode(step, isActive));
-    }
-  }
 
   function hasSealableWork() {
     return roundRecords.length > 0 || uniqueToolCallCount > 0 || !!currentPlan;
@@ -1076,87 +635,6 @@ export const ChatExecutionPlan = (() => {
     emptyStateEl.classList.toggle('hidden', !!currentPlan || roundRecords.length > 0 || sealedChapters.length > 0);
   }
 
-  function applyPatchToStep(stepEl, patch) {
-    if (!stepEl) return;
-    if (patch.status) {
-      stepEl.classList.remove('status-pending', 'status-running', 'status-done', 'status-failed', 'status-skipped', 'status-fallback');
-      stepEl.classList.add(`status-${patch.status}`);
-      const badge = stepEl.querySelector('.exec-plan-step-badge');
-      if (badge) badge.textContent = STATE_LABELS[patch.status] || patch.status;
-    }
-    const durEl = stepEl.querySelector('.exec-plan-step-dur');
-    if (durEl) {
-      const stepId = stepEl.dataset.stepId;
-      const stepObj = currentPlan && currentPlan.steps
-        ? currentPlan.steps.find((s) =>  s.id === stepId)
-        : null;
-      if (stepObj) durEl.textContent = formatStepDuration(stepObj);
-    }
-    if (patch.evidence !== undefined) {
-      let evEl = stepEl.querySelector('.exec-plan-step-evidence');
-      if (!evEl) {
-        evEl = document.createElement('div');
-        evEl.className = 'exec-plan-step-evidence';
-        stepEl.appendChild(evEl);
-      }
-      evEl.textContent = t('etl.evidence', { text: clamp40(patch.evidence) });
-      evEl.title = patch.evidence;
-    }
-    if (patch.error) {
-      let errEl = stepEl.querySelector('.exec-plan-step-error');
-      if (!errEl) {
-        errEl = document.createElement('div');
-        errEl.className = 'exec-plan-step-error';
-        stepEl.appendChild(errEl);
-      }
-      errEl.textContent = patch.error;
-      errEl.title = patch.error;
-    }
-  }
-
-  // ── 渲染：Footer ──
-
-  function formatPlanTotalTime() {
-    if (!currentPlan || !currentPlan.steps || !currentPlan.steps.length) {
-      if (currentPlan && typeof currentPlan.createdAt === 'number') {
-        const endc = isPlanComplete(currentPlan) && typeof currentPlan.updatedAt === 'number'
-          ? currentPlan.updatedAt : Date.now();
-        return formatClock(endc - currentPlan.createdAt);
-      }
-      return '00:00';
-    }
-    let start = null;
-    let end = null;
-    let running = false;
-    const steps = currentPlan.steps;
-    for (let i = 0; i < steps.length; i++) {
-      const st = steps[i];
-      if (typeof st.startedAt === 'number') {
-        if (start === null || st.startedAt < start) start = st.startedAt;
-      }
-      if (typeof st.endedAt === 'number') {
-        if (end === null || st.endedAt > end) end = st.endedAt;
-      }
-      if (st.status === 'running' && typeof st.startedAt === 'number' && typeof st.endedAt !== 'number') {
-        running = true;
-      }
-    }
-    if (start === null) {
-      if (typeof currentPlan.createdAt === 'number') start = currentPlan.createdAt;
-      else return '00:00';
-    }
-    let e;
-    if (isPlanComplete(currentPlan)) {
-      e = typeof currentPlan.updatedAt === 'number'
-        ? currentPlan.updatedAt
-        : (end !== null ? end : Date.now());
-    } else {
-      e = running ? Date.now() : (end !== null ? end : Date.now());
-    }
-    return formatClock(e - start);
-  }
-
-  /** 检查点序号右侧：最近一次对话从发出到做完的耗时。 */
   function formatTurnElapsed() {
     return formatElapsedHuman(liveChapterDurationMs());
   }
@@ -1173,79 +651,15 @@ export const ChatExecutionPlan = (() => {
     return `${usedTxt}/${winTxt} (${pct}%)`;
   }
 
-  function ensureFooterSkeleton() {
-    if (!footerEl) return;
-    const leftoverTime = footerEl.querySelector('.etl-foot-time');
-    if (leftoverTime && leftoverTime.parentNode) leftoverTime.parentNode.removeChild(leftoverTime);
-    if (footerEl.querySelector('.etl-foot-token')) return;
-    footerEl.innerHTML = '';
-    footerEl.appendChild(makeFootItem('etl-foot-token', t('etl.context'), '—'));
-    footerEl.appendChild(makeFootToggleItem(
-      'etl-foot-tool', 'etl-foot-tool', t('etl.tools'), '—',
-      t('etl.toolsTip'), 'tools'
-    ));
-    footerEl.appendChild(makeFootToggleItem(
-      'etl-foot-files', 'etl-foot-files', t('etl.files'), '0',
-      t('etl.filesTip'), 'files'
-    ));
-  }
-
-  function makeFootToggleItem(id, extraClass, label, initial, title, kind) {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = `etl-foot-item etl-foot-toggle ${extraClass}`;
-    btn.id = id;
-    btn.setAttribute('aria-expanded', 'false');
-    btn.setAttribute('aria-controls', 'etl-snapshot-files');
-    btn.title = title;
-    const b = document.createElement('b');
-    b.textContent = initial;
-    btn.appendChild(document.createTextNode(`${label} `));
-    btn.appendChild(b);
-    btn.addEventListener('click', (evt) => {
-      evt.preventDefault();
-      evt.stopPropagation();
-      toggleDockSheet(kind);
-    });
-    return btn;
-  }
-
   function renderFooter() {
-    if (!footerEl) return;
-    ensureFooterSkeleton();
-    const tokenTxt = formatTokenStat(true);
-    const tokenDetail = formatTokenStat(false);
-    const liveToolCount = sessionToolTotal();
-    const toolTxt = liveToolCount > 0 || authoritativeToolCalls !== null ? String(liveToolCount) : '—';
-    const tokenEl = footerEl.querySelector('.etl-foot-token b');
-    const toolEl = footerEl.querySelector('.etl-foot-tool b');
-    const fileEl = footerEl.querySelector('.etl-foot-files b');
-    if (tokenEl) tokenEl.textContent = tokenTxt;
-    const tokenItem = footerEl.querySelector('.etl-foot-token');
-    if (tokenItem) safeSetTitle(tokenItem, tokenDetail && tokenDetail !== '—' ? t('etl.contextDetail', { detail: tokenDetail }) : '');
-    if (toolEl) toolEl.textContent = toolTxt;
-    const fileCount = snapshotChangedFiles.length;
-    if (fileEl) fileEl.textContent = String(fileCount);
-    const fileBtn = footerEl.querySelector('#etl-foot-files');
-    if (fileBtn) {
-      fileBtn.classList.toggle('is-empty', fileCount <= 0);
-    }
-    const toolBtn = footerEl.querySelector('#etl-foot-tool');
-    if (toolBtn) {
-      toolBtn.classList.toggle('is-empty', liveToolCount <= 0 && authoritativeToolCalls === null);
-    }
-    syncDockToggleAria();
+    if (!summary) return;
+    const usage = footerStats.totalTokenUsage;
+    const used = usage?.effectiveUsed > 0 ? usage.effectiveUsed : (usage?.inputTokens || 0);
+    summary.updateStats(formatTokenStat(true), formatTokenStat(false), usage?.contextWindow > 0 ? used / usage.contextWindow : NaN);
+    summary.updateTimeline(checkpointTimeline.state());
+    patchFooterToolCount();
+    summary.setActiveList(activeSheet());
     renderWorkbenchStatus();
-  }
-
-  function makeFootItem(cls, label, value) {
-    const span = document.createElement('span');
-    span.className = `etl-foot-item ${cls}`;
-    const b = document.createElement('b');
-    b.textContent = value;
-    span.appendChild(document.createTextNode(`${label} `));
-    span.appendChild(b);
-    return span;
   }
 
   function renderWorkbenchStatus() {
@@ -1257,74 +671,6 @@ export const ChatExecutionPlan = (() => {
     } catch (e) {
       safeWarn('renderWorkbenchStatus', e);
     }
-  }
-
-  function setDockSheet(kind) {
-    dockSheetKind = kind === 'files' || kind === 'tools' ? kind : '';
-    if (snapshotFilesEl) {
-      const open = !!dockSheetKind;
-      snapshotFilesEl.classList.toggle('hidden', !open);
-      snapshotFilesEl.classList.toggle('etl-files-sheet--open', open);
-      if (open) snapshotFilesEl.setAttribute('data-dock-kind', dockSheetKind);
-      else snapshotFilesEl.removeAttribute('data-dock-kind');
-    }
-    renderDockSheet();
-    syncDockToggleAria();
-  }
-
-  function toggleDockSheet(kind) {
-    setDockSheet(dockSheetKind === kind ? '' : kind);
-  }
-
-  function syncDockToggleAria() {
-    const fileBtn = footerEl && footerEl.querySelector('#etl-foot-files');
-    const toolBtn = footerEl && footerEl.querySelector('#etl-foot-tool');
-    if (fileBtn) fileBtn.setAttribute('aria-expanded', dockSheetKind === 'files' ? 'true' : 'false');
-    if (toolBtn) toolBtn.setAttribute('aria-expanded', dockSheetKind === 'tools' ? 'true' : 'false');
-  }
-
-  function bindFilesSheetControls() {
-    if (filesSheetBound) return;
-    const closeBtn = hostEl && hostEl.querySelector('#etl-files-sheet-close');
-    if (closeBtn) {
-      closeBtn.addEventListener('click', (evt) => {
-        evt.preventDefault();
-        evt.stopPropagation();
-        setDockSheet('');
-      });
-    }
-    filesSheetDocHandler = function (evt) {
-      try {
-        if (!dockSheetKind) return;
-        if (evt.type === 'keydown' && evt.key === 'Escape') {
-          setDockSheet('');
-          evt.stopPropagation();
-          return;
-        }
-        if (evt.type !== 'click') return;
-        const t = evt.target;
-        if (!t || !t.closest) return;
-        if (t.closest('#etl-snapshot-files')
-          || t.closest('#etl-foot-files')
-          || t.closest('#etl-foot-tool')) return;
-        if (hostEl && hostEl.contains(t)) setDockSheet('');
-      } catch (e) {
-        safeWarn('filesSheetDoc', e);
-      }
-    };
-    document.addEventListener('click', filesSheetDocHandler, true);
-    document.addEventListener('keydown', filesSheetDocHandler, true);
-    filesSheetBound = true;
-  }
-
-  function unbindFilesSheetControls() {
-    if (filesSheetDocHandler) {
-      document.removeEventListener('click', filesSheetDocHandler, true);
-      document.removeEventListener('keydown', filesSheetDocHandler, true);
-    }
-    filesSheetDocHandler = null;
-    filesSheetBound = false;
-    dockSheetKind = '';
   }
 
   function notifyPetFoot() {
@@ -1399,227 +745,6 @@ export const ChatExecutionPlan = (() => {
 
   // ── 工具执行辅助（供执行流轮次时间轴与 Footer/时间轴消费）──
 
-  function toolStatusClass(status) {
-    if (status === 'done' || status === 'success') return 'done';
-    if (status === 'failed' || status === 'error') return 'failed';
-    if (status === 'warn') return 'warn';
-    return 'running';
-  }
-
-  function formatToolDuration(record) {
-    if (!record || typeof record.callTs !== 'number') return '';
-    const end = typeof record.resultTs === 'number' ? record.resultTs : Date.now();
-    const ms = Math.max(0, end - record.callTs);
-    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-    return formatClock(ms);
-  }
-
-  function formatSearchToolPreview(toolName, args) {
-    if (!args || typeof args !== 'object') return '';
-    const pattern = args.pattern || args.glob || args.query || '';
-    const scope = args.path || args.directory || '';
-    if (pattern && scope) return clamp40(`${String(pattern)} · ${String(scope)}`);
-    return clamp40(String(pattern || scope || ''));
-  }
-
-  function formatToolArgsPreview(toolName, args) {
-    try {
-      if (toolName === 'glob' || toolName === 'grep') {
-        const searchPreview = formatSearchToolPreview(toolName, args);
-        if (searchPreview) return searchPreview;
-      }
-      if (window.ToolTraceFormat
-        && typeof window.ToolTraceFormat.formatToolArgsDetailPreview === 'function') {
-        const formatted = window.ToolTraceFormat.formatToolArgsDetailPreview(toolName, args);
-        if (formatted) return clamp40(formatted);
-      }
-      if (!args || typeof args !== 'object') return '';
-      const common = args.path || args.file || args.command || args.query
-        || args.pattern || args.url || args.description;
-      if (common) return clamp40(common);
-      return clamp40(JSON.stringify(args));
-    } catch (_e) {
-      return '';
-    }
-  }
-
-  // 工具名 → 归类；供执行流轮次推导「本轮做了什么/为什么」。
-  const CONTEXT_READ_TOOLS = {
-    read_file: true, file_info: true, notebook_read: true,
-    parse_document: true, parse_pptx_deep: true, parse_doc_legacy: true,
-    parse_xmind_deep: true, parse_xlsx_deep: true, open_file: true,
-    read_image: true, image_read: true, xmind_parse: true, xlsx_parse: true,
-    browse_directory: true, list_drives: true, diff_files: true,
-  };
-  const CONTEXT_WRITE_TOOLS = {
-    write_file: true, append_file: true, edit_file: true,
-    patch_file: true, batch_edit_file: true, fs_operation: true,
-    apply_patch: true, undo_edit: true, create_file: true, multi_edit: true,
-  };
-  const CONTEXT_SEARCH_TOOLS = { glob: true, grep: true };
-
-  function extractToolTarget(toolName, args) {
-    try {
-      if (!args || typeof args !== 'object') return '';
-      if (toolName === 'run_command') return String(args.command || '');
-      if (CONTEXT_SEARCH_TOOLS[toolName]) {
-        const pattern = args.pattern || args.glob || args.query || '';
-        const scope = args.path || args.directory || '';
-        if (pattern && scope) return `${String(pattern)} · ${String(scope)}`;
-        return String(pattern || scope || '');
-      }
-      const pathVal = args.path || args.file || args.filePath || args.filename;
-      if (pathVal) return String(pathVal);
-      return '';
-    } catch (_e) {
-      return '';
-    }
-  }
-
-  function targetHint(tool) {
-    const shown = tool.target || tool.detail || '';
-    return shown ? t('etl.targetHint', { text: clamp24(shown) }) : '';
-  }
-
-  function inferCommandIntent(tool) {
-    const detail = tool.detail || tool.target || '';
-    if (!detail) return t('etl.verifyCommand');
-    const cmd = String(detail).trim();
-    if (cmd.startsWith('check ')) {
-      return t('etl.checkBg') + (cmd.length > 6 ? ` ${clamp24(cmd.slice(6))}` : '');
-    }
-    if (cmd.startsWith('stop ')) return t('etl.stopBg');
-    if (cmd === 'list background tasks') return t('etl.listBg');
-    return t('etl.runCommandDetail', { cmd: clamp24(cmd) });
-  }
-
-  function inferFsOperationIntent(tool) {
-    const detail = String(tool.detail || tool.target || '').toLowerCase();
-    const hint = targetHint(tool);
-    if (/\bdelete\b/.test(detail)) return t('etl.deletePath', { hint });
-    if (/\b(mkdir|create_dir)\b/.test(detail)) return t('etl.mkdir', { hint });
-    if (/\b(move|rename)\b/.test(detail)) return t('etl.move', { hint });
-    if (/\bcopy\b/.test(detail)) return t('etl.copy', { hint });
-    return t('etl.fsOp', { hint });
-  }
-
-  function inferMcpToolIntent(toolName) {
-    if (!toolName.startsWith('mcp_')) return '';
-    const parts = toolName.slice(4).split('_');
-    if (parts.length >= 2) {
-      return t('etl.callMcp', { name: parts[0] + '/' + parts.slice(1).join('_') });
-    }
-    return t('etl.callMcpExt');
-  }
-
-  function inferToolIntent(tool) {
-    const name = tool.toolName || '';
-    const target = displayTarget(tool);
-    if (name === 'read_file' || name === 'open_file' || name === 'notebook_read' || name === 'file_info') {
-      return target ? t('etl.readTarget', { target }) : t('etl.readFile');
-    }
-    if (name === 'read_image' || name === 'image_read') return target ? t('etl.readTarget', { target }) : t('etl.readImage');
-    if (name === 'parse_document' || name === 'parse_doc_legacy' || name === 'parse_pptx_deep' || name === 'parse_xmind_deep' || name === 'xmind_parse' || name === 'parse_xlsx_deep' || name === 'xlsx_parse') {
-      return target ? t('etl.parseTarget', { target }) : t('etl.parseFile');
-    }
-    if (name === 'diff_files') return target ? t('etl.diffTarget', { target }) : t('etl.diffFile');
-    if (name === 'browse_directory' || name === 'list_drives') return target ? t('etl.browseTarget', { target }) : t('etl.browseDir');
-    if (name === 'grep') return target ? t('etl.searchTarget', { target }) : t('etl.search');
-    if (name === 'glob') return target ? t('etl.findTarget', { target }) : t('etl.findFiles');
-    if (name === 'write_file' || name === 'create_file' || name === 'append_file') {
-      return target ? t('etl.writeTarget', { target }) : t('etl.writeFile');
-    }
-    if (name === 'edit_file' || name === 'patch_file' || name === 'apply_patch' || name === 'batch_edit_file' || name === 'multi_edit') {
-      return target ? t('etl.editTarget', { target }) : t('etl.editFile');
-    }
-    if (name === 'fs_operation') return inferFsOperationIntent(tool);
-    if (name === 'undo_edit') return t('etl.undo');
-    if (name === 'run_command') return target || t('etl.runCommand');
-    if (name === 'fetch_url' || name === 'web_search') return target ? t('etl.queryTarget', { target }) : t('etl.queryWeb');
-    if (name === 'git') return target ? `git ${target}` : 'git';
-    if (name === 'task') return target ? t('etl.delegateTarget', { target }) : t('etl.delegate');
-    if (name === 'env_info') return t('etl.env');
-    const mcpIntent = inferMcpToolIntent(name);
-    if (mcpIntent) return target ? `${mcpIntent} ${target}` : mcpIntent;
-    if (CONTEXT_READ_TOOLS[name]) return target ? t('etl.readTarget', { target }) : t('etl.readFile');
-    if (CONTEXT_SEARCH_TOOLS[name]) return target ? t('etl.searchTarget', { target }) : t('etl.search');
-    if (CONTEXT_WRITE_TOOLS[name]) return target ? t('etl.editTarget', { target }) : t('etl.editFile');
-    return target ? `${humanizeToolName(name)} ${target}` : (name ? humanizeToolName(name) : t('etl.callTool'));
-  }
-
-  /** 工具行副标题：仅在 intent 未覆盖时展示路径/命令等细节。 */
-  function toolActionDetailLine(tool) {
-    const detail = tool.detail || tool.target || '';
-    if (!detail) return '';
-    const intent = inferToolIntent(tool);
-    const short = clamp24(detail);
-    if (short && intent.includes(short)) return '';
-    return detail;
-  }
-
-  function findFirstToolBy(tools, predicate) {
-    for (let i = 0; i < tools.length; i++) {
-      if (predicate(tools[i])) return tools[i];
-    }
-    return null;
-  }
-
-  function summarizeToolIntents(tools) {
-    const counts = { read: 0, search: 0, write: 0, command: 0, other: 0 };
-    for (let i = 0; i < tools.length; i++) {
-      const name = tools[i].toolName;
-      if (CONTEXT_READ_TOOLS[name]) counts.read++;
-      else if (CONTEXT_SEARCH_TOOLS[name]) counts.search++;
-      else if (CONTEXT_WRITE_TOOLS[name]) counts.write++;
-      else if (name === 'run_command') counts.command++;
-      else counts.other++;
-    }
-    const parts = [];
-    if (counts.write) {
-      parts.push(counts.write === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => CONTEXT_WRITE_TOOLS[tool.toolName]))
-        : t('etl.writes', { n: counts.write }));
-    }
-    if (counts.command) {
-      parts.push(counts.command === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => tool.toolName === 'run_command'))
-        : t('etl.commands', { n: counts.command }));
-    }
-    if (counts.read) {
-      parts.push(counts.read === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => CONTEXT_READ_TOOLS[tool.toolName]))
-        : t('etl.reads', { n: counts.read }));
-    }
-    if (counts.search) {
-      parts.push(counts.search === 1
-        ? inferToolIntent(findFirstToolBy(tools, (tool) => CONTEXT_SEARCH_TOOLS[tool.toolName]))
-        : t('etl.searches', { n: counts.search }));
-    }
-    if (counts.other) parts.push(t('etl.otherTools'));
-    return parts;
-  }
-
-  function deriveRoundToolIntents(tools) {
-    if (!tools.length) return [t('etl.planNext')];
-    const agentTasks = tools.filter((tool) => tool.toolName === 'task');
-    if (agentTasks.length > 0) {
-      const rest = tools.filter((tool) => tool.toolName !== 'task');
-      const head = t('etl.delegateAgents', { n: agentTasks.length });
-      return rest.length ? [head].concat(deriveRoundToolIntents(rest)) : [head];
-    }
-    if (tools.length > 3) return summarizeToolIntents(tools);
-    const intents = [];
-    const seen = Object.create(null);
-    for (let i = 0; i < tools.length; i++) {
-      const intent = inferToolIntent(tools[i]);
-      if (intent && !seen[intent]) {
-        seen[intent] = true;
-        intents.push(intent);
-      }
-    }
-    return intents.length ? intents : [t('etl.understand')];
-  }
-
   // ── 编年史：章节目录 ──
 
   function chronicleApi() {
@@ -1628,46 +753,6 @@ export const ChatExecutionPlan = (() => {
     } catch (_e) {
       return null;
     }
-  }
-
-  function chapterStatusLabel(status) {
-    if (status === 'running') return t('etl.status.running');
-    if (status === 'failed') return t('etl.status.failed');
-    if (status === 'paused') return t('etl.status.paused');
-    if (status === 'stopped') return t('etl.status.stopped');
-    return t('etl.status.done');
-  }
-
-  function chapterRunPhase(status) {
-    if (status === 'running') return 'running';
-    if (status === 'failed') return 'error';
-    return 'done';
-  }
-
-  function applyChapterRunDot(dot, status) {
-    if (!dot) return;
-    const phase = chapterRunPhase(status);
-    dot.className = `chat-sidebar-item-run-dot is-${phase}`;
-    dot.setAttribute('aria-label', chapterStatusLabel(status));
-  }
-
-  function makeChapterRunDot(status) {
-    const dot = document.createElement('span');
-    applyChapterRunDot(dot, status);
-    return dot;
-  }
-
-  function chapterMarkerLabel(key) {
-    if (key === 'compaction') return t('etl.marker.compaction');
-    if (key === 'circuit') return t('etl.marker.circuit');
-    if (key === 'subagent') return t('etl.marker.subagent');
-    return '';
-  }
-
-  function formatChapterDuration(ms) {
-    if (typeof ms !== 'number' || !isFinite(ms) || ms <= 0) return '';
-    if (ms < 60000) return `${Math.max(1, Math.round(ms / 1000))}s`;
-    return formatClock(ms);
   }
 
   function lastLiveWorkTs() {
@@ -1809,12 +894,10 @@ export const ChatExecutionPlan = (() => {
     const prev = liveChapterMeta.messageId || '';
     liveChapterMeta.messageId = String(messageId);
     if (preview) liveChapterMeta.preview = preview;
-    if (selectedChapterKey && (selectedChapterKey === prev || selectedChapterKey === '__live__')) {
-      selectedChapterKey = liveChapterMeta.messageId;
-    }
+    directory.adopt(prev, liveChapterMeta.messageId);
   }
 
-  function bindLiveChapterIdentity(meta) {
+  function bindLiveChapterIdentity(meta = null) {
     if (!liveChapterMeta) return;
     if (meta && typeof meta === 'object') {
       if (meta.messageId) adoptLiveChapterIdentity(meta.messageId, meta.preview);
@@ -1833,13 +916,13 @@ export const ChatExecutionPlan = (() => {
     if (ident && ident.messageId) adoptLiveChapterIdentity(ident.messageId, ident.preview);
   }
 
-  function markLiveChapterRunning(meta) {
-    const prevKey = selectedChapterKey;
+  function markLiveChapterRunning(meta = null) {
+    const prevKey = directory.key;
     ensureLiveChapter(meta || {});
     liveChapterMeta.status = 'running';
     bindLiveChapterIdentity(meta);
-    if (!userPinnedChapter) focusNewestChapter();
-    if (hostEl && selectedChapterKey && selectedChapterKey !== prevKey) {
+    if (!directory.pinned) focusNewestChapter();
+    if (hostEl && directory.key && directory.key !== prevKey) {
       renderChapterDirectory();
     }
   }
@@ -1939,7 +1022,7 @@ export const ChatExecutionPlan = (() => {
     let n = 0;
     for (let i = 0; i < toolRecords.length; i++) {
       const tool = toolRecords[i];
-      if (!tool || !CONTEXT_WRITE_TOOLS[tool.toolName]) continue;
+      if (!tool || !isWriteTool(tool.toolName)) continue;
       if (tool.status === 'failed' || tool.status === 'error') continue;
       const pathVal = tool.target || tool.detail || '';
       if (!pathVal || seen[pathVal]) continue;
@@ -1949,7 +1032,7 @@ export const ChatExecutionPlan = (() => {
     return n;
   }
 
-  function ensureLiveChapter(opts) {
+  function ensureLiveChapter(opts = null) {
     opts = opts || {};
     if (!liveChapterMeta) {
       liveChapterMeta = {
@@ -1968,13 +1051,8 @@ export const ChatExecutionPlan = (() => {
     return liveChapterMeta;
   }
 
-  function formatClockStamp(ts) {
-    if (typeof ts !== 'number' || !isFinite(ts) || ts <= 0) return '';
-    const d = new Date(ts);
-    return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
-  }
-
   function chapterElapsedLabel(chapter) {
+    if (chapter?.status === 'interrupted' && !chapter.durationMs) return '—';
     if (chapter && (chapter.live || (chapterMatchesLive(chapter) && isTurnInFlight()))) {
       return formatTurnElapsed();
     }
@@ -1982,22 +1060,15 @@ export const ChatExecutionPlan = (() => {
     return formatElapsedHuman(0);
   }
 
-  function toolPreviewLine(tool) {
-    if (!tool) return '';
-    const name = tool.toolName || '';
-    const preview = tool.preview || tool.target || tool.detail || '';
-    if (name && preview) return `${name} · ${preview}`;
-    return preview || name;
-  }
-
   function liveChapterViewModel() {
     if (!hasLiveChapterWork()) return null;
     const meta = ensureLiveChapter();
     const files = liveFilesChangedCount();
     let rounds = [];
+    let packed = null;
     const api = chronicleApi();
     if (api && typeof api.fromLive === 'function') {
-      const packed = api.fromLive({
+      packed = api.fromLive({
         messageId: meta.messageId,
         preview: meta.preview || t('etl.runningNow'),
         status: liveChapterStatus(),
@@ -2016,6 +1087,7 @@ export const ChatExecutionPlan = (() => {
       status: liveChapterStatus(),
       roundCount: roundRecords.length,
       filesChangedCount: files,
+      testVerdict: packed && packed.testVerdict ? packed.testVerdict : 'none',
       durationMs: liveChapterDurationMs(),
       markers: liveMarkersFromState(),
       toolCount: uniqueToolCallCount,
@@ -2033,22 +1105,37 @@ export const ChatExecutionPlan = (() => {
     return !id || String(id).startsWith('live-');
   }
 
+  function reconcileHistoricalChapters(list) {
+    if (!list.length) return list;
+    // Older saved panels sealed every previous turn as done. A bare checkpoint
+    // and the following prompt are not evidence of a successful reply.
+    const unanswered = new Set<string>();
+    let pending = '';
+    const traces = window.ChatSession?.getToolTraces?.() || {};
+    const messages = window.ChatSession?.getMessages?.() || [];
+    for (const msg of messages) {
+      if (msg?.role === 'user' && !msg.alsoNote) {
+        if (pending && !traces[pending]?.length) unanswered.add(pending);
+        pending = msg.id ? String(msg.id) : '';
+      } else if (msg?.role === 'tool_trace' || msg?.role === 'assistant' || msg?.role === 'agent') {
+        pending = '';
+      }
+    }
+    return list.map(ch => unanswered.has(ch.messageId) && (ch.status === 'done' || ch.status === 'running')
+      ? { ...ch, status: 'interrupted', rounds: [], roundCount: 0, toolCount: 0, filesChangedCount: 0, testVerdict: 'none' }
+      : ch);
+  }
+
   function allChapterViews() {
     bindLiveChapterIdentity();
-    const list = sealedChapters.slice();
+    const list = sealedChapters.length ? sealedChapters.slice() : reconcileHistoricalChapters(checkpointFallbackChapters());
     const live = liveChapterViewModel();
-    if (!list.length && snapshotCheckpointEntries.length) {
-      const fallbacks = checkpointFallbackChapters();
-      return live ? mergeLiveIntoChapterList(fallbacks, live) : fallbacks;
-    }
-    if (live) return mergeLiveIntoChapterList(list, live);
-    return list;
+    return live ? mergeLiveIntoChapterList(list, live) : list;
   }
 
   function checkpointFallbackChapters() {
     const out = [];
-    for (let i = 0; i < snapshotCheckpointEntries.length; i++) {
-      const e = snapshotCheckpointEntries[i];
+    for (const e of checkpointTimeline.state().entries) {
       if (!e || !e.messageId) continue;
       let ts = typeof e.userMessageTime === 'number' ? e.userMessageTime : 0;
       if (!ts && e.createdAt) ts = Date.parse(e.createdAt) || 0;
@@ -2064,38 +1151,13 @@ export const ChatExecutionPlan = (() => {
     return out;
   }
 
-  function visibleChapterViews() {
-    const all = allChapterViews();
-    if (all.length <= chapterVisibleLimit) return all;
-    return all.slice(all.length - chapterVisibleLimit);
-  }
-
-  function chapterKey(chapter) {
-    if (!chapter) return '';
-    return chapter.messageId || (chapter.live ? '__live__' : '');
-  }
-
   function newestChapterKey() {
     const all = allChapterViews();
-    if (!all.length) return '';
     return chapterKey(all[all.length - 1]);
   }
 
-  function getSelectedChapter() {
-    const all = allChapterViews();
-    if (!all.length) return null;
-    if (selectedChapterKey) {
-      for (let i = 0; i < all.length; i++) {
-        if (chapterKey(all[i]) === selectedChapterKey) return all[i];
-      }
-    }
-    return all[all.length - 1];
-  }
-
-  function isChapterSelected(chapter) {
-    if (!chapter) return false;
-    const selected = getSelectedChapter();
-    return !!(selected && chapterKey(selected) === chapterKey(chapter));
+  function getSelectedChapter(all = allChapterViews()) {
+    return directory.selected(all);
   }
 
   function chapterMatchesLive(chapter) {
@@ -2107,7 +1169,7 @@ export const ChatExecutionPlan = (() => {
   function selectedChapterIsLive() {
     const ch = getSelectedChapter();
     if (!ch || !hasLiveChapterWork()) return false;
-    const followingNewest = !userPinnedChapter && chapterKey(ch) === newestChapterKey();
+    const followingNewest = !directory.pinned && chapterKey(ch) === newestChapterKey();
     if (!chapterMatchesLive(ch) && !followingNewest) return false;
     return ch.status === 'running'
       || liveChapterStatus() === 'running'
@@ -2127,17 +1189,19 @@ export const ChatExecutionPlan = (() => {
   }
 
   function focusNewestChapter() {
-    userPinnedChapter = false;
-    selectedChapterKey = newestChapterKey();
+    directory.follow(newestChapterKey());
+  }
+
+  function flowPageEl() {
+    return hostEl && hostEl.querySelector('#etl-flow-page');
   }
 
   function detachLiveWidgets() {
-    if (!hostEl) return;
-    const flow = hostEl.querySelector('#etl-panel-flow');
-    if (!flow) return;
-    if (taskOverviewEl && taskOverviewEl.parentNode !== flow) flow.appendChild(taskOverviewEl);
-    if (currentStepEl && currentStepEl.parentNode !== flow) flow.appendChild(currentStepEl);
-    if (roundTimelineEl && roundTimelineEl.parentNode !== flow) flow.appendChild(roundTimelineEl);
+    const page = flowPageEl();
+    if (!page) return;
+    if (taskOverviewEl && taskOverviewEl.parentNode !== page) page.appendChild(taskOverviewEl);
+    if (currentStepEl && currentStepEl.parentNode !== page) page.appendChild(currentStepEl);
+    if (roundTimelineEl && roundTimelineEl.parentNode !== page) page.appendChild(roundTimelineEl);
   }
 
   function nowDoingText() {
@@ -2170,357 +1234,6 @@ export const ChatExecutionPlan = (() => {
     return toggle;
   }
 
-  function makeFrozenRoundNode(round) {
-    const item = document.createElement('li');
-    const status = round.status || 'done';
-    item.className = 'etl-round-node etl-round-card status-' + status
-      + (round.isFinal ? ' is-final' : '');
-    item.dataset.iteration = String(round.iteration);
-    item.dataset.frozen = '1';
-    const row = document.createElement('div');
-    row.className = 'etl-round-row';
-    row.setAttribute('role', 'button');
-    row.tabIndex = 0;
-    row.setAttribute('aria-expanded', 'false');
-    const marker = document.createElement('span');
-    marker.className = 'etl-round-marker';
-    marker.textContent = String(round.iteration);
-    const summary = document.createElement('div');
-    summary.className = 'etl-round-summary';
-    const head = document.createElement('div');
-    head.className = 'etl-round-head';
-    const title = document.createElement('span');
-    title.className = 'etl-round-title';
-    title.textContent = round.title || t('etl.roundTitle', { n: round.iteration });
-    const time = document.createElement('span');
-    time.className = 'etl-round-duration';
-    const stamp = formatClockStamp(round.startTs);
-    time.textContent = stamp || formatChapterDuration(round.durationMs);
-    const toggle = makeRoundToggle(false);
-    const badge = document.createElement('span');
-    badge.className = `etl-round-badge status-${status}`;
-    badge.textContent = roundStatusLabel(status);
-    head.appendChild(title);
-    head.appendChild(time);
-    head.appendChild(badge);
-    head.appendChild(toggle);
-    summary.appendChild(head);
-    const meta = document.createElement('div');
-    meta.className = 'etl-round-meta';
-    const desc = toolPreviewLine(round.tools && round.tools[0]);
-    if (desc) {
-      const descEl = document.createElement('div');
-      descEl.className = 'etl-round-desc';
-      descEl.textContent = desc;
-      meta.appendChild(descEl);
-    }
-    summary.appendChild(meta);
-    row.appendChild(marker);
-    row.appendChild(summary);
-    item.appendChild(row);
-    const detail = document.createElement('div');
-    detail.className = 'etl-round-detail';
-    const actions = document.createElement('ol');
-    actions.className = 'etl-round-actions';
-    const tools = round.tools || [];
-    const frozenGroups = [];
-    const frozenMap = Object.create(null);
-    for (let i = 0; i < tools.length; i++) {
-      const tool = tools[i];
-      const key = (tool.intent || tool.preview || tool.target || tool.toolName || '');
-      let group = frozenMap[key];
-      if (!group) {
-        group = { tool, count: 0 };
-        frozenMap[key] = group;
-        frozenGroups.push(group);
-      }
-      group.count++;
-      group.tool = tool;
-    }
-    for (let g = 0; g < frozenGroups.length; g++) {
-      const row = makeFrozenToolRow(frozenGroups[g].tool);
-      if (frozenGroups[g].count > 1) {
-        const name = row.querySelector('.etl-round-action-name');
-        if (name) name.textContent = `${name.textContent} ×${frozenGroups[g].count}`;
-      }
-      actions.appendChild(row);
-    }
-    if (!tools.length && round.isFinal) {
-      const complete = document.createElement('div');
-      complete.className = 'etl-round-complete';
-      complete.textContent = t('etl.goalMet');
-      detail.appendChild(complete);
-    }
-    detail.appendChild(actions);
-    item.appendChild(detail);
-    row.addEventListener('click', (evt) => {
-      evt.preventDefault();
-      evt.stopPropagation();
-      const open = !item.classList.contains('is-expanded');
-      item.classList.toggle('is-expanded', open);
-      row.setAttribute('aria-expanded', open ? 'true' : 'false');
-      toggle.textContent = open ? '▴' : '▾';
-    });
-    return item;
-  }
-
-  function makeFrozenToolRow(tool) {
-    const status = toolStatusClass(tool.status);
-    const row = document.createElement('li');
-    row.className = `etl-round-action etl-round-tool status-${status}`;
-    if (tool.toolCallId) {
-      row.dataset.toolCallId = tool.toolCallId;
-      row.title = t('etl.jump');
-    }
-    const icon = document.createElement('span');
-    icon.className = 'etl-round-action-icon';
-    icon.textContent = status === 'failed' ? '×' : '✓';
-    const body = document.createElement('div');
-    body.className = 'etl-round-action-body';
-    const name = document.createElement('div');
-    name.className = 'etl-round-action-name';
-    name.textContent = tool.intent || tool.toolName || t('etl.tool');
-    body.appendChild(name);
-    const previewText = tool.preview ? shortPath(tool.preview) : '';
-    if (previewText && name.textContent.indexOf(previewText) < 0) {
-      const path = document.createElement('div');
-      path.className = 'etl-round-action-target';
-      path.textContent = tool.preview;
-      body.appendChild(path);
-    }
-    const dur = document.createElement('span');
-    dur.className = 'etl-round-action-dur';
-    dur.textContent = formatChapterDuration(tool.durationMs);
-    row.appendChild(icon);
-    row.appendChild(body);
-    row.appendChild(dur);
-    return row;
-  }
-
-  function makeChapterNode(chapter, index, isCurrent) {
-    const selected = isChapterSelected(chapter);
-    const isCursor = !!(chapter.messageId && isSnapshotCursorMessage(chapter.messageId));
-    const li = document.createElement('li');
-    li.className = 'etl-chapter-node etl-snapshot-node'
-      + (isCurrent ? ' is-current' : '')
-      + (selected ? ' is-selected' : '')
-      + (isCursor ? ' is-cursor' : '')
-      + ' status-' + (chapter.status || 'done');
-    if (chapter.messageId) li.setAttribute('data-message-id', chapter.messageId);
-    li.setAttribute('data-chapter-index', String(index));
-
-    const rail = document.createElement('div');
-    rail.className = 'etl-snapshot-rail';
-    rail.setAttribute('aria-hidden', 'true');
-    const marker = document.createElement('span');
-    marker.className = 'etl-chapter-marker etl-snapshot-index etl-chapter-index';
-    marker.textContent = String(index);
-    const line = document.createElement('span');
-    line.className = 'etl-snapshot-line';
-    rail.appendChild(marker);
-    rail.appendChild(line);
-
-    const card = document.createElement('div');
-    card.className = 'etl-snapshot-card etl-chapter-row';
-    card.setAttribute('role', 'button');
-    card.tabIndex = 0;
-    card.setAttribute('aria-selected', selected ? 'true' : 'false');
-
-    const main = document.createElement('div');
-    main.className = 'etl-chapter-main';
-    const timeEl = document.createElement('time');
-    timeEl.className = 'etl-snapshot-time etl-chapter-clock';
-    timeEl.textContent = chapterElapsedLabel(chapter);
-    timeEl.setAttribute('title', t('etl.roundTime', { time: timeEl.textContent }));
-    const clockRow = document.createElement('div');
-    clockRow.className = 'etl-chapter-clock-row';
-    clockRow.appendChild(timeEl);
-    clockRow.appendChild(makeChapterRunDot(chapter.status));
-
-    const titleRow = document.createElement('div');
-    titleRow.className = 'etl-chapter-title-row';
-    const preview = document.createElement('div');
-    preview.className = 'etl-snapshot-preview etl-chapter-title';
-    preview.textContent = chapter.preview || t('etl.noPreview');
-    safeSetTitle(preview, preview.textContent);
-    titleRow.appendChild(preview);
-    if (chapter.messageId && isSnapshotRestoreHidden(chapter.messageId)) {
-      card.classList.add('etl-snapshot-card--no-restore');
-    } else if (chapter.messageId && !isSyntheticLiveId(chapter.messageId)) {
-      titleRow.appendChild(createSnapshotRestoreButton(chapter.messageId));
-    }
-    main.appendChild(clockRow);
-    main.appendChild(titleRow);
-    card.appendChild(main);
-    li.appendChild(rail);
-    li.appendChild(card);
-    return li;
-  }
-
-  function syncChapterEmptyAndLoadMore(allCount, visibleCount) {
-    if (!chapterTimelineEl) return;
-    const empty = chapterTimelineEl.querySelector('.etl-chapter-empty');
-    if (empty) empty.classList.toggle('hidden', allCount > 0);
-    const loadMore = chapterTimelineEl.querySelector('#etl-chapter-load-more');
-    if (!loadMore) return;
-    const hiddenCount = Math.max(0, allCount - visibleCount);
-    loadMore.classList.toggle('hidden', hiddenCount <= 0);
-    loadMore.textContent = hiddenCount
-      ? t('etl.olderChaptersCount', { n: hiddenCount })
-      : t('etl.olderChapters');
-  }
-
-  function updateFlowStepCount(n) {
-    const el = hostEl && hostEl.querySelector('#etl-flow-step-count');
-    if (!el) return;
-    el.textContent = n > 0 ? t('etl.stepCount', { n }) : '';
-  }
-
-  function renderChapterDirectory(options) {
-    options = options || {};
-    if (!chapterTimelineEl) return;
-    try {
-      detachLiveWidgets();
-      const list = chapterTimelineEl.querySelector('.etl-chapter-list');
-      if (!list) return;
-      list.innerHTML = '';
-      const all = allChapterViews();
-      const visible = visibleChapterViews();
-      const offset = all.length - visible.length;
-      syncChapterEmptyAndLoadMore(all.length, visible.length);
-      renderWorkbenchStatus();
-
-      for (let i = 0; i < visible.length; i++) {
-        const chapter = visible[i];
-        const absIndex = offset + i + 1;
-        const isCurrent = !!chapter.live || chapter === all[all.length - 1];
-        list.appendChild(makeChapterNode(chapter, absIndex, isCurrent));
-      }
-
-      if (options.scrollToLatest && list.lastElementChild && list.lastElementChild.scrollIntoView) {
-        list.lastElementChild.scrollIntoView({ block: 'nearest' });
-      }
-      if (pendingRevealMessageId) {
-        const reveal = list.querySelector(`[data-message-id="${pendingRevealMessageId.replace(/"/g, '\\"')}"]`);
-        if (reveal && reveal.scrollIntoView) reveal.scrollIntoView({ block: 'nearest' });
-        pendingRevealMessageId = '';
-      }
-    } catch (e) {
-      safeWarn('renderChapterDirectory', e);
-    }
-  }
-
-  function patchCurrentChapterChrome() {
-    if (!chapterTimelineEl) return;
-    const live = liveChapterViewModel();
-    if (!live) return;
-    const node = chapterTimelineEl.querySelector('.etl-chapter-node.is-current');
-    if (!node) {
-      renderChapterDirectory();
-      return;
-    }
-    const title = node.querySelector('.etl-chapter-title');
-    if (title && live.preview) {
-      title.textContent = live.preview;
-      safeSetTitle(title, live.preview);
-    }
-    const statusEl = node.querySelector('.chat-sidebar-item-run-dot');
-    if (statusEl) applyChapterRunDot(statusEl, live.status);
-    node.classList.remove('status-running', 'status-done', 'status-failed', 'status-paused', 'status-stopped');
-    node.classList.add('status-' + (live.status || 'done'));
-    const clock = node.querySelector('.etl-chapter-clock');
-    if (clock) {
-      clock.textContent = chapterElapsedLabel(live);
-      clock.setAttribute('title', t('etl.roundTime', { time: clock.textContent }));
-      clock.classList.remove('hidden');
-    }
-    renderWorkbenchStatus();
-  }
-
-  function selectChapter(messageId, indexAttr, fromUser) {
-    const views = allChapterViews();
-    let chapter = null;
-    if (messageId) {
-      for (let i = 0; i < views.length; i++) {
-        if (views[i].messageId === messageId) { chapter = views[i]; break; }
-      }
-    }
-    if (!chapter && indexAttr) {
-      const idx = parseInt(indexAttr, 10);
-      if (idx >= 1 && idx <= views.length) chapter = views[idx - 1];
-    }
-    if (!chapter) return;
-    const key = chapterKey(chapter);
-    if (fromUser) userPinnedChapter = key !== newestChapterKey();
-    selectedChapterKey = key;
-    renderChapterDirectory();
-    renderTaskOverview();
-    renderCurrentStep();
-    renderRoundTimeline(true);
-    hideParkedLiveWidgets();
-  }
-
-  function revealChapter(messageId) {
-    if (!messageId) return;
-    pendingRevealMessageId = messageId;
-    userPinnedChapter = true;
-    selectedChapterKey = messageId;
-    renderChapterDirectory({ scrollToLatest: false });
-    renderRoundTimeline(true);
-  }
-
-  function jumpToChatTool(toolCallId) {
-    if (!toolCallId) return;
-    try {
-      if (window.ChatUI && typeof window.ChatUI.scrollToToolCall === 'function') {
-        window.ChatUI.scrollToToolCall(toolCallId);
-      }
-    } catch (e) {
-      safeWarn('jumpToChatTool', e);
-    }
-  }
-
-  function handleChapterTimelineInteraction(event) {
-    try {
-      const target = event.target;
-      if (!target || !target.closest) return;
-      if (target.closest('.etl-snapshot-restore-btn')) return;
-      const loadMore = target.closest('#etl-chapter-load-more');
-      if (loadMore) {
-        chapterVisibleLimit += 8;
-        renderChapterDirectory();
-        return;
-      }
-      const row = target.closest('.etl-chapter-row');
-      if (!row) return;
-      const node = row.closest('.etl-chapter-node');
-      if (!node) return;
-      if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
-      if (event.type === 'keydown') event.preventDefault();
-      selectChapter(node.getAttribute('data-message-id') || '', node.getAttribute('data-chapter-index'), true);
-    } catch (e) {
-      safeWarn('chapterTimelineClick', e);
-    }
-  }
-
-  function unbindChapterTimelineEvents() {
-    if (chapterTimelineEl && chapterClickHandler) {
-      chapterTimelineEl.removeEventListener('click', chapterClickHandler);
-      chapterTimelineEl.removeEventListener('keydown', chapterClickHandler);
-    }
-    chapterClickHandler = null;
-    chapterTimelineBound = false;
-  }
-
-  function bindChapterTimelineEvents() {
-    if (!chapterTimelineEl) return;
-    if (chapterTimelineBound) return;
-    chapterClickHandler = handleChapterTimelineInteraction;
-    chapterTimelineEl.addEventListener('click', chapterClickHandler);
-    chapterTimelineEl.addEventListener('keydown', chapterClickHandler);
-    chapterTimelineBound = true;
-  }
-
   function resetLiveChapterState() {
     currentPlan = null;
     frozenPlanId = null;
@@ -2534,9 +1247,7 @@ export const ChatExecutionPlan = (() => {
     footerStats.totalToolCalls = null;
     roundRecords = [];
     roundRecordByIteration = Object.create(null);
-    expandedRounds = Object.create(null);
-    roundVisibleLimit = 20;
-    cachedLoadMoreHidden = -1;
+    resetRoundWindow();
     liveChapterMeta = null;
     turnStartedAt = null;
     turnEndedAt = null;
@@ -2581,7 +1292,7 @@ export const ChatExecutionPlan = (() => {
         return false;
       }
       ensureLiveChapter();
-      let status = opts.status || liveChapterStatus();
+      let status = liveChapterMeta?.status === 'interrupted' ? 'interrupted' : opts.status || liveChapterStatus();
       if (status === 'running') status = 'done';
       const api = chronicleApi();
       let chapter = null;
@@ -2602,7 +1313,6 @@ export const ChatExecutionPlan = (() => {
         chapter.status = status;
         sealedChapters.push(chapter);
         sealedToolCount += typeof chapter.toolCount === 'number' ? chapter.toolCount : 0;
-        if (chapter.messageId) userPinnedChapter = false;
       }
       resetLiveChapterState();
       restoreInFlightTurnClock(savedStart, savedEnd, resetTimer);
@@ -2627,6 +1337,22 @@ export const ChatExecutionPlan = (() => {
     }
   }
 
+  /** Old cached snapshots can outlive their worker. Keep completed tools and file evidence. */
+  function reconcileRestoredTools() {
+    if (!liveChapterMeta || window.ChatWebSocket?.isProcessing?.() !== false) return;
+    const unsettled = toolRecords.filter(tool => ['pending','running','interrupted'].includes(tool.status));
+    if (!unsettled.length) return;
+    for (const tool of unsettled) tool.status = 'interrupted';
+    for (const round of roundRecords) {
+      if (!getRoundTools(round).some(tool => tool.status === 'interrupted')) continue;
+      round.status = 'interrupted';
+      round.isFinal = false;
+    }
+    liveChapterMeta.status = 'interrupted';
+    lastTool.pending = false;
+    if (turnEndedAt == null) turnEndedAt = Math.max(turnStartedAt || 0, ...unsettled.map(t => t.callTs || 0));
+  }
+
   function loadChapterIntoLive(chapter) {
     if (!chapter) return;
     resetLiveChapterState();
@@ -2649,6 +1375,7 @@ export const ChatExecutionPlan = (() => {
       record.isFinal = !!round.isFinal;
       record.endTs = roundTs + (round.durationMs || 1500);
       if (round.stopReason) record.stopReason = round.stopReason;
+      if (round.completionReason) record.completionReason = round.completionReason;
       if (round.completionStatus) record.completionStatus = round.completionStatus;
       const tools = round.tools || [];
       for (let t = 0; t < tools.length; t++) {
@@ -2683,7 +1410,8 @@ export const ChatExecutionPlan = (() => {
     } else if (chapter.status && chapter.status !== 'running') {
       turnEndedAt = turnStartedAt ? turnStartedAt + (chapter.durationMs || 0) : Date.now();
     }
-    if (chapter.status === 'running' || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
+    reconcileRestoredTools();
+    if (liveChapterMeta.status === 'running' || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
       startTick();
     } else if (chapter.status && chapter.status !== 'running') {
       stopTick();
@@ -2693,6 +1421,7 @@ export const ChatExecutionPlan = (() => {
   function applyAssembledChapters(chapters, options) {
     options = options || {};
     if (!Array.isArray(chapters)) chapters = [];
+    chapters = reconcileHistoricalChapters(chapters);
     const keepLive = !!options.keepLive && (
       hasLiveProgress()
       || isTurnInFlight()
@@ -2715,7 +1444,7 @@ export const ChatExecutionPlan = (() => {
     }
     if (!keepLive && last) loadChapterIntoLive(last);
     else if (!keepLive && !last) resetLiveChapterState();
-    if (!userPinnedChapter) focusNewestChapter();
+    if (!directory.pinned) focusNewestChapter();
   }
 
   function stampLiveMarker(key) {
@@ -2812,6 +1541,7 @@ export const ChatExecutionPlan = (() => {
         record.endTs = ts;
         record.status = 'done';
         if (evt.stopReason) record.stopReason = String(evt.stopReason);
+        if (evt.completionReason) record.completionReason = String(evt.completionReason);
         if (evt.completionStatus) record.completionStatus = String(evt.completionStatus);
       }
       if (evt.type === 'model_task_final') {
@@ -2837,392 +1567,6 @@ export const ChatExecutionPlan = (() => {
     } catch (e) {
       safeWarn('applyRoundActivity', e);
     }
-  }
-
-  function getRoundTools(record) {
-    const out = [];
-    for (let i = 0; i < record.toolCallIds.length; i++) {
-      const tool = toolRecordById[record.toolCallIds[i]];
-      if (tool) out.push(tool);
-    }
-    return out;
-  }
-
-  function roundDuration(record) {
-    let end = typeof record.endTs === 'number' ? record.endTs : Date.now();
-    const tools = getRoundTools(record);
-    for (let i = 0; i < tools.length; i++) {
-      if (typeof tools[i].resultTs === 'number' && tools[i].resultTs > end) end = tools[i].resultTs;
-    }
-    const ms = Math.max(0, end - record.startTs);
-    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
-    return formatClock(ms);
-  }
-
-  function previousRoundFailed(record) {
-    let previous = null;
-    for (let i = 0; i < roundRecords.length; i++) {
-      if (roundRecords[i].iteration < record.iteration) previous = roundRecords[i];
-    }
-    if (!previous) return false;
-    const tools = getRoundTools(previous);
-    for (let j = 0; j < tools.length; j++) {
-      if (toolStatusClass(tools[j].status) === 'failed') return true;
-    }
-    return false;
-  }
-
-  /** 任务完成时把仍在运行的历史轮统一收尾，避免遗留“进行中”状态。 */
-  function markRoundsComplete(finalIteration) {
-    for (let i = 0; i < roundRecords.length; i++) {
-      const record = roundRecords[i];
-      if (record.iteration <= finalIteration && record.status !== 'done') {
-        record.status = 'done';
-        if (typeof record.endTs !== 'number') record.endTs = Date.now();
-      }
-    }
-  }
-
-  const STOP_REASON_LABELS = {
-    get model_done() { return t('etl.modelDone'); },
-    get stop_hook() { return t('etl.stopHook'); },
-    get max_output_tokens() { return t('etl.maxTokens'); },
-    get completion_paused() { return t('etl.paused'); },
-    get completion_failed() { return t('etl.notDone'); },
-    get circuit_breaker() { return t('etl.circuitEnd'); },
-    get error() { return t('etl.errorEnd'); },
-  };
-
-  function roundCompletionText(record) {
-    if (record.completionStatus === 'completed_unverified') {
-      return t('etl.doneUnverified');
-    }
-    if (record.stopReason && STOP_REASON_LABELS[record.stopReason]) {
-      return '✅ ' + STOP_REASON_LABELS[record.stopReason];
-    }
-    return t('etl.doneVerified');
-  }
-
-  function deriveRoundReason(record) {
-    const parts = [];
-    if (record.branchReasons && record.branchReasons.length) {
-      parts.push(clamp40(record.branchReasons[record.branchReasons.length - 1]));
-    }
-    if (previousRoundFailed(record)) {
-      parts.push(t('etl.retryStrategy'));
-    }
-    if (record.activeTitle) {
-      const step = clamp40(record.activeTitle);
-      const title = deriveRoundTitle(record);
-      if (step && step !== title && title.indexOf(step) < 0) parts.push(step);
-    }
-    return parts.join(clauseSep());
-  }
-
-  function estimateRemainingSeconds(plan) {
-    if (!plan || !plan.steps || !plan.steps.length || isPlanComplete(plan)) return null;
-    let remaining = 0;
-    let samples = 0;
-    let totalSampleMs = 0;
-    for (let i = 0; i < plan.steps.length; i++) {
-      const step = plan.steps[i];
-      if (step.status === 'done' || step.status === 'failed' || step.status === 'skipped') {
-        if (typeof step.startedAt === 'number' && typeof step.endedAt === 'number') {
-          totalSampleMs += Math.max(0, step.endedAt - step.startedAt);
-          samples++;
-        }
-      } else {
-        remaining++;
-      }
-    }
-    if (!remaining) return 0;
-    const avg = samples ? totalSampleMs / samples : 8000;
-    return Math.max(1, Math.round((avg * remaining) / 1000));
-  }
-
-  function roundVisualStatus(record) {
-    if (record.isFinal && record.status === 'done') return 'done';
-    const tools = getRoundTools(record);
-    for (let i = 0; i < tools.length; i++) {
-      if (toolStatusClass(tools[i].status) === 'failed') return 'failed';
-    }
-    if (record.status === 'done') return 'done';
-    return 'running';
-  }
-
-  function roundStatusLabel(status) {
-    if (status === 'failed') return t('etl.status.failed');
-    if (status === 'done') return t('etl.status.done');
-    return t('etl.status.running');
-  }
-
-  function humanizeToolName(toolName) {
-    if (!toolName) return 'Tool';
-    if (toolName === 'run_command') return 'Run Command';
-    if (toolName === 'read_file') return 'Read File';
-    if (toolName === 'write_file' || toolName === 'edit_file') return 'Edit File';
-    if (toolName === 'grep') return 'Grep';
-    if (toolName === 'glob') return 'Glob';
-    return toolName.replace(/_/g, ' ').replace(/\b\w/g, (c) =>  c.toUpperCase());
-  }
-
-  function deriveRoundTitle(record) {
-    if (record.isFinal) return t('etl.phase.final');
-    const tools = getRoundTools(record);
-    if (!tools.length) {
-      return t('etl.planNext');
-    }
-    const commands = tools.filter((tool) => tool.toolName === 'run_command');
-    if (commands.length === tools.length) {
-      return commands.length === 1 ? inferToolIntent(commands[0]) : t('etl.runMany', { n: commands.length });
-    }
-    const reads = tools.filter((tool) => CONTEXT_READ_TOOLS[tool.toolName]);
-    if (reads.length === tools.length) {
-      return reads.length === 1 ? inferToolIntent(reads[0]) : t('etl.readMany', { n: reads.length });
-    }
-    const writes = tools.filter((tool) => CONTEXT_WRITE_TOOLS[tool.toolName]);
-    if (writes.length && !reads.length && !commands.length) {
-      return writes.length === 1 ? inferToolIntent(writes[0]) : t('etl.editMany', { n: writes.length });
-    }
-    const searches = tools.filter((tool) => CONTEXT_SEARCH_TOOLS[tool.toolName]);
-    if (searches.length === tools.length) {
-      return searches.length === 1 ? inferToolIntent(searches[0]) : t('etl.searchMany', { n: searches.length });
-    }
-    if (writes.length) return writes.length === 1 ? inferToolIntent(writes[0]) : t('etl.editMany', { n: writes.length });
-    if (commands.length) return inferToolIntent(commands[0]);
-    if (reads.length >= 2) return t('etl.readMany', { n: reads.length });
-    if (reads.length === 1) return inferToolIntent(reads[0]);
-    if (searches.length) return searches.length === 1 ? inferToolIntent(searches[0]) : t('etl.searchMany', { n: searches.length });
-    if (tools.length === 1) return inferToolIntent(tools[0]);
-    if (record.activeTitle) return clamp40(record.activeTitle);
-    if (record.phase && PHASE_LABELS[record.phase]) return PHASE_LABELS[record.phase];
-    return t('etl.roundRun', { n: record.iteration });
-  }
-
-  function buildAllRoundPills(tools) {
-    const pills = [];
-    const grouped = Object.create(null);
-    for (let i = 0; i < tools.length; i++) {
-      const tool = tools[i];
-      const key = tool.toolName + '|' + (tool.detail || tool.target || '');
-      if (!grouped[key]) {
-        grouped[key] = { tool, count: 0 };
-      }
-      grouped[key].count++;
-    }
-    const keys = Object.keys(grouped);
-    for (let k = 0; k < keys.length; k++) {
-      const entry = grouped[keys[k]];
-      let label = inferToolIntent(entry.tool);
-      if (entry.count > 1) label += ` ×${entry.count}`;
-      pills.push({
-        label,
-        raw: entry.tool.toolName + (entry.tool.detail ? ` · ${entry.tool.detail}` : ''),
-      });
-    }
-    return pills;
-  }
-
-  /** 折叠态：任意工具类型均只展示首个 +「...」。 */
-  function buildCollapsedRoundPill(tools) {
-    if (!tools.length) return [];
-    const firstTool = tools[0];
-    const label = inferToolIntent(firstTool);
-    const path = firstTool.detail || firstTool.target || '';
-    if (tools.length === 1) {
-      return [{
-        label,
-        raw: firstTool.toolName + (path ? ` · ${path}` : ''),
-      }];
-    }
-    return [{
-      label: `${label}...`,
-      raw: firstTool.toolName + (path ? ` · ${path}` : ''),
-      title: t('etl.toolCount', { n: tools.length }),
-    }];
-  }
-
-  /** 折叠态合并为一条；展开态展示全部 pill。 */
-  function buildRoundPills(tools, collapsed) {
-    if (!collapsed) return buildAllRoundPills(tools);
-    return buildCollapsedRoundPill(tools);
-  }
-
-  function roundPillSignature(tools, collapsed) {
-    if (!tools.length) return '0';
-    if (collapsed) {
-      const first = tools[0];
-      return `c:${first.toolCallId}:${tools.length}`;
-    }
-    return 'e:' + tools.map((tool) =>  tool.toolCallId).join(',');
-  }
-
-  function renderRoundPills(summary, tools, record) {
-    if (!summary) return;
-    const collapsed = !isRoundExpanded(record);
-    const title = deriveRoundTitle(record);
-    const pills = buildRoundPills(tools, collapsed).filter((pill) => {
-      return pill.label && title.indexOf(pill.label) < 0;
-    });
-    const host = summary.querySelector('.etl-round-meta') || summary;
-    const wrap = host.querySelector('.etl-round-pills');
-    if (!pills.length) {
-      if (wrap) wrap.parentNode.removeChild(wrap);
-      return;
-    }
-    const nextSig = roundPillSignature(tools, collapsed);
-    if (wrap && wrap.dataset.pillSig === nextSig) return;
-    if (wrap) wrap.parentNode.removeChild(wrap);
-    const pillWrap = document.createElement('div');
-    pillWrap.className = 'etl-round-pills' + (collapsed ? ' etl-round-pills--folded' : '');
-    pillWrap.dataset.pillSig = nextSig;
-    for (let p = 0; p < pills.length; p++) {
-      const pill = document.createElement('span');
-      pill.className = 'etl-round-pill';
-      pill.textContent = pills[p].label;
-      pill.title = pills[p].title || pills[p].raw || '';
-      pillWrap.appendChild(pill);
-    }
-    host.appendChild(pillWrap);
-  }
-
-  /** 按当前展开态刷新所有可见轮次的摘要 pill（避免旧轮次残留多条工具标签）。 */
-  function refreshVisibleRoundPillSummaries() {
-    if (!roundTimelineEl) return;
-    try {
-      const nodes = roundTimelineEl.querySelectorAll('.etl-round-node');
-      Array.prototype.forEach.call(nodes, (node) => {
-        const iter = node.dataset.iteration;
-        if (!iter) return;
-        const record = roundRecordByIteration[iter];
-        if (!record) return;
-        const expanded = isRoundExpanded(record);
-        node.classList.toggle('is-expanded', expanded);
-        if (record.isFinal) node.classList.add('is-final');
-        const row = node.querySelector('.etl-round-row');
-        if (row) row.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-        const toggle = node.querySelector('.etl-round-toggle');
-        if (toggle) {
-          toggle.textContent = expanded ? '▴' : '▾';
-          toggle.setAttribute('aria-label', expanded ? t('etl.collapseRound') : t('etl.expandRound'));
-        }
-        rebuildRoundPillsInNode(node, record);
-      });
-    } catch (e) {
-      safeWarn('refreshVisibleRoundPillSummaries', e);
-    }
-  }
-
-  function actionObjectText(tool, count) {
-    const target = displayTarget(tool);
-    const text = target || inferToolIntent(tool);
-    return count > 1 ? `${text} ×${count}` : text;
-  }
-
-  function groupedRoundTools(tools) {
-    const groups = [];
-    const map = Object.create(null);
-    for (let i = 0; i < tools.length; i++) {
-      const tool = tools[i];
-      const key = displayTarget(tool) || inferToolIntent(tool);
-      let group = map[key];
-      if (!group) {
-        group = { tool, count: 0, ids: [] };
-        map[key] = group;
-        groups.push(group);
-      }
-      group.count++;
-      group.tool = tool;
-      if (tool.toolCallId) group.ids.push(tool.toolCallId);
-    }
-    return groups;
-  }
-
-  function paintGroupedRoundActions(actions, tools) {
-    if (!actions) return;
-    const groups = groupedRoundTools(tools || []);
-    actions.innerHTML = '';
-    for (let i = 0; i < groups.length; i++) {
-      actions.appendChild(makeRoundActionRow(groups[i].tool, groups[i].count, groups[i].ids));
-    }
-  }
-
-  function makeRoundActionRow(tool, count, ids) {
-    const status = toolStatusClass(tool.status);
-    const row = document.createElement('li');
-    row.className = `etl-round-action etl-round-tool status-${status}`;
-    row.dataset.toolCallId = tool.toolCallId || '';
-    if (ids && ids.length) row.dataset.toolIds = ids.join(',');
-    row.title = t('etl.jump');
-    row.dataset.status = tool.status;
-    if (typeof tool.callTs === 'number') row.dataset.callTs = String(tool.callTs);
-    if (typeof tool.resultTs === 'number') row.dataset.resultTs = String(tool.resultTs);
-    const icon = document.createElement('span');
-    icon.className = 'etl-round-action-icon etl-round-tool-icon';
-    icon.textContent = status === 'failed' ? '×' : '✓';
-    const body = document.createElement('div');
-    body.className = 'etl-round-action-body';
-    const name = document.createElement('div');
-    name.className = 'etl-round-action-name';
-    name.textContent = actionObjectText(tool, count || 1);
-    name.title = humanizeToolName(tool.toolName);
-    body.appendChild(name);
-    const dur = document.createElement('span');
-    dur.className = 'etl-round-action-dur etl-round-tool-duration';
-    dur.textContent = formatToolDuration(tool);
-    row.appendChild(icon);
-    row.appendChild(body);
-    row.appendChild(dur);
-    return row;
-  }
-
-  function getVisibleRoundRecords() {
-    return roundRecords.slice(-roundVisibleLimit);
-  }
-
-  function isRoundInVisibleWindow(record) {
-    if (!record) return false;
-    const visible = getVisibleRoundRecords();
-    for (let i = 0; i < visible.length; i++) {
-      if (visible[i].iteration === record.iteration) return true;
-    }
-    return false;
-  }
-
-  function findRoundNode(iteration) {
-    if (!roundTimelineEl) return null;
-    return roundTimelineEl.querySelector(`.etl-round-node[data-iteration="${iteration}"]`);
-  }
-
-  function getRoundListContext() {
-    bindRoundTimelineEvents();
-    if (!roundTimelineEl) return null;
-    const empty = roundTimelineEl.querySelector('.etl-round-empty');
-    const list = roundTimelineEl.querySelector('.etl-round-list');
-    if (empty) empty.classList.add('hidden');
-    return { empty, list };
-  }
-
-  function syncLoadMoreButton(force) {
-    if (!roundTimelineEl) return;
-    const loadMore = roundTimelineEl.querySelector('#etl-round-load-more');
-    if (!loadMore) return;
-    const hiddenCount = Math.max(0, roundRecords.length - roundVisibleLimit);
-    // 前缀缺口与“本地隐藏数量”是两套独立状态；即使按钮数量未变化也必须刷新提示。
-    syncPrefixGapHint();
-    if (!force && hiddenCount === cachedLoadMoreHidden) return;
-    cachedLoadMoreHidden = hiddenCount;
-    loadMore.classList.toggle('hidden', hiddenCount <= 0);
-    loadMore.textContent = t('etl.olderRounds') + (hiddenCount ? ` (${hiddenCount})` : '');
-  }
-
-  /** 前缀缺口提示已废弃：编年史从会话数据回填，不再叫人去聊天区翻历史。 */
-  function syncPrefixGapHint() {
-    if (!roundTimelineEl) return;
-    const hint = roundTimelineEl.querySelector('#etl-round-prefix-hint');
-    if (!hint) return;
-    hint.classList.add('hidden');
-    hint.textContent = '';
   }
 
   function sliceCurrentTurnStructured(structured) {
@@ -3263,6 +1607,7 @@ export const ChatExecutionPlan = (() => {
     chapter.roundCount = packed.roundCount;
     chapter.toolCount = packed.toolCount;
     chapter.filesChangedCount = packed.filesChangedCount;
+    chapter.testVerdict = packed.testVerdict || chapter.testVerdict || 'none';
   }
 
   /**
@@ -3300,9 +1645,10 @@ export const ChatExecutionPlan = (() => {
         ) && (hasLiveProgress() || turnInFlight || !!liveChapterMeta);
         const assembled = api.assemble({
           uiMessages: ui,
+          activeTurn: turnInFlight || !!window.ChatWebSocket?.isProcessing?.(),
           structured,
           toolTraces: traces,
-          checkpointEntries: snapshotCheckpointEntries,
+          checkpointEntries: checkpointTimeline.state().entries,
           currentPlan: liveRunning ? currentPlan : null,
         });
         const lastCh = assembled && assembled.chapters && assembled.chapters.length
@@ -3358,7 +1704,7 @@ export const ChatExecutionPlan = (() => {
               callTs: toolTs,
               resultTs: toolTs + 100,
               status: 'done',
-              detail: formatToolArgsPreview(tc.name, tc.arguments),
+              detail: formatToolArgsPreview(tc.name, tc.arguments, window.ToolTraceFormat?.formatToolArgsDetailPreview),
               target: extractToolTarget(tc.name, tc.arguments),
               iteration,
             };
@@ -3375,7 +1721,7 @@ export const ChatExecutionPlan = (() => {
       visible = !isPanelSuppressed() && (hasChronicleWork() || !!currentPlan);
       if (visible || hostEl) {
         ensureMounted();
-        if (!userPinnedChapter) focusNewestChapter();
+        if (!directory.pinned) focusNewestChapter();
         renderChapterDirectory({ scrollToLatest: true });
         renderRoundTimeline(true);
         renderTaskOverview();
@@ -3393,657 +1739,6 @@ export const ChatExecutionPlan = (() => {
     }
   }
 
-  function isRoundExpanded(record) {
-    if (!record) return false;
-    const key = String(record.iteration);
-    return expandedRounds[key] === true;
-  }
-
-  function applyRoundExpandPresentation(roundNode, record) {
-    if (!roundNode || !record) return;
-    const expanded = isRoundExpanded(record);
-    roundNode.classList.toggle('is-expanded', expanded);
-    const row = roundNode.querySelector('.etl-round-row');
-    if (row) row.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-    const toggle = roundNode.querySelector('.etl-round-toggle');
-    if (toggle) {
-      toggle.textContent = expanded ? '▴' : '▾';
-      toggle.setAttribute('aria-label', expanded ? t('etl.collapseRound') : t('etl.expandRound'));
-    }
-    if (expanded) {
-      const pills = roundNode.querySelector('.etl-round-pills');
-      if (pills) pills.parentNode.removeChild(pills);
-      appendRoundDetailElement(roundNode, record);
-      const detail = roundNode.querySelector('.etl-round-detail');
-      const actions = detail && detail.querySelector('.etl-round-actions');
-      if (actions) paintGroupedRoundActions(actions, getRoundTools(record));
-      patchRoundReason(roundNode, record);
-    } else {
-      syncRoundToolsPreview(roundNode, record);
-    }
-  }
-
-  /** 紧凑轮次壳（对齐 chat appendToolAction）：仅 summary + live 工具槽，不建 detail。 */
-  function createRoundShell(record) {
-    const visualStatus = roundVisualStatus(record);
-    const item = document.createElement('li');
-    item.className = 'etl-round-node etl-round-card status-' + visualStatus
-      + (record.isFinal ? ' is-final' : '');
-    item.dataset.iteration = String(record.iteration);
-
-    const row = document.createElement('div');
-    row.className = 'etl-round-row';
-    row.setAttribute('role', 'button');
-    row.setAttribute('tabindex', '0');
-    row.setAttribute('aria-expanded', 'false');
-
-    const marker = document.createElement('span');
-    marker.className = 'etl-round-marker';
-    marker.textContent = String(record.iteration);
-
-    const summary = document.createElement('div');
-    summary.className = 'etl-round-summary';
-
-    const head = document.createElement('div');
-    head.className = 'etl-round-head';
-    const title = document.createElement('span');
-    title.className = 'etl-round-title';
-    title.textContent = deriveRoundTitle(record);
-    const time = document.createElement('span');
-    time.className = 'etl-round-duration';
-    time.textContent = roundDuration(record);
-    const toggle = makeRoundToggle(false);
-    const badge = document.createElement('span');
-    badge.className = `etl-round-badge status-${visualStatus}`;
-    badge.textContent = roundStatusLabel(visualStatus);
-    head.appendChild(title);
-    head.appendChild(time);
-    head.appendChild(badge);
-    head.appendChild(toggle);
-    summary.appendChild(head);
-
-    const meta = document.createElement('div');
-    meta.className = 'etl-round-meta';
-    summary.appendChild(meta);
-
-    const liveTools = document.createElement('ul');
-    liveTools.className = 'etl-round-live-tools';
-    summary.appendChild(liveTools);
-
-    row.appendChild(marker);
-    row.appendChild(summary);
-    item.appendChild(row);
-    return item;
-  }
-
-  function ensureLiveToolsList(roundNode) {
-    if (!roundNode) return null;
-    const summary = roundNode.querySelector('.etl-round-summary');
-    if (!summary) return null;
-    let list = summary.querySelector('.etl-round-live-tools');
-    if (list) return list;
-    list = document.createElement('ul');
-    list.className = 'etl-round-live-tools';
-    summary.appendChild(list);
-    return list;
-  }
-
-  function syncRoundToolsPreview(roundNode, record) {
-    if (!roundNode || !record || isRoundExpanded(record)) return;
-    const summary = roundNode.querySelector('.etl-round-summary');
-    if (!summary) return;
-    renderRoundPills(summary, getRoundTools(record), record);
-  }
-
-  function appendToolRowToDetail(roundNode, tool) {
-    if (!roundNode || !tool) return;
-    appendRoundDetailElement(roundNode, roundRecordByIteration[roundNode.dataset.iteration]);
-    const detail = roundNode.querySelector('.etl-round-detail');
-    if (!detail) return;
-    const actions = detail.querySelector('.etl-round-actions');
-    if (!actions) return;
-    const record = roundRecordByIteration[roundNode.dataset.iteration];
-    paintGroupedRoundActions(actions, record ? getRoundTools(record) : [tool]);
-  }
-
-  function syncRoundFinalDetail(roundNode, record) {
-    if (!roundNode || !record || !record.isFinal) return;
-    const detail = roundNode.querySelector('.etl-round-detail');
-    if (!detail || getRoundTools(record).length) return;
-    const actionLabel = detail.querySelector('.etl-round-section-label');
-    if (actionLabel) actionLabel.textContent = t('etl.roundResult');
-    if (!detail.querySelector('.etl-round-complete')) {
-      rebuildRoundDetailBody(detail, record);
-    } else {
-      const completion = detail.querySelector('.etl-round-complete');
-      if (completion) completion.textContent = roundCompletionText(record);
-    }
-  }
-
-  /** 对齐 chat appendToolAction：折叠态写入隐藏槽供 patch；展开态只写入 detail。 */
-  function appendLiveToolToRound(roundNode, tool) {
-    if (!roundNode || !tool || !tool.toolCallId) return;
-    const record = roundRecordByIteration[roundNode.dataset.iteration];
-    if (!record) return;
-    if (isRoundExpanded(record)) {
-      appendToolRowToDetail(roundNode, tool);
-      return;
-    }
-    const list = ensureLiveToolsList(roundNode);
-    if (!list || list.querySelector(`[data-tool-call-id="${tool.toolCallId}"]`)) return;
-    list.appendChild(makeRoundActionRow(tool));
-    while (list.children.length > MAX_TOOLS_PER_ROUND_DOM) {
-      list.removeChild(list.firstElementChild);
-    }
-    syncRoundToolsPreview(roundNode, record);
-  }
-
-  function patchRoundShellSummary(roundNode, record) {
-    if (!roundNode || !record) return;
-    const visualStatus = roundVisualStatus(record);
-    roundNode.classList.remove('status-done', 'status-failed', 'status-running');
-    roundNode.classList.add(`status-${visualStatus}`);
-    roundNode.classList.toggle('is-final', !!record.isFinal);
-    const marker = roundNode.querySelector('.etl-round-marker');
-    if (marker) marker.textContent = String(record.iteration);
-    const title = roundNode.querySelector('.etl-round-title');
-    if (title) title.textContent = deriveRoundTitle(record);
-    const badge = roundNode.querySelector('.etl-round-badge');
-    if (badge) {
-      badge.className = `etl-round-badge status-${visualStatus}`;
-      badge.textContent = roundStatusLabel(visualStatus);
-    }
-    const time = roundNode.querySelector('.etl-round-duration');
-    if (time) time.textContent = roundDuration(record);
-    applyRoundExpandPresentation(roundNode, record);
-    syncRoundFinalDetail(roundNode, record);
-  }
-
-  function patchFooterToolCount() {
-    if (!footerEl) return;
-    ensureFooterSkeleton();
-    const liveToolCount = sessionToolTotal();
-    const toolTxt = liveToolCount > 0 || authoritativeToolCalls !== null ? String(liveToolCount) : '—';
-    const toolEl = footerEl.querySelector('.etl-foot-tool b');
-    if (toolEl && toolEl.textContent !== toolTxt) toolEl.textContent = toolTxt;
-  }
-
-  /** 新增可见轮次：≤limit append 壳；>limit remove 首条再 append。 */
-  function pushRoundShellToList(list, record) {
-    if (!list || !record) return null;
-    if (findRoundNode(record.iteration)) return findRoundNode(record.iteration);
-    const fresh = createRoundShell(record);
-    if (list.children.length >= roundVisibleLimit) {
-      const first = list.firstElementChild;
-      if (first) list.removeChild(first);
-    }
-    list.appendChild(fresh);
-    return fresh;
-  }
-
-  /** 加载更早轮次：在列表头部按时间顺序 prepend 尚未渲染的轮次。 */
-  function prependMissingRoundNodes(list, records) {
-    if (!list || !records || !records.length) return;
-    const missing = [];
-    for (let i = 0; i < records.length; i++) {
-      if (!findRoundNode(records[i].iteration)) missing.push(records[i]);
-    }
-    for (let j = missing.length - 1; j >= 0; j--) {
-      list.insertBefore(materializeRoundNode(missing[j]), list.firstElementChild);
-    }
-  }
-
-  function materializeRoundNode(record) {
-    const node = createRoundShell(record);
-    if (!isRoundExpanded(record)) {
-      const tools = getRoundTools(record);
-      for (let i = 0; i < tools.length; i++) {
-        const list = ensureLiveToolsList(node);
-        if (list && !list.querySelector(`[data-tool-call-id="${tools[i].toolCallId}"]`)) {
-          list.appendChild(makeRoundActionRow(tools[i]));
-        }
-      }
-    }
-    patchRoundShellSummary(node, record);
-    return node;
-  }
-
-  function rebuildVisibleRoundList(list) {
-    if (!list) return;
-    list.innerHTML = '';
-    const visible = getVisibleRoundRecords();
-    for (let i = 0; i < visible.length; i++) {
-      list.appendChild(materializeRoundNode(visible[i]));
-    }
-  }
-
-  function rebuildRoundPillsInNode(roundNode, record) {
-    const summary = roundNode.querySelector('.etl-round-summary');
-    if (!summary) return;
-    renderRoundPills(summary, getRoundTools(record), record);
-  }
-
-  function patchRoundReason(roundNode, record) {
-    const detail = roundNode.querySelector('.etl-round-detail');
-    if (!detail) return;
-    syncRoundReasonBlock(detail, record);
-  }
-
-  function syncRoundReasonBlock(detail, record) {
-    if (!detail) return;
-    const text = deriveRoundReason(record);
-    const labels = detail.querySelectorAll('.etl-round-section-label');
-    let label = null;
-    for (let i = 0; i < labels.length; i++) {
-      if (labels[i].getAttribute('data-etl-section') === 'why' || labels[i].textContent === t('etl.why') || labels[i].textContent === '为什么这么做') {
-        label = labels[i];
-        break;
-      }
-    }
-    const reason = label && label.nextElementSibling && label.nextElementSibling.classList.contains('etl-round-reason')
-      ? label.nextElementSibling
-      : null;
-    if (!text) {
-      if (reason) reason.parentNode.removeChild(reason);
-      if (label) label.parentNode.removeChild(label);
-      return;
-    }
-    let reasonEl = reason;
-    if (!label) {
-      label = document.createElement('div');
-      label.className = 'etl-round-section-label';
-      label.setAttribute('data-etl-section', 'why');
-      label.textContent = t('etl.why');
-      detail.appendChild(label);
-    }
-    if (!reasonEl) {
-      reasonEl = document.createElement('div');
-      reasonEl.className = 'etl-round-reason';
-      if (label.nextSibling) detail.insertBefore(reasonEl, label.nextSibling);
-      else detail.appendChild(reasonEl);
-    }
-    reasonEl.textContent = text;
-  }
-
-  function rebuildRoundDetailBody(detail, record) {
-    const label = detail.querySelector('.etl-round-section-label');
-    if (!label) return;
-    label.textContent = record.isFinal ? t('etl.roundResult') : t('etl.what');
-    while (label.nextSibling) detail.removeChild(label.nextSibling);
-    const tools = getRoundTools(record);
-    if (tools.length) {
-      const actionList = document.createElement('ul');
-      actionList.className = 'etl-round-actions';
-      paintGroupedRoundActions(actionList, tools);
-      detail.appendChild(actionList);
-    } else if (record.isFinal) {
-      const completion = document.createElement('div');
-      completion.className = 'etl-round-complete';
-      completion.textContent = roundCompletionText(record);
-      detail.appendChild(completion);
-    } else {
-      const planning = document.createElement('div');
-      planning.className = 'etl-round-reason';
-      planning.textContent = t('etl.planNext');
-      detail.appendChild(planning);
-    }
-    syncRoundReasonBlock(detail, record);
-  }
-
-  function appendRoundDetailElement(item, record) {
-    if (!item || item.querySelector('.etl-round-detail')) return;
-    const tools = getRoundTools(record);
-    const detail = document.createElement('div');
-    detail.className = 'etl-round-detail';
-
-    const actionLabel = document.createElement('div');
-    actionLabel.className = 'etl-round-section-label';
-    actionLabel.textContent = record.isFinal ? t('etl.roundResult') : t('etl.what');
-    detail.appendChild(actionLabel);
-
-    if (tools.length) {
-      const actionList = document.createElement('ul');
-      actionList.className = 'etl-round-actions';
-      paintGroupedRoundActions(actionList, tools);
-      detail.appendChild(actionList);
-    } else if (record.isFinal) {
-      const completion = document.createElement('div');
-      completion.className = 'etl-round-complete';
-      completion.textContent = roundCompletionText(record);
-      detail.appendChild(completion);
-    } else {
-      const planning = document.createElement('div');
-      planning.className = 'etl-round-reason';
-      planning.textContent = t('etl.planNext');
-      detail.appendChild(planning);
-    }
-
-    syncRoundReasonBlock(detail, record);
-    item.appendChild(detail);
-  }
-
-  function patchRoundToolRow(row, tool) {
-    if (!row || !tool) return;
-    const status = toolStatusClass(tool.status);
-    row.className = `etl-round-action etl-round-tool status-${status}`;
-    row.dataset.status = tool.status;
-    if (typeof tool.callTs === 'number') row.dataset.callTs = String(tool.callTs);
-    if (typeof tool.resultTs === 'number') row.dataset.resultTs = String(tool.resultTs);
-    const icon = row.querySelector('.etl-round-action-icon');
-    if (icon) icon.textContent = status === 'failed' ? '×' : '✓';
-    const dur = row.querySelector('.etl-round-action-dur');
-    if (dur) dur.textContent = formatToolDuration(tool);
-  }
-
-  function tryPatchRoundToolRow(tool) {
-    if (!tool || !tool.toolCallId) return false;
-    const rows = [];
-    if (roundTimelineEl) {
-      const matches = roundTimelineEl.querySelectorAll(`[data-tool-call-id="${tool.toolCallId}"]`);
-      Array.prototype.forEach.call(matches, (row) => { rows.push(row); });
-    }
-    if (!rows.length && tool && tool.toolCallId && roundTimelineEl) {
-      const grouped = roundTimelineEl.querySelectorAll('[data-tool-ids]');
-      for (let g = 0; g < grouped.length; g++) {
-        const ids = (grouped[g].dataset.toolIds || '').split(',');
-        if (ids.indexOf(tool.toolCallId) >= 0) rows.push(grouped[g]);
-      }
-    }
-    if (!rows.length) return false;
-    for (let i = 0; i < rows.length; i++) patchRoundToolRow(rows[i], tool);
-    return true;
-  }
-
-  function attachLiveTimelineIfRunning() {
-    if (!roundTimelineEl || !hostEl) return false;
-    if (!selectedChapterIsLive()) return false;
-    roundTimelineEl.classList.remove('hidden');
-    const flow = hostEl.querySelector('#etl-panel-flow');
-    if (flow && roundTimelineEl.parentNode !== flow) flow.appendChild(roundTimelineEl);
-    return true;
-  }
-
-  function renderFrozenSelectedFlow() {
-    if (!roundTimelineEl) return;
-    roundTimelineEl.classList.remove('hidden');
-    const list = roundTimelineEl.querySelector('.etl-round-list');
-    const empty = roundTimelineEl.querySelector('.etl-round-empty');
-    const loadMore = roundTimelineEl.querySelector('#etl-round-load-more');
-    if (loadMore) loadMore.classList.add('hidden');
-    if (!list) return;
-    list.innerHTML = '';
-    const ch = getSelectedChapter();
-    const rounds = (ch && ch.rounds) || [];
-    if (empty) {
-      empty.textContent = ch ? t('etl.emptyChapter') : t('etl.waiting');
-      empty.classList.toggle('hidden', rounds.length > 0);
-    }
-    for (let r = 0; r < rounds.length; r++) {
-      list.appendChild(makeFrozenRoundNode(rounds[r]));
-    }
-    updateFlowStepCount(rounds.length);
-    if (taskOverviewEl && !(ch && ch.live)) {
-      taskOverviewEl.classList.add('hidden');
-    }
-    if (currentStepEl && !(ch && ch.live && ch.status === 'running')) {
-      currentStepEl.classList.add('hidden');
-    }
-  }
-
-  function syncRoundTimeline(options) {
-    options = options || {};
-    if (!attachLiveTimelineIfRunning()) {
-      return;
-    }
-    try {
-      const ctx = getRoundListContext();
-      if (!ctx || !ctx.list) return;
-
-      if (options.reset) {
-        ctx.list.innerHTML = '';
-        cachedLoadMoreHidden = -1;
-      }
-
-      if (options.iteration != null) {
-        const rec = roundRecordByIteration[String(options.iteration)];
-        if (!rec || !isRoundInVisibleWindow(rec)) {
-          const stale = findRoundNode(options.iteration);
-          if (stale && stale.parentNode) stale.parentNode.removeChild(stale);
-          syncLoadMoreButton();
-          return;
-        }
-        if (options.tool && options.mode === 'append') {
-          const liveNode = findRoundNode(rec.iteration);
-          if (liveNode) {
-            appendLiveToolToRound(liveNode, options.tool);
-            patchRoundShellSummary(liveNode, rec);
-            return;
-          }
-        }
-        if (options.insert) {
-          const shell = pushRoundShellToList(ctx.list, rec);
-          if (shell && options.tool) appendLiveToolToRound(shell, options.tool);
-          if (shell) patchRoundShellSummary(shell, rec);
-          syncLoadMoreButton();
-          return;
-        }
-        const existing = findRoundNode(rec.iteration);
-        if (existing) {
-          if (options.tool) appendLiveToolToRound(existing, options.tool);
-          patchRoundShellSummary(existing, rec);
-        }
-        return;
-      }
-
-      if (options.loadMore) {
-        cachedLoadMoreHidden = -1;
-        syncLoadMoreButton(true);
-        prependMissingRoundNodes(ctx.list, getVisibleRoundRecords());
-        refreshVisibleRoundPillSummaries();
-        return;
-      }
-
-      syncLoadMoreButton(true);
-      rebuildVisibleRoundList(ctx.list);
-      refreshVisibleRoundPillSummaries();
-      updateFlowStepCount(roundRecords.length);
-    } catch (e) {
-      safeWarn('syncRoundTimeline', e);
-    }
-  }
-
-  function renderRoundTimeline(reset) {
-    if (attachLiveTimelineIfRunning()) {
-      syncRoundTimeline({ reset: !!reset });
-      return;
-    }
-    renderFrozenSelectedFlow();
-  }
-
-  function toggleRoundExpanded(iteration) {
-    const key = String(iteration);
-    const record = roundRecordByIteration[key];
-    expandedRounds[key] = !isRoundExpanded(record);
-    const node = findRoundNode(iteration);
-    if (!node || !record) return;
-    applyRoundExpandPresentation(node, record);
-  }
-
-  function handleRoundTimelineInteraction(event) {
-    try {
-      const target = event.target;
-      if (!target || !target.closest) return;
-      const loadMore = target.closest('#etl-round-load-more');
-      if (loadMore) {
-        roundVisibleLimit += 8;
-        cachedLoadMoreHidden = -1;
-        syncRoundTimeline({ loadMore: true });
-        return;
-      }
-      const action = target.closest('.etl-round-action[data-tool-call-id]');
-      if (action && event.type === 'click') {
-        jumpToChatTool(action.getAttribute('data-tool-call-id'));
-        event.preventDefault();
-        event.stopPropagation();
-        return;
-      }
-      const row = target.closest('.etl-round-row');
-      if (!row) return;
-      const node = row.closest('.etl-round-node');
-      if (!node || !node.dataset.iteration) return;
-      if (node.dataset.frozen === '1') return;
-      if (event.type === 'keydown') {
-        if (event.key !== 'Enter' && event.key !== ' ') return;
-        event.preventDefault();
-      } else if (target.closest('.etl-round-toggle')) {
-        event.preventDefault();
-      }
-      toggleRoundExpanded(node.dataset.iteration);
-      event.stopPropagation();
-    } catch (e) {
-      safeWarn('roundTimelineClick', e);
-    }
-  }
-
-  function unbindRoundTimelineEvents() {
-    if (roundTimelineBoundEl) {
-      if (roundTimelineClickHandler) {
-        roundTimelineBoundEl.removeEventListener('click', roundTimelineClickHandler);
-      }
-      if (roundTimelineKeydownHandler) {
-        roundTimelineBoundEl.removeEventListener('keydown', roundTimelineKeydownHandler);
-      }
-    }
-    roundTimelineBoundEl = null;
-    roundTimelineClickHandler = null;
-    roundTimelineKeydownHandler = null;
-    roundTimelineBound = false;
-  }
-
-  function bindRoundTimelineEvents() {
-    if (!roundTimelineEl) return;
-    if (roundTimelineBound && roundTimelineBoundEl === roundTimelineEl) return;
-    unbindRoundTimelineEvents();
-    roundTimelineClickHandler = handleRoundTimelineInteraction;
-    roundTimelineKeydownHandler = handleRoundTimelineInteraction;
-    roundTimelineEl.addEventListener('click', roundTimelineClickHandler);
-    roundTimelineEl.addEventListener('keydown', roundTimelineKeydownHandler);
-    roundTimelineBoundEl = roundTimelineEl;
-    roundTimelineBound = true;
-  }
-
-  function buildTaskOverviewSkeleton() {
-    taskOverviewEl.innerHTML = '';
-    const label = document.createElement('div');
-    label.className = 'etl-overview-label';
-    label.textContent = t('etl.currentGoal');
-    taskOverviewEl.appendChild(label);
-
-    const head = document.createElement('div');
-    head.className = 'etl-overview-head';
-    const goal = document.createElement('div');
-    goal.className = 'etl-overview-goal';
-    goal.id = 'etl-overview-goal';
-    head.appendChild(goal);
-    taskOverviewEl.appendChild(head);
-
-    const progressWrap = document.createElement('div');
-    progressWrap.className = 'etl-overview-progress';
-    const bar = document.createElement('div');
-    bar.className = 'etl-overview-bar';
-    const fill = document.createElement('div');
-    fill.className = 'etl-overview-bar-fill';
-    fill.id = 'etl-overview-bar-fill';
-    bar.appendChild(fill);
-    const progressMeta = document.createElement('div');
-    progressMeta.className = 'etl-overview-progress-meta';
-    progressMeta.id = 'etl-overview-progress-meta';
-    progressWrap.appendChild(bar);
-    progressWrap.appendChild(progressMeta);
-    taskOverviewEl.appendChild(progressWrap);
-
-    const intentEl = document.createElement('div');
-    intentEl.className = 'etl-overview-intent hidden';
-    intentEl.id = 'etl-overview-intent';
-    taskOverviewEl.appendChild(intentEl);
-  }
-
-  function formatGoalDisplay(goal, active) {
-    const fallback = t('etl.currentTask');
-    const raw = goal || (active && active.title) || fallback;
-    if (!raw || raw === fallback || raw === '当前任务' || raw === 'Current task') return fallback;
-    const skillMatch = raw.match(/\[Active Skill:\s*([^\]]+)\]/);
-    if (skillMatch) {
-      return `[Active Skill: ${skillMatch[1].trim()}]`;
-    }
-    if (raw.length > 240) {
-      let trimmed = raw.slice(0, 240);
-      trimmed = trimmed.replace(/\s+\S*$/, '');
-      return `${trimmed}…`;
-    }
-    return raw;
-  }
-
-  function renderTaskOverview() {
-    if (!taskOverviewEl) return;
-    try {
-      if (!currentPlan) {
-        taskOverviewEl.innerHTML = '';
-        taskOverviewEl.classList.add('hidden');
-        return;
-      }
-      if (!taskOverviewEl.querySelector('#etl-overview-goal')) {
-        buildTaskOverviewSkeleton();
-      }
-
-      const steps = currentPlan.steps || [];
-      const total = steps.length;
-      const done = countFinished(steps);
-      const pct = total ? Math.round((done / total) * 100) : (currentPlan.progress || 0);
-      const active = pickActiveStep(currentPlan);
-      const intent = INTENT_LABELS[currentPlan.intent] || currentPlan.intent || '';
-      const remainSec = estimateRemainingSeconds(currentPlan);
-
-      const goalEl = taskOverviewEl.querySelector('#etl-overview-goal');
-      if (goalEl) {
-        goalEl.textContent = formatGoalDisplay(currentPlan.goal, active);
-      }
-
-      const fillEl = taskOverviewEl.querySelector('#etl-overview-bar-fill');
-      if (fillEl) fillEl.style.width = `${Math.max(0, Math.min(100, pct))}%`;
-      const progressMetaEl = taskOverviewEl.querySelector('#etl-overview-progress-meta');
-      if (progressMetaEl) {
-        let progressText = total ? t('etl.stepProgress', { done, total }) : t('etl.pctProgress', { pct });
-        if (remainSec !== null && !isPlanComplete(currentPlan)) {
-          progressText += t('etl.eta', { n: remainSec });
-        } else if (isPlanComplete(currentPlan)) {
-          progressText += t('etl.progressDone');
-        }
-        progressMetaEl.textContent = progressText;
-      }
-
-      const intentEl = taskOverviewEl.querySelector('#etl-overview-intent');
-      if (intentEl) {
-        if (intent) {
-          const phase = active && active.phase ? (PHASE_LABELS[active.phase] || active.phase) : t('etl.phaseEnded');
-          intentEl.textContent = t('etl.intentPhase', { intent, phase });
-          intentEl.classList.remove('hidden');
-        } else {
-          intentEl.textContent = '';
-          intentEl.classList.add('hidden');
-        }
-      }
-
-      taskOverviewEl.classList.remove('hidden');
-    } catch (e) {
-      safeWarn('renderTaskOverview', e);
-    }
-  }
-
-  /**
-   * 偏好变化后的公开刷新入口。仅重绘依赖偏好的独立区块；
-   * 不修改计划或完成态，供 EtlPrefs 全局变更广播统一调用。
-   */
   function refreshPreferences() {
     try {
       applyPanelWidth();
@@ -4098,7 +1793,7 @@ export const ChatExecutionPlan = (() => {
             callTs,
             resultTs: null,
             status: 'running',
-            detail: formatToolArgsPreview(toolName, step.toolArgs),
+            detail: formatToolArgsPreview(toolName, step.toolArgs, window.ToolTraceFormat?.formatToolArgsDetailPreview),
             target: extractToolTarget(toolName, step.toolArgs),
             iteration: round.iteration,
           };
@@ -4134,7 +1829,7 @@ export const ChatExecutionPlan = (() => {
         if (createdTool) {
           patchFooterToolCount();
           renderLlmActivity();
-          if (dockSheetKind === 'tools') renderDockTools();
+          if (activeSheet() === 'tools') renderDockTools();
         }
       } else if (step.type === 'tool_result') {
         const resultId = typeof step.toolCallId === 'string' ? step.toolCallId : '';
@@ -4170,7 +1865,7 @@ export const ChatExecutionPlan = (() => {
           renderLlmActivity();
         }
         const resultName = (matched && matched.toolName) || step.toolName || '';
-        if (CONTEXT_WRITE_TOOLS[resultName] && step.toolSuccess !== false) {
+        if (isWriteTool(resultName) && step.toolSuccess !== false) {
           scheduleSnapshotTimelineRefresh();
         }
       }
@@ -4199,9 +1894,7 @@ export const ChatExecutionPlan = (() => {
       footerStats.totalToolCalls = null;
       roundRecords = [];
       roundRecordByIteration = Object.create(null);
-      expandedRounds = Object.create(null);
-      roundVisibleLimit = 20;
-      cachedLoadMoreHidden = -1;
+      resetRoundWindow();
       renderTaskOverview();
       renderChapterDirectory();
       renderRoundTimeline(true);
@@ -4395,7 +2088,7 @@ export const ChatExecutionPlan = (() => {
         visible = !isPanelSuppressed();
         if (typeof turnStartedAt !== 'number' || typeof turnEndedAt === 'number') stopTick();
         applyVisibility();
-      } else if (hasRunningStep() || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
+      } else if (hasRunningStep(currentPlan) || (typeof turnStartedAt === 'number' && turnEndedAt === null)) {
         startTick();
       }
       notifyPetFoot();
@@ -4406,7 +2099,7 @@ export const ChatExecutionPlan = (() => {
     }
   }
 
-  function clear(opts) {
+  function clear(opts = null) {
     try {
       opts = opts || {};
       if (opts.sealChapter) {
@@ -4421,8 +2114,7 @@ export const ChatExecutionPlan = (() => {
       visible = !isPanelSuppressed();
       roundRecords = [];
       roundRecordByIteration = Object.create(null);
-      expandedRounds = Object.create(null);
-      roundVisibleLimit = 20;
+      resetRoundWindow();
       lastTool = { toolCallId: '', toolName: '', pending: false, ts: 0 };
       toolRecords = [];
       toolRecordById = Object.create(null);
@@ -4434,21 +2126,10 @@ export const ChatExecutionPlan = (() => {
       sealedChapters = [];
       sealedToolCount = 0;
       liveChapterMeta = null;
-      selectedChapterKey = '';
-      userPinnedChapter = false;
-      chapterVisibleLimit = 30;
-      pendingRevealMessageId = '';
+      directory.reset();
       setDockSheet('');
       // 文件列表来自 checkpoint；切会话/回滚时清视图，新一轮保留到下次拉取。
-      if (snapshotFilesRefreshTimer) {
-        clearTimeout(snapshotFilesRefreshTimer);
-        snapshotFilesRefreshTimer = 0;
-      }
-      if (opts.resetSessionFiles !== false) snapshotChangedFiles = [];
-      snapshotCheckpointIds = Object.create(null);
-      snapshotCheckpointEntries = [];
-      snapshotCursorMessageId = '';
-      snapshotCursorRestored = false;
+      checkpointTimeline.reset(opts.resetSessionFiles === false);
       try {
         if (window.ChatUI && typeof window.ChatUI.setCursorMessageId === 'function') {
           window.ChatUI.setCursorMessageId('');
@@ -4523,6 +2204,7 @@ export const ChatExecutionPlan = (() => {
 
   function minimize() {
     try {
+      document.body.classList.remove('summary-requested');
       minimized = true;
       applyVisibility();
     } catch (e) {
@@ -4541,14 +2223,39 @@ export const ChatExecutionPlan = (() => {
     }
   }
 
-  /** 由聊天页宠物双击触发；受主开关 + 服务端能力两层门控。 */
-  function requestExpandFromPet() {
+  function closeSummary() {
+    minimize();
+    document.querySelector<HTMLElement>('.chat-main > .workspace-switch .summary-toggle')?.focus({ preventScroll: true });
+  }
+
+  async function openSummaryDetail(target, value, list = '') {
+    const session = getActiveSessionIdForSnapshot();
+    const { showWorkspace } = await import('./review-ui.ts');
+    if (session !== getActiveSessionIdForSnapshot()) return;
+    await showWorkspace(target, target === 'file' ? value : undefined);
+    if (target !== 'execution' || !workspaceSlot || session !== getActiveSessionIdForSnapshot()) return;
+    setDockSheet(list);
+    if (value) revealChapter(value);
+  }
+
+  /** 双击宠物或点击摘要图标，保留详细工作区的标签及终端。 */
+  async function requestExpandFromPet() {
     try {
       if (isPanelSuppressed()) return;
       if (!window.ChatExecutionPlanBridge
         || typeof window.ChatExecutionPlanBridge.isEnabled !== 'function'
         || !window.ChatExecutionPlanBridge.isEnabled()) return;
-      expand();
+      if (document.body.classList.contains('preview-open')) {
+        const { hideWorkspace } = await import('./workspace-dock.ts');
+        hideWorkspace();
+      }
+      document.body.classList.add('summary-requested');
+      minimized = false;
+      setVisible(true);
+      renderFooter();
+      refreshSnapshotTimeline();
+      window.ChatAgentCards?.refreshSummary?.();
+      summary?.root.querySelector('.summary-toggle')?.focus({ preventScroll: true });
     } catch (e) {
       safeWarn('requestExpandFromPet', e);
     }
@@ -4571,109 +2278,10 @@ export const ChatExecutionPlan = (() => {
     }
   }
 
-  function cloneRoundRecord(record) {
-    if (!record || typeof record !== 'object') return null;
-    return {
-      iteration: record.iteration,
-      startTs: record.startTs,
-      endTs: record.endTs,
-      status: record.status,
-      toolCallIds: Array.isArray(record.toolCallIds) ? record.toolCallIds.slice() : [],
-      branchReasons: Array.isArray(record.branchReasons) ? record.branchReasons.slice() : [],
-      stopReason: record.stopReason || '',
-      completionStatus: record.completionStatus || '',
-      activeTitle: record.activeTitle || '',
-      phase: record.phase || '',
-    };
-  }
-
-  function cloneToolRecord(record) {
-    if (!record || typeof record !== 'object') return null;
-    return {
-      toolCallId: record.toolCallId || '',
-      toolName: record.toolName || '',
-      callTs: record.callTs,
-      resultTs: record.resultTs,
-      status: record.status || 'running',
-      detail: record.detail || '',
-      target: record.target || '',
-      iteration: record.iteration,
-    };
-  }
-
-  function rebuildRoundIndexes(records) {
-    roundRecordByIteration = Object.create(null);
-    for (let i = 0; i < records.length; i++) {
-      const rr = records[i];
-      if (rr && typeof rr.iteration === 'number') {
-        roundRecordByIteration[String(rr.iteration)] = rr;
-      }
-    }
-  }
-
-  function rebuildToolIndexes(records) {
-    toolRecordById = Object.create(null);
-    toolCallIds = Object.create(null);
-    uniqueToolCallCount = 0;
-    for (let i = 0; i < records.length; i++) {
-      const tr = records[i];
-      if (!tr || !tr.toolCallId) continue;
-      toolRecordById[tr.toolCallId] = tr;
-      if (!toolCallIds[tr.toolCallId]) {
-        toolCallIds[tr.toolCallId] = true;
-        uniqueToolCallCount++;
-      }
-    }
-  }
-
-  function scheduleFlowPersist() {
-    if (!flowPersistHandler) return;
-    if (flowPersistTimer) clearTimeout(flowPersistTimer);
-    flowPersistTimer = setTimeout(() => {
-      flowPersistTimer = null;
-      try {
-        flowPersistHandler();
-      } catch (e) {
-        safeWarn('scheduleFlowPersist', e);
-      }
-    }, 250);
-  }
-
-  function cancelFlowPersist() {
-    if (flowPersistTimer) {
-      clearTimeout(flowPersistTimer);
-      flowPersistTimer = null;
-    }
-  }
-
-  /** 取消待写防抖并立即落盘（会话切换 / 页面隐藏时调用）。 */
-  function flushFlowPersist() {
-    cancelFlowPersist();
-    if (!flowPersistHandler) return;
-    try {
-      flowPersistHandler();
-    } catch (e) {
-      safeWarn('flushFlowPersist', e);
-    }
-  }
-
-  function registerFlowPersist(handler) {
-    flowPersistHandler = typeof handler === 'function' ? handler : null;
-  }
-
   /** 导出可 JSON 序列化的执行流快照（不含 DOM / 偏好）。 */
   function getFlowSnapshot() {
     try {
-      const rounds = [];
-      for (let i = 0; i < roundRecords.length; i++) {
-        const clonedRound = cloneRoundRecord(roundRecords[i]);
-        if (clonedRound) rounds.push(clonedRound);
-      }
-      const tools = [];
-      for (let j = 0; j < toolRecords.length; j++) {
-        const clonedTool = cloneToolRecord(toolRecords[j]);
-        if (clonedTool) tools.push(clonedTool);
-      }
+      const { rounds, tools } = copyFlowRecords(roundRecords, toolRecords);
       return {
         currentPlan: currentPlan ? JSON.parse(JSON.stringify(currentPlan)) : null,
         frozenPlanId,
@@ -4707,25 +2315,10 @@ export const ChatExecutionPlan = (() => {
     if (!snapshot || typeof snapshot !== 'object') return false;
     opts = opts || {};
     try {
-      const rounds = [];
-      if (Array.isArray(snapshot.roundRecords)) {
-        for (let i = 0; i < snapshot.roundRecords.length; i++) {
-          const rr = cloneRoundRecord(snapshot.roundRecords[i]);
-          if (rr) rounds.push(rr);
-        }
-      }
-      roundRecords = rounds;
-      rebuildRoundIndexes(rounds);
-
-      const tools = [];
-      if (Array.isArray(snapshot.toolRecords)) {
-        for (let j = 0; j < snapshot.toolRecords.length; j++) {
-          const tr = cloneToolRecord(snapshot.toolRecords[j]);
-          if (tr) tools.push(tr);
-        }
-      }
-      toolRecords = tools;
-      rebuildToolIndexes(tools);
+      const records = copyFlowRecords(snapshot.roundRecords, snapshot.toolRecords);
+      roundRecords = records.rounds;
+      toolRecords = records.tools;
+      ({ roundRecordByIteration, toolRecordById, toolCallIds, uniqueToolCallCount } = indexFlowRecords(records));
 
       lastTool = snapshot.lastTool && typeof snapshot.lastTool === 'object'
         ? { toolCallId: '', toolName: '', pending: false, ts: 0, ...snapshot.lastTool }
@@ -4741,15 +2334,17 @@ export const ChatExecutionPlan = (() => {
       authoritativeToolCalls = typeof snapshot.authoritativeToolCalls === 'number'
         ? snapshot.authoritativeToolCalls
         : null;
-      expandedRounds = Object.create(null);
-      roundVisibleLimit = 20;
+      resetRoundWindow();
       if (Array.isArray(snapshot.sealedChapters)) {
-        sealedChapters = snapshot.sealedChapters;
+        sealedChapters = reconcileHistoricalChapters(snapshot.sealedChapters);
       }
       if (snapshot.liveChapterMeta && typeof snapshot.liveChapterMeta === 'object') {
         liveChapterMeta = { ...snapshot.liveChapterMeta };
+        reconcileRestoredTools();
       }
-      if (typeof snapshot.sealedToolCount === 'number') {
+      if (Array.isArray(snapshot.sealedChapters)) {
+        sealedToolCount = sealedChapters.reduce((count, ch) => count + (ch.toolCount || 0), 0);
+      } else if (typeof snapshot.sealedToolCount === 'number') {
         sealedToolCount = snapshot.sealedToolCount;
       }
 
@@ -4769,7 +2364,7 @@ export const ChatExecutionPlan = (() => {
         applyVisibility();
       }
       if (typeof turnStartedAt === 'number' && turnEndedAt === null) startTick();
-      else if (hasRunningStep()) startTick();
+      else if (hasRunningStep(currentPlan)) startTick();
       else if (isPlanComplete(currentPlan)) stopTick();
       notifyPetFoot();
       return true;
@@ -4789,55 +2384,6 @@ export const ChatExecutionPlan = (() => {
 
   // ── 检查点数据：回滚按钮挂在章节上；变更文件走底栏弹出层 ──
 
-  function normalizeChangedPath(p) {
-    const text = String(p || '').trim().split(/\r?\n/)[0] || '';
-    return text.replace(/\\/g, '/').replace(/\/{2,}/g, '/');
-  }
-
-  function applyCheckpointChangedFiles(files) {
-    snapshotChangedFiles = [];
-    if (!Array.isArray(files)) return;
-    for (let i = 0; i < files.length; i++) {
-      const fe = files[i];
-      if (!fe || typeof fe.path !== 'string') continue;
-      const path = normalizeChangedPath(fe.path);
-      if (!path) continue;
-      snapshotChangedFiles.push({
-        path,
-        op: fe.op || '修改',
-        ts: typeof fe.ts === 'number' ? fe.ts : 0,
-      });
-    }
-  }
-
-  function scheduleSnapshotTimelineRefresh() {
-    if (snapshotFilesRefreshTimer) clearTimeout(snapshotFilesRefreshTimer);
-    snapshotFilesRefreshTimer = setTimeout(() => {
-      snapshotFilesRefreshTimer = 0;
-      refreshSnapshotTimeline();
-    }, 400);
-  }
-
-  function snapshotFileName(p) {
-    const n = normalizeChangedPath(p);
-    const idx = n.lastIndexOf('/');
-    return idx >= 0 ? n.slice(idx + 1) : n;
-  }
-
-  function snapshotFileOpLabel(op) {
-    if (op === '新建') return t('etl.fileOp.add');
-    if (op === '删除') return t('etl.fileOp.delete');
-    if (op === '移动') return t('etl.fileOp.move');
-    return t('etl.fileOp.edit');
-  }
-
-  function snapshotFileBadgeClass(op) {
-    if (op === '新建') return 'etl-snapshot-file-badge--add';
-    if (op === '删除') return 'etl-snapshot-file-badge--del';
-    if (op === '移动') return 'etl-snapshot-file-badge--move';
-    return 'etl-snapshot-file-badge--edit';
-  }
-
   function notifySnapshotFileOpen(message, type) {
     try {
       if (window.Notification && typeof window.Notification.show === 'function') {
@@ -4852,194 +2398,13 @@ export const ChatExecutionPlan = (() => {
     } catch (_e2) { /* ignore */ }
   }
 
-  const snapshotFileOpenInFlight = Object.create(null);
-
-  function openSnapshotChangedFile(relPath, btn) {
-    const filePath = normalizeChangedPath(relPath);
-    if (!filePath || snapshotFileOpenInFlight[filePath]) return;
-    snapshotFileOpenInFlight[filePath] = true;
-    if (btn) btn.disabled = true;
-    const sid = getActiveSessionIdForSnapshot();
-    fetch(`/api/sessions/${encodeURIComponent(sid)}/open-file`, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ path: filePath }),
-    }).then((res) => {
-      return res.json().then((body) =>  ({ ok: res.ok, body: body || {} })).catch(() =>  ({ ok: false, body: { error: t('etl.locateFileFailed') } }));
-    }).then((result) => {
-      if (result.ok) return;
-      notifySnapshotFileOpen((result.body && result.body.error) || t('etl.locateFileFailed'), 'error');
-    }).catch((e) => {
-      safeWarn('openSnapshotChangedFile', e);
-      notifySnapshotFileOpen(t('etl.locateFileFailed'), 'error');
-    }).then(() => {
-      delete snapshotFileOpenInFlight[filePath];
-      if (btn) btn.disabled = false;
-    });
-  }
-
-  function buildSnapshotFileItem(file) {
-    const li = document.createElement('li');
-    li.className = 'etl-snapshot-file';
-    li.setAttribute('role', 'listitem');
-
-    const badge = document.createElement('span');
-    badge.className = `etl-snapshot-file-badge ${snapshotFileBadgeClass(file.op)}`;
-    badge.textContent = snapshotFileOpLabel(file.op);
-
-    const nameEl = document.createElement('button');
-    nameEl.type = 'button';
-    nameEl.className = 'etl-snapshot-file-name';
-    nameEl.textContent = snapshotFileName(file.path) || file.path;
-    nameEl.title = (file.path || '') + '\n' + t('etl.locateFileTitle');
-    nameEl.setAttribute('aria-label', t('etl.locateFile', { path: file.path || nameEl.textContent }));
-    nameEl.addEventListener('click', (ev) => {
-      ev.preventDefault();
-      ev.stopPropagation();
-      openSnapshotChangedFile(file.path, nameEl);
-    });
-
-    li.appendChild(badge);
-    li.appendChild(nameEl);
-    return li;
-  }
-
-  function collectSessionToolUsage() {
-    const byName = Object.create(null);
-    const order = [];
-    const seenCall = Object.create(null);
-
-    function add(name, callId) {
-      const toolName = String(name || '').trim();
-      if (!toolName) return;
-      if (callId) {
-        if (seenCall[callId]) return;
-        seenCall[callId] = true;
-      }
-      if (!byName[toolName]) {
-        byName[toolName] = { name: toolName, count: 0 };
-        order.push(toolName);
-      }
-      byName[toolName].count += 1;
-    }
-
-    function addFromRounds(rounds) {
-      if (!Array.isArray(rounds)) return;
-      for (let i = 0; i < rounds.length; i++) {
-        const tools = (rounds[i] && rounds[i].tools) || [];
-        for (let t = 0; t < tools.length; t++) {
-          const tool = tools[t];
-          if (!tool) continue;
-          add(tool.toolName, tool.toolCallId);
-        }
-      }
-    }
-
-    for (let c = 0; c < sealedChapters.length; c++) {
-      addFromRounds(sealedChapters[c] && sealedChapters[c].rounds);
-    }
-    for (let j = 0; j < toolRecords.length; j++) {
-      const rec = toolRecords[j];
-      if (!rec) continue;
-      add(rec.toolName, rec.toolCallId);
-    }
-    const out = [];
-    for (let k = 0; k < order.length; k++) out.push(byName[order[k]]);
-    return out;
-  }
-
-  function renderDockSheet() {
-    if (dockSheetKind === 'tools') renderDockTools();
-    else renderSnapshotFiles();
-  }
-
-  function buildDockToolItem(entry) {
-    const li = document.createElement('li');
-    li.className = 'etl-snapshot-file is-static';
-    li.setAttribute('role', 'listitem');
-    li.setAttribute('data-tool-name', entry.name);
-
-    const badge = document.createElement('span');
-    badge.className = 'etl-snapshot-file-badge etl-snapshot-file-badge--tool';
-    badge.textContent = `×${entry.count}`;
-
-    const nameEl = document.createElement('span');
-    nameEl.className = 'etl-snapshot-file-name';
-    nameEl.textContent = entry.name;
-    nameEl.title = entry.name;
-
-    li.appendChild(badge);
-    li.appendChild(nameEl);
-    return li;
-  }
-
-  function renderDockTools() {
-    if (!snapshotFilesEl) return;
-    try {
-      const titleEl = snapshotFilesEl.querySelector('.etl-files-sheet-title');
-      const countEl = snapshotFilesEl.querySelector('#etl-snapshot-files-count');
-      const emptyEl = snapshotFilesEl.querySelector('.etl-snapshot-files-empty');
-      const list = snapshotFilesEl.querySelector('#etl-snapshot-files-list');
-      if (!list) return;
-      const tools = collectSessionToolUsage().slice(0, 200);
-      if (titleEl) titleEl.textContent = tools.length ? t('etl.sessionToolsCount', { n: tools.length }) : t('etl.sessionTools');
-      if (countEl) countEl.textContent = tools.length ? t('etl.toolItems', { n: tools.length }) : t('etl.noTools');
-      list.innerHTML = '';
-      if (!tools.length) {
-        if (emptyEl) {
-          emptyEl.textContent = t('etl.noToolCalls');
-          emptyEl.classList.remove('hidden');
-        }
-        list.classList.add('hidden');
-        return;
-      }
-      if (emptyEl) emptyEl.classList.add('hidden');
-      list.classList.remove('hidden');
-      for (let i = 0; i < tools.length; i++) {
-        list.appendChild(buildDockToolItem(tools[i]));
-      }
-    } catch (e) {
-      safeWarn('renderDockTools', e);
-    }
-  }
-
   function renderSnapshotFiles() {
-    if (!snapshotFilesEl) return;
-    if (dockSheetKind === 'tools') return;
+    if (!snapshotFilesEl || activeSheet() === 'tools') return;
     try {
-      const titleEl = snapshotFilesEl.querySelector('.etl-files-sheet-title');
-      const countEl = snapshotFilesEl.querySelector('#etl-snapshot-files-count');
-      const emptyEl = snapshotFilesEl.querySelector('.etl-snapshot-files-empty');
-      const list = snapshotFilesEl.querySelector('#etl-snapshot-files-list');
-      if (!list) return;
-      const files = snapshotChangedFiles.slice(0, 200);
-      if (titleEl) titleEl.textContent = files.length ? t('etl.changedFilesCount', { n: files.length }) : t('etl.changedFiles');
-      if (countEl) countEl.textContent = files.length ? t('etl.filesCount', { n: files.length }) : t('etl.noFiles');
-      if (emptyEl) emptyEl.textContent = t('etl.noChanges');
-      list.innerHTML = '';
-      if (!files.length) {
-        if (emptyEl) emptyEl.classList.remove('hidden');
-        list.classList.add('hidden');
-        renderFooter();
-        return;
-      }
-      if (emptyEl) emptyEl.classList.add('hidden');
-      list.classList.remove('hidden');
-      for (let i = 0; i < files.length; i++) {
-        list.appendChild(buildSnapshotFileItem(files[i]));
-      }
+      paintSnapshotFiles(snapshotFilesEl, checkpointTimeline.state().files);
       renderFooter();
     } catch (e) {
       safeWarn('renderSnapshotFiles', e);
-    }
-  }
-
-  function refreshSnapshotFiles() {
-    try {
-      renderSnapshotFiles();
-    } catch (e) {
-      safeWarn('refreshSnapshotFiles', e);
     }
   }
 
@@ -5064,71 +2429,16 @@ export const ChatExecutionPlan = (() => {
     return snapshotCanRestoreFn ? !!snapshotCanRestoreFn() : true;
   }
 
-  function rememberSnapshotCheckpointIds(entries, cursorMessageId, cursorRestored) {
-    snapshotCheckpointIds = Object.create(null);
-    snapshotCheckpointEntries = [];
-    snapshotCursorMessageId = cursorMessageId || '';
-    snapshotCursorRestored = !!cursorRestored;
-    if (!Array.isArray(entries)) return;
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      const mid = entry && entry.messageId;
-      if (!mid) continue;
-      snapshotCheckpointIds[mid] = true;
-      if (entry.isCursor) snapshotCursorMessageId = mid;
-      if (entry.isRestoredCursor) snapshotCursorRestored = true;
-      snapshotCheckpointEntries.push({
-        messageId: mid,
-        userMessageTime: typeof entry.userMessageTime === 'number' ? entry.userMessageTime : null,
-        createdAt: entry.createdAt || '',
-        preview: entry.preview || '',
-        isCursor: !!entry.isCursor,
-        isRestoredCursor: !!entry.isRestoredCursor,
-      });
-    }
-  }
-
-  function hasSnapshotCheckpoint(messageId) {
-    return !!(messageId && snapshotCheckpointIds[messageId]);
-  }
-
-  function getSnapshotCheckpointEntries() {
-    return snapshotCheckpointEntries.slice();
-  }
-
-  function getSnapshotCursorMessageId() {
-    return snapshotCursorMessageId || '';
-  }
-
-  function isSnapshotCursorMessage(messageId) {
-    return !!(messageId && snapshotCursorMessageId && messageId === snapshotCursorMessageId);
-  }
-
-  function isSnapshotCursorRestored() {
-    return !!snapshotCursorRestored;
-  }
-
-  /** 只有回滚落到该节点后才隐藏回滚；仅「当前位置」不够。 */
-  function isSnapshotRestoreHidden(messageId) {
-    return isSnapshotCursorMessage(messageId) && snapshotCursorRestored;
-  }
-
-  function syncSnapshotCheckpointsToChatUi(entries) {
-    const ids = [];
-    if (Array.isArray(entries)) {
-      for (let i = 0; i < entries.length; i++) {
-        if (entries[i] && entries[i].messageId) ids.push(entries[i].messageId);
-      }
-    }
+  function syncSnapshotCheckpointsToChatUi() {
+    const state = checkpointTimeline.state();
+    const ids = Array.from(state.ids);
     try {
       if (window.ChatUI && typeof window.ChatUI.mergeCheckpointMessageIds === 'function') {
         window.ChatUI.mergeCheckpointMessageIds(ids);
       } else if (window.ChatUI && typeof window.ChatUI.setCheckpointMessageIds === 'function') {
         window.ChatUI.setCheckpointMessageIds(ids);
       }
-      if (window.ChatUI && typeof window.ChatUI.setCursorMessageId === 'function') {
-        window.ChatUI.setCursorMessageId(snapshotCursorMessageId, snapshotCursorRestored);
-      }
+      window.ChatUI?.setCursorMessageId?.(state.cursorMessageId, state.cursorRestored);
     } catch (_e) { /* ignore */ }
   }
 
@@ -5185,40 +2495,19 @@ export const ChatExecutionPlan = (() => {
     return restoreBtn;
   }
 
-  function applyCheckpointPayload(payload) {
-    const entries = payload && Array.isArray(payload.entries) ? payload.entries : [];
-    rememberSnapshotCheckpointIds(entries, payload && payload.cursorMessageId, payload && payload.cursorRestored);
-    syncSnapshotCheckpointsToChatUi(entries);
-    applyCheckpointChangedFiles(payload && payload.changedFiles);
+  function refreshSnapshotTimeline() {
+    void checkpointTimeline.refresh();
+  }
+
+  function renderCheckpointTimeline() {
+    summary?.updateTimeline(checkpointTimeline.state());
+    syncSnapshotCheckpointsToChatUi();
     bindLiveChapterIdentity();
     renderDockSheet();
     renderChapterDirectory();
+    fetchChapterScenes(getActiveSessionIdForSnapshot());
     renderRoundTimeline(true);
     notifySnapshotRestoreAvailability();
-  }
-
-  function fetchSnapshotTimeline(sessionId, done) {
-    const gen = ++snapshotFetchGeneration;
-    const sid = sessionId || getActiveSessionIdForSnapshot();
-    fetch(`/api/sessions/${encodeURIComponent(sid)}/checkpoints`, {
-      credentials: 'same-origin',
-      cache: 'no-store',
-    }).then((res) => {
-      if (!res.ok) return null;
-      return res.json();
-    }).catch(() =>  null).then((data) => {
-      if (gen !== snapshotFetchGeneration) return;
-      applyCheckpointPayload(data || { entries: [] });
-      if (typeof done === 'function') done(data);
-    });
-  }
-
-  function refreshSnapshotTimeline() {
-    try {
-      fetchSnapshotTimeline(getActiveSessionIdForSnapshot());
-    } catch (e) {
-      safeWarn('refreshSnapshotTimeline', e);
-    }
   }
 
   /**
@@ -5235,21 +2524,93 @@ export const ChatExecutionPlan = (() => {
   function notifySnapshotRestoreAvailability() {
     if (!chapterTimelineEl) return;
     const list = chapterTimelineEl.querySelector('.etl-chapter-list');
-    if (!list) {
-      refreshSnapshotTimeline();
-      return;
-    }
+    if (!list) return;
     const btns = list.querySelectorAll('.etl-snapshot-restore-btn');
     Array.prototype.forEach.call(btns, (btn) => {
       applySnapshotRestoreButtonState(btn, btn.getAttribute('data-message-id') || '');
     });
   }
 
+  const {
+    PANEL_WIDTH_MIN, PANEL_WIDTH_MAX, sharedBodyHtml, applyPanelWidth, bindPanelResizer,
+    bindWorkbenchSplitter, disposeResizers,
+  } = createPanelLayout({
+    pref,
+    get chapterTimelineEl() { return chapterTimelineEl; },
+    get hostEl() { return hostEl; },
+  });
+  const {
+    getRoundTools, roundDuration, markRoundsComplete, roundCompletionText, deriveRoundReason,
+    estimateRemainingSeconds, roundVisualStatus, roundStatusLabel, deriveRoundTitle,
+  } = createRoundStatus({
+    clauseSep, PHASE_LABELS,
+    get toolRecordById() { return toolRecordById; },
+    get roundRecords() { return roundRecords; },
+  });
+  const {
+    renderCurrentStep, renderList, applyPatchToStep, renderTaskOverview,
+  } = createPlanSteps({
+    listSep, estimateRemainingSeconds, PHASE_LABELS, safeWarn,
+    get currentStepEl() { return currentStepEl; },
+    get currentPlan() { return currentPlan; },
+    get listEl() { return listEl; },
+    get taskOverviewEl() { return taskOverviewEl; },
+  });
+  const {
+    bindRoundTimelineEvents, unbindRoundTimelineEvents, patchFooterToolCount, renderRoundTimeline,
+    syncRoundTimeline, findRoundNode, tryPatchRoundToolRow, patchRoundShellSummary,
+    resetRoundWindow,
+  } = createRoundTimeline({
+    safeWarn, makeRoundToggle, sessionToolTotal, selectedChapterIsLive, getSelectedChapter,
+    getRoundTools, roundDuration, roundCompletionText, deriveRoundReason, roundVisualStatus,
+    roundStatusLabel, deriveRoundTitle,
+    get roundRecords() { return roundRecords; },
+    get summary() { return summary; },
+    get roundTimelineEl() { return roundTimelineEl; },
+    get roundRecordByIteration() { return roundRecordByIteration; },
+    get authoritativeToolCalls() { return authoritativeToolCalls; },
+    get hostEl() { return hostEl; },
+    flowPageEl,
+    get makeFrozenRoundNode() { return makeFrozenRoundNode; },
+    get updateFlowStepCount() { return updateFlowStepCount; },
+    get taskOverviewEl() { return taskOverviewEl; },
+    get currentStepEl() { return currentStepEl; },
+    get jumpToChatTool() { return jumpToChatTool; },
+  });
+  const {
+    renderChapterDirectory, bindChapterTimelineEvents, unbindChapterTimelineEvents,
+    patchCurrentChapterChrome, formatChapterDuration, updateFlowStepCount, jumpToChatTool,
+    revealChapter,
+  } = createChapterTimeline({
+    isSnapshotCursorMessage, chapterElapsedLabel, getActiveSessionIdForSnapshot, safeSetTitle,
+    isSnapshotRestoreHidden, isSyntheticLiveId, createSnapshotRestoreButton, fillChapterSceneLine,
+    detachLiveWidgets, allChapterViews, directory, renderWorkbenchStatus, renderChapterScene,
+    safeWarn, liveChapterViewModel, renderTaskOverview, renderCurrentStep, hideParkedLiveWidgets,
+    get chapterTimelineEl() { return chapterTimelineEl; },
+    get hostEl() { return hostEl; },
+    get renderRoundTimeline() { return renderRoundTimeline; },
+  });
+  const {
+    toggleDockSheet, bindFilesSheetControls, renderDockSheet, unbindFilesSheetControls,
+    renderDockTools, setDockSheet, activeSheet,
+  } = createActivitySheet({
+    openSummaryDetail, safeWarn, renderSnapshotFiles,
+    get snapshotFilesEl() { return snapshotFilesEl; },
+    get summary() { return summary; },
+    get hostEl() { return hostEl; },
+    get sealedChapters() { return sealedChapters; },
+    get toolRecords() { return toolRecords; },
+  });
+  const makeFrozenRoundNode = createHistoricalRoundView({
+    makeRoundToggle, roundStatusLabel, formatChapterDuration, toolStatusClass, shortPath,
+  });
+
   bindPreferenceRefresh();
   applyPanelWidth();
 
   return {
     setPlan,
+    setWorkspaceSlot,
     applyPatch,
     clear,
     setVisible,

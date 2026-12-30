@@ -19,6 +19,9 @@ export const RESERVED_AGENT_COMMANDS = [
 
 const COMMAND_RE = /^[a-z][a-z0-9-]{0,31}$/;
 const TOOL_NAME_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
+// MCP names include both the server ID (e.g. new-mcp-1) and operation.
+// Availability still requires an exact registry match in filterToolsByNames.
+const MCP_TOOL_NAME_RE = /^mcp_[A-Za-z0-9_.-]{1,251}$/;
 
 export const AGENT_LIMITS = {
   name: 40,
@@ -27,12 +30,19 @@ export const AGENT_LIMITS = {
   tools: 80,
 } as const;
 
+export type AgentMemoryPolicy = 'off' | 'read' | 'auto';
+
+function isMemoryPolicy(value: unknown): value is AgentMemoryPolicy {
+  return value === 'off' || value === 'read' || value === 'auto';
+}
+
 export interface AgentProfile {
   id: string;
   name: string;
   description: string;
   prompt: string;
   tools: string[];
+  memory?: AgentMemoryPolicy;
   createdAt: string;
   updatedAt: string;
 }
@@ -88,7 +98,9 @@ export function normalizeAgentTools(raw: unknown): string[] {
     if (typeof item !== 'string') throw new AgentWriteError('工具名必须是文本', 400);
     const name = item.trim();
     if (!name || seen.has(name)) continue;
-    if (!TOOL_NAME_RE.test(name)) throw new AgentWriteError(`工具名不合法：${name}`, 400);
+    if (!TOOL_NAME_RE.test(name) && !MCP_TOOL_NAME_RE.test(name)) {
+      throw new AgentWriteError(`工具名不合法：${name}`, 400);
+    }
     seen.add(name);
     tools.push(name);
   }
@@ -101,21 +113,21 @@ export interface AgentDraft {
   description?: unknown;
   prompt?: unknown;
   tools?: unknown;
+  memory?: unknown;
 }
 
-export function parseAgentDraft(body: AgentDraft, existingId?: string): {
-  id: string;
-  name: string;
-  description: string;
-  prompt: string;
-  tools: string[];
-} {
+export function parseAgentDraft(body: AgentDraft, existingId?: string): Omit<AgentProfile, 'createdAt' | 'updatedAt'> {
+  const { memory } = body;
+  if (memory !== undefined && !isMemoryPolicy(memory)) {
+    throw new AgentWriteError('记忆设置须为 off、read 或 auto', 400);
+  }
   const id = existingId ?? assertAgentCommand(body.id);
   return {
     id,
     name: assertText(body.name, '名称', AGENT_LIMITS.name, true),
     description: assertText(body.description ?? '', '说明', AGENT_LIMITS.description, false),
     prompt: assertText(body.prompt, '提示词', AGENT_LIMITS.prompt, true),
+    ...(memory ? { memory } : {}),
     tools: normalizeAgentTools(body.tools),
   };
 }
@@ -129,6 +141,7 @@ export function isAgentProfile(value: unknown): value is AgentProfile {
     && row.name.trim().length > 0
     && typeof row.prompt === 'string'
     && row.prompt.trim().length > 0
+    && (row.memory === undefined || isMemoryPolicy(row.memory))
     && Array.isArray(row.tools)
     && row.tools.every((name) => typeof name === 'string');
 }

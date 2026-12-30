@@ -13,9 +13,11 @@ function loadChatVirtualHistory() {
     path.join(__dirname, '../../src/public/js/chat-virtual-history.ts'),
     'utf-8',
   ));
-  const ctx: { window: Record<string, unknown> } = { window: {} };
+  const ctx = {window:{} as Record<string,unknown>,requestAnimationFrame:()=>1,cancelAnimationFrame:()=>{}};
   runInNewContext(src, ctx);
   return ctx.window.ChatVirtualHistory as {
+    createScroller:()=>{setUnits:(rows:unknown[])=>void,clear:()=>void,
+      resolveActiveUserMsgIndex:(top:number,pad:number)=>number,getTotalHeight:()=>number};
     TAIL_TURN_COUNT: number;
     estimateUnitHeight: (unit: { type: string; traces?: unknown[]; msg?: { content?: string } }) => number;
     clampIndexRange: (
@@ -33,6 +35,26 @@ function loadChatVirtualHistory() {
 }
 
 describe('ChatVirtualHistory', () => {
+  it('indexes large histories and drops old anchors when switching sessions',()=>{
+    const api = loadChatVirtualHistory();
+    const view = api.createScroller();
+    const messages = Array.from({length:20000},(_,i)=>({id:String(i),role:i%5?'assistant':'user',content:'短消息'}));
+    const rows = api.buildHistoryUnits(messages,{'5':[{name:'read_file'}]}, {}, messages.length);
+    view.setUnits(rows);
+    let height = 0;
+    for (const [i,row] of rows.entries()) {
+      if (i % 23 === 0) {
+        const index = i < 5 ? i : i-1;
+        expect(view.resolveActiveUserMsgIndex(height,0)).toBe(Math.floor(index/5)*5);
+      }
+      height += api.estimateUnitHeight(row)+12;
+    }
+    expect(view.resolveActiveUserMsgIndex(view.getTotalHeight(),0)).toBe(19995);
+    view.setUnits(rows.slice(0,5));
+    expect(view.resolveActiveUserMsgIndex(height,0)).toBe(0);
+    view.clear();
+    expect(view.resolveActiveUserMsgIndex(height,0)).toBe(-1);
+  });
   it('keeps last two user turns in tail (real DOM zone)', () => {
     const CVH = loadChatVirtualHistory();
     const messages = [

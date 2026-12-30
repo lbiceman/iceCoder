@@ -1,4 +1,6 @@
 import type { ToolCall } from '../llm/types.js';
+import { verificationEvidence } from './verification-digest.js';
+import { verificationBatches, VERIFICATION_BATCH_SIZE } from './verification-batches.js';
 import type { ToolResultStatus } from '../tools/types.js';
 import {
   extractRunCommandTaskId,
@@ -33,6 +35,7 @@ export type StopVerificationUnavailableReason =
   | 'invalid_result'
   | 'execution_error'
   | 'cleanup_failed'
+  | 'checkpoint_failed'
   | 'workspace_mutated';
 
 export interface VerificationToolCallResult {
@@ -69,6 +72,8 @@ export interface ExecuteStopVerificationPlanOptions {
   taskState: TaskState;
   verificationState: VerificationRuntimeState;
   executeToolCall: (toolCall: ToolCall) => Promise<VerificationToolCallResult>;
+  checkpointPath?: string;
+  onBatchComplete?: (completed: number, total: number) => Promise<void | boolean>;
   pollIntervalMs?: number;
   maxPollIntervalMs?: number;
   maxPollAttempts?: number;
@@ -137,6 +142,10 @@ export async function executeStopVerificationPlan(
   let lastCommand: string | undefined;
   let lastEvidenceRef: string | undefined;
   const optionalFailures: StopVerificationOptionalFailure[] = [];
+  const batches = await verificationBatches(plan, verificationState, options.checkpointPath);
+  const clock = options.now ?? Date.now;
+  let lastSave = clock();
+  let completed = batches?.reusable.size ?? 0;
 
   for (let index = 0; index < plan.commands.length; index++) {
     const command = plan.commands[index]!;
@@ -149,6 +158,7 @@ export async function executeStopVerificationPlan(
       });
     }
 
+    if (batches?.reusable.has(index)) continue;
     const settled = await executeVerificationCommand(
       options,
       command,
@@ -159,6 +169,7 @@ export async function executeStopVerificationPlan(
     if (settled.status === 'passed' || settled.status === 'failed') {
       recordVerificationCommandResult(verificationState, {
         plan,
+        deferPass: true,
         result: {
           kind: 'foreground',
           command: command.command,
@@ -184,11 +195,26 @@ export async function executeStopVerificationPlan(
     if (settled.status === 'aborted') {
       return finishAborted(options, command.command, settled);
     }
+    // Checkpoint slow suites by elapsed time too. Only completed commands
+    // count, never a live process or a user-specified command sequence.
+    if (batches && plan.source === 'runtime_default' && index + 1 < plan.commands.length &&
+        (index + 1 - completed >= VERIFICATION_BATCH_SIZE || clock() - lastSave >= 30_000)) {
+      if (taskState.snapshot().workspaceMutationVersion !== initialMutationVersion) break;
+      completed = index + 1;
+      batches.seal(completed);
+      if (await options.onBatchComplete?.(completed, plan.commands.length) === false) {
+        return finishUnavailable(options,command.command,{status:'unavailable',reason:'checkpoint_failed',
+          evidenceRef:lastEvidenceRef});
+      }
+      lastSave = clock();
+    }
   }
 
+  const inputsChanged = batches && !await batches.unchanged();
   const finalMutationVersion = taskState.snapshot().workspaceMutationVersion;
   syncVerificationWorkspaceMutation(verificationState, taskState);
-  if (finalMutationVersion !== initialMutationVersion) {
+  if (inputsChanged || finalMutationVersion !== initialMutationVersion) {
+    batches?.reset();
     return finishUnavailable(options, lastCommand, {
       status: 'unavailable',
       reason: 'workspace_mutated',
@@ -196,6 +222,13 @@ export async function executeStopVerificationPlan(
     });
   }
 
+  // A complete run or an abort at the final barrier must never make the
+  // next explicit invocation silently reuse an entire set of checks.
+  if (batches) delete verificationState.batchInputDigest;
+  if (options.abortSignal?.aborted) {
+    return finishAborted(options, plan.commands[plan.commands.length - 1]!.command,
+      {status:'aborted', reason:'aborted', evidenceRef:lastEvidenceRef});
+  }
   markVerificationPassed(verificationState, {
     planFingerprint: plan.fingerprint,
     source: plan.source,
@@ -436,9 +469,16 @@ function settleImmediateResult(
     };
   }
 
+  // A terminal success flag must never override a nonzero process exit.
+  if ((classification.kind === 'background_completed' ||
+       (classification.kind === 'foreground' && classification.foregroundSuccess)) &&
+      classification.exitCode !== undefined && classification.exitCode !== 0) {
+    return {status:'failed',exitCode:classification.exitCode,evidenceRef:result.evidenceRef,
+      outputTail:outputTail(result.output)};
+  }
   if (classification.kind === 'foreground') {
     return classification.foregroundSuccess
-      ? { status: 'passed', evidenceRef: result.evidenceRef }
+      ? { status: 'passed', exitCode:classification.exitCode, evidenceRef: result.evidenceRef }
       : isTimeoutClassification(classification, result.output)
       ? {
           status: 'unavailable',
@@ -456,6 +496,7 @@ function settleImmediateResult(
   if (classification.kind === 'background_completed') {
     return {
       status: 'passed',
+      exitCode: classification.exitCode,
       evidenceRef: result.evidenceRef,
     };
   }
@@ -618,7 +659,7 @@ function outputTail(output: string, limit?: number): string | undefined {
 
 function boundedTail(value: string, limit?: number): string {
   const cap = positiveInteger(limit, DEFAULT_OUTPUT_TAIL_CHARS);
-  return value.length <= cap ? value : value.slice(-cap);
+  return verificationEvidence(value, cap);
 }
 
 function elapsedMs(now: () => number, startedAt: number, syntheticElapsedMs: number): number {

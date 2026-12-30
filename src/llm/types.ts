@@ -38,6 +38,10 @@ export type ToolResultStrategy = 'full' | 'page' | 'head' | 'head_tail' | 'tail'
 /** 工具结果注入上下文时的记录（随 checkpoint 持久化，用于重读识别与清理占位） */
 export interface ToolResultMeta {
   toolName: string;
+  /** Recorded before clipping. A tool's transport status alone does not attest to verification. */
+  success?: boolean;
+  /** Persisted outcome for memory writes, never inferred from a compressed preview. */
+  memoryWriteSucceeded?: boolean;
   strategy: ToolResultStrategy;
   originalChars: number;
   originalTokens: number;
@@ -45,6 +49,7 @@ export interface ToolResultMeta {
   injectedTokens: number;
   /** read_file 路径（调用方原样） */
   path?: string;
+  readVersion?: string;
   /** read_file 实际返回的行 */
   lines?: { start: number; end: number; total: number };
   /** read_file 请求范围内未返回的行 */
@@ -78,6 +83,8 @@ export interface UnifiedMessage {
   ephemeralFailureRecovery?: 'light' | 'evidence' | 'strong';
   /** 运行中 /also 注入的用户备注；与主任务 user 消息同等写入 canonical 历史 */
   alsoNote?: boolean;
+  /** The host started a distinct task or changed workspaces at this user message. */
+  taskBoundary?: boolean;
   /**
    * 只出现在当次 API 视图上：运行时状态等易变尾。
    * Anthropic 缓存断点打在它之前，不写进主历史。
@@ -218,6 +225,8 @@ export interface RetryConfig {
  * LLM 适配器统一接口，所有智能体通过此接口与 LLM 交互。
  */
 export interface LLMAdapterInterface {
+  snapshotForTurn?(): LLMAdapterInterface;
+  getTurnModel?(): import('../config/chat-model-meta.js').TurnModel | undefined;
   chat(messages: UnifiedMessage[], options?: LLMOptions): Promise<LLMResponse>;
   stream(messages: UnifiedMessage[], callback: StreamCallback, options?: LLMOptions): Promise<LLMResponse>;
   countTokens(text: string): Promise<number>;

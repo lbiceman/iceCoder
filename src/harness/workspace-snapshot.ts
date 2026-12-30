@@ -5,7 +5,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
-import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
+import { writeFileAtomic } from '../runtime/data-write.js';
 import type { CombinedCheckpointFile } from './checkpoint-engine.js';
 import type { ProjectCheckpointV3 } from '../types/runtime-checkpoint.js';
 import { decodeSnapshotContent, readSnapshotFileContent } from './snapshot-file-content.js';
@@ -139,17 +139,65 @@ export async function captureWorkspaceFileSnapshot(
       continue;
     }
     try {
-      const stat = await fs.stat(abs);
-      if (stat.isFile()) {
+      const stat = await snapshotTarget(workspaceRoot, abs);
+      if (stat) {
         snapshot[key] = await readSnapshotFileContent(abs);
       } else {
         snapshot[key] = null;
       }
     } catch {
-      snapshot[key] = null;
+      // Unknown is not equivalent to absent. Omit it so backup validation fails closed.
+      continue;
     }
   }
   return snapshot;
+}
+
+// Never follow a directory link while inspecting, replacing or compensating a file.
+export async function snapshotTarget(root: string, file: string) {
+  const relative = path.relative(root, file);
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) throw Error('Invalid snapshot path');
+  let parent = path.resolve(root);
+  try {
+    for (const segment of relative.split(path.sep).slice(0, -1)) {
+      parent = path.join(parent, segment);
+      if (!(await fs.lstat(parent)).isDirectory()) throw Error('Unsafe snapshot directory');
+    }
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.nlink !== 1) throw Error('Unsafe snapshot target');
+    return stat;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+}
+
+interface SnapshotOptions {
+  approvedReadOnly?: ReadonlySet<string>;
+  restoreModes?: ReadonlyMap<string, number>;
+}
+
+async function replaceSnapshotFile(root: string, file: string, rel: string,
+  data: string | Uint8Array | null, options: SnapshotOptions) {
+  const stat = await snapshotTarget(root, file);
+  if (!stat && data === null) return;
+  const mode = stat && (stat.mode & 0o777);
+  if (mode !== undefined && !(mode & 0o200) && options.approvedReadOnly && !options.approvedReadOnly.has(rel)) {
+    throw new Error('文件已变为只读，请重新预览。');
+  }
+  const unlock = mode !== undefined && !(mode & 0o200) && process.platform === 'win32';
+  if (unlock) await fs.chmod(file, mode | 0o200);
+  let committed = false;
+  try {
+    if (data === null) await fs.unlink(file);
+    else await writeFileAtomic(file, data, 'utf8', undefined, 'workspace');
+    committed = true;
+  } finally {
+    // Keep the read-only attribute even when replacement fails. Never change a project ACL.
+    const desired = committed ? options.restoreModes?.get(rel) ?? mode : mode;
+    if (desired !== undefined && (committed ? data !== null : unlock) && await snapshotTarget(root, file)) {
+      await fs.chmod(file, desired);
+    }
+  }
 }
 
 export class RestoreFailedError extends Error {
@@ -169,7 +217,9 @@ export async function applyWorkspaceFileSnapshot(
   workspaceRoot: string,
   snapshot: Record<string, string | null>,
   pathsToDelete: string[] = [],
+  options: SnapshotOptions = {},
 ): Promise<void> {
+  const applied: string[] = [];
   const failures: Array<{ rel: string; error: unknown }> = [];
   const unlinkRel = async (rel: string) => {
     const abs = resolveInsideWorkspace(workspaceRoot, rel);
@@ -178,7 +228,8 @@ export async function applyWorkspaceFileSnapshot(
       return;
     }
     try {
-      await fs.unlink(abs);
+      await replaceSnapshotFile(workspaceRoot, abs, rel, null, options);
+      applied.push(rel);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') failures.push({ rel, error });
     }
@@ -205,12 +256,8 @@ export async function applyWorkspaceFileSnapshot(
       continue;
     }
     try {
-      // rename 换掉的是新 inode，原文件的权限位（如脚本的 +x）要手动带过去。
-      const previousMode = await fs.stat(abs).then((s) => s.mode & 0o7777, () => undefined);
-      await writeFileAtomic(abs, decoded.kind === 'binary' ? decoded.data : decoded.text);
-      if (previousMode !== undefined && process.platform !== 'win32') {
-        await fs.chmod(abs, previousMode);
-      }
+      await replaceSnapshotFile(workspaceRoot, abs, rel, decoded.kind === 'binary' ? decoded.data : decoded.text, options);
+      applied.push(rel);
     } catch (error) {
       failures.push({ rel, error });
     }
@@ -221,7 +268,7 @@ export async function applyWorkspaceFileSnapshot(
       .map(({ rel, error }) => `${rel}: ${error instanceof Error ? error.message : String(error)}`)
       .join('; ');
     throw new RestoreFailedError(
-      `工作区文件写回失败（${failures.length} 个）：${detail}`,
+      `工作区文件写回失败（${failures.length} 个）：${detail}。已写入或删除：${applied.join('、') || '无'}`,
       failures[0].error,
     );
   }

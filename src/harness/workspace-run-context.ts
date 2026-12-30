@@ -1,3 +1,4 @@
+import { discoverSkills } from '../skills/skill-catalog.js';
 import type { FileParser } from '../parser/file-parser.js';
 import type { LLMAdapterInterface, ToolDefinition } from '../llm/types.js';
 import type { MCPManager } from '../mcp/mcp-manager.js';
@@ -6,6 +7,8 @@ import { initializeToolSystem } from '../tools/index.js';
 import { collectSessionProvidedTools } from '../tools/session-tool-providers.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
 import type { ToolRegistry } from '../tools/tool-registry.js';
+import { createRememberProjectTool } from '../tools/builtin/remember-project.js';
+import { hasExplicitRememberWriteRequest } from '../memory/file-memory/memory-write-pipeline.js';
 import {
   applyUserMessageWorkspaceLock,
   type ApplyWorkspaceLockResult,
@@ -30,6 +33,7 @@ export interface ResolvedWorkspaceToolContext {
   toolExecutor: ToolExecutor;
   toolRegistry: ToolRegistry;
   toolDefs: ToolDefinition[];
+  skillContext?: string;
 }
 
 /** Web/CLI 共用：解析锁定目录并按需重建 ToolSystem（cwd 与 guard 一致）。 */
@@ -50,6 +54,13 @@ export async function resolveWorkspaceToolContext(
     llmAdapter: params.llmAdapter,
   });
 
+  if (hasExplicitRememberWriteRequest(params.userMessage)) {
+    toolSystem.registry.register(createRememberProjectTool(effectiveWorkspaceRoot, params.sessionId));
+  }
+  const catalog = await discoverSkills(effectiveWorkspaceRoot);
+  const skillContext = await catalog.requestContext(params.userMessage);
+  for (const tool of catalog.tools()) toolSystem.registry.register(tool);
+
   for (const tool of await collectSessionProvidedTools({ sessionId: params.sessionId })) {
     toolSystem.registry.register(tool);
   }
@@ -61,6 +72,7 @@ export async function resolveWorkspaceToolContext(
 
   return {
     workspace,
+    skillContext,
     effectiveWorkspaceRoot,
     toolExecutor: toolSystem.executor,
     toolRegistry: toolSystem.registry,

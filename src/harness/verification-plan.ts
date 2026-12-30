@@ -3,6 +3,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 
 import { looksLikeRunnableCommand } from './run-command-result.js';
+import { verificationExtension } from './document-deliverable.js';
 
 /** `project` 仅兼容旧 checkpoint；新解析不会再产出。 */
 export type VerificationPlanSource = 'user' | 'project' | 'runtime_default';
@@ -18,6 +19,7 @@ export interface VerificationPlan {
   source: VerificationPlanSource;
   commands: VerificationPlanCommand[];
   fingerprint: string;
+  workspaceRoot?: string;
 }
 
 export type VerificationPlanInvalidReason = 'unsafe_user_command';
@@ -33,6 +35,9 @@ export type VerificationPlanResolution =
 
 export const DEFAULT_VERIFICATION_TIMEOUT_MS = 120_000;
 export const MAX_VERIFICATION_COMMAND_LENGTH = 500;
+// Keep discovery bounded and below the persisted 256-command evidence window.
+const MAX_DISCOVERY_DIRS = 1024;
+const MAX_DISCOVERED_CHECKS = 128;
 
 type VerificationCommandInput = string | VerificationPlanCommand;
 
@@ -45,6 +50,7 @@ export interface BuildVerificationPlanOptions {
 export interface ResolveVerificationPlanOptions {
   goal: string;
   workspaceRoot: string;
+  changedFiles?: readonly string[];
   onWarning?: (warning: VerificationPlanWarning) => void;
 }
 
@@ -162,7 +168,7 @@ export function buildVerificationPlan(
 
   const fingerprint = createHash('sha256')
     .update(JSON.stringify({
-      version: 1,
+      version: 2,
       source: options.source,
       cwd: normalizeWorkspaceRoot(options.workspaceRoot),
       commands: commands.map(command => ({
@@ -178,7 +184,16 @@ export function buildVerificationPlan(
     source: options.source,
     commands,
     fingerprint,
+    workspaceRoot: path.resolve(options.workspaceRoot || '.'),
   };
+}
+
+// Only a direct, unconditional instruction opts out of automatic checks.
+// Examples, conditional clauses and a request to let the runtime do the checks do not.
+export function skipsAutomaticVerification(message: string): boolean {
+  const text = message.replace(/```[\s\S]*?```/g, ' ').replace(/`[^`\n]*`/g, ' ');
+  return /(?:^|[。！？.!?；;\n])\s*(?:please\s+)?(?:do not|don't|don’t|never)\s+(?:run|execute)\s+(?:any\s+)?(?:shell commands(?: or tests)?|tests?|checks?)(?=\s*(?:$|[.!?;\n]))/i.test(text)
+    || /(?:^|[。！？；，,\n])\s*(?:请)?(?:不要|不用|无需|禁止|别)(?:再)?(?:运行|执行|跑)?(?:任何)?(?:测试|验收命令|命令行|[Ss]hell\s*命令|命令)(?=\s*(?:$|[。！？；，,\n]))/.test(text);
 }
 
 export async function resolveVerificationPlan(
@@ -195,13 +210,10 @@ export async function resolveVerificationPlan(
   }
   if (userPlan) return { kind: 'resolved', plan: userPlan };
 
-  const runtimeCommand = await resolveRuntimeDefaultCommand(
-    options.workspaceRoot,
-    options.onWarning,
-  );
+  const commands = await discoverVerificationCommands(options);
   const runtimePlan = buildVerificationPlan({
     source: 'runtime_default',
-    commands: runtimeCommand ? [runtimeCommand] : [],
+    commands,
     workspaceRoot: options.workspaceRoot,
   });
   return runtimePlan
@@ -272,7 +284,115 @@ function isCommandListSeparator(separator: string): boolean {
   return /^[\s,，、;；/|→\-—*+>]*(?:(?:and|then|以及|和)\s*)?$/i.test(separator);
 }
 
-async function resolveRuntimeDefaultCommand(
+/** Discover known test entry points only. No arbitrary scripts from manifest fields. */
+export async function discoverVerificationCommands(
+  options: Pick<ResolveVerificationPlanOptions, 'workspaceRoot' | 'changedFiles' | 'onWarning'>,
+): Promise<string[]> {
+  if (!options.workspaceRoot.trim()) return [];
+  if (!options.changedFiles?.length) {
+    return (await inspectTestDirectory(options.workspaceRoot, options.onWarning)).map(e => e.command);
+  }
+  const root = path.resolve(options.workspaceRoot);
+  const canonical = await fs.realpath(root).catch(() => '');
+  if (!canonical) return [];
+  const byDir = new Map<string, Awaited<ReturnType<typeof inspectTestDirectory>>>();
+  const commands = new Set<string>();
+  const checked = new Set<string>();
+  for (const file of options.changedFiles) {
+    const extension = verificationExtension(file);
+    if (!extension) continue;
+    let dir = path.dirname(path.resolve(root, file));
+    const key = dir + '\0' + extension;
+    if (checked.has(key)) continue;
+    checked.add(key);
+    let covered = false;
+    for (;;) {
+      const rel = path.relative(root, dir).split(path.sep).join('/');
+      if (path.isAbsolute(rel) || rel === '..' || rel.startsWith('../')) return [];
+      if (!byDir.has(dir)) {
+        if (byDir.size >= MAX_DISCOVERY_DIRS) return [];
+        const actual = await fs.realpath(dir).catch(() => '');
+        const outside = actual && path.relative(canonical, actual);
+        if (outside && (path.isAbsolute(outside) || outside === '..' || outside.startsWith('..' + path.sep))) return [];
+        byDir.set(dir, actual ? await inspectTestDirectory(dir, options.onWarning) : []);
+      }
+      const entry = byDir.get(dir)!.find(e => e.match.test('.' + extension));
+      if (entry) {
+        // Only interpolate normal folder names, never shell metacharacters or environment expansions.
+        if (rel && (!/^[\p{L}\p{N}_.@/ -]+$/u.test(rel) || rel.trim() !== rel)) return [];
+        const command = (rel ? 'cd "' + rel + '" && ' : '') + entry.command;
+        if (command.length > MAX_VERIFICATION_COMMAND_LENGTH) return [];
+        commands.add(command);
+        covered = true;
+        break;
+      }
+      if (dir === root) break;
+      dir = path.dirname(dir);
+    }
+    // One passing subproject cannot attest to unrelated changes.
+    if (!covered || commands.size > MAX_DISCOVERED_CHECKS) return [];
+  }
+  return [...commands].sort();
+}
+
+async function sample(file: string): Promise<string> {
+  const handle = await fs.open(file, 'r').catch(() => undefined);
+  if (!handle) return '';
+  try {
+    const buffer = Buffer.alloc(65536);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.toString('utf8', 0, bytesRead);
+  } catch { return ''; }
+  finally { await handle.close(); }
+}
+
+async function inspectTestDirectory(root: string, onWarning?: ResolveVerificationPlanOptions['onWarning']) {
+  const names = await fs.readdir(root, { withFileTypes: true }).catch(() => []);
+  const files = new Set(names.filter(e => e.isFile()).map(e => e.name));
+  const has = (...names: string[]) => names.some(n => files.has(n));
+  const entries: { match: RegExp; command: string }[] = [];
+  const add = (match: RegExp, command: string) => entries.push({ match, command });
+  const win = process.platform === 'win32';
+  const js = files.has('package.json') ? await resolveNodeTestCommand(root, onWarning) : null;
+  if (js) add(/\.(?:[cm]?[jt]sx?|vue|svelte)$/i, js);
+  const isPythonTest = (file: string) => /^(?:test_.*|.*_test|tests?)\.py$/.test(file);
+  const rootTests = [...files].filter(isPythonTest);
+  const tests = names.some(e => e.name === 'tests' && e.isDirectory())
+    ? (await fs.readdir(path.join(root, 'tests'), { withFileTypes: true }).catch(() => []))
+      .filter(e => e.isFile() && isPythonTest(e.name)).map(e => path.join('tests', e.name)) : [];
+  if (has('pytest.ini', 'conftest.py', 'pyproject.toml', 'setup.py', 'setup.cfg', 'requirements.txt', 'tox.ini', 'Pipfile')
+    || tests.length || (rootTests.length && path.basename(root) !== 'tests')) {
+    const metadata = await Promise.all(['pyproject.toml', 'setup.cfg', 'requirements.txt', 'tox.ini'].map(f =>
+      files.has(f) ? sample(path.join(root, f)) : ''));
+    const pytest = has('pytest.ini', 'conftest.py') || metadata.some(s => /\bpytest\b/i.test(s));
+    const cases = [...tests, ...rootTests];
+    if (pytest || cases.length) {
+      const venv = win ? '.venv/Scripts/python.exe' : '.venv/bin/python';
+      const interpreter = (await fs.stat(path.join(root, venv)).catch(() => null))?.isFile()
+        ? './' + venv : win ? 'python' : 'python3';
+      const samples = pytest ? [] : await Promise.all(cases.slice(0, 6).map(f => sample(path.join(root, f))));
+      const unittest = !pytest && samples.length && samples.every(s => /^\s*(?:from\s+unittest\b|import\s+unittest\b)/m.test(s));
+      if (unittest && !cases.some(c => /_test\.py$/.test(c)) && !(tests.length && rootTests.length)) {
+        add(/\.pyi?$/i, interpreter + ' -m unittest discover' + (tests.length ? ' -s tests' : ''));
+      } else add(/\.pyi?$/i, interpreter + ' -m pytest -q');
+    }
+  }
+  if (has('go.mod')) add(/\.go$/i, 'go test ./...');
+  if (has('Cargo.toml')) add(/\.rs$/i, 'cargo test');
+  if (has('pom.xml')) add(/\.(java|kt|scala|groovy)$/i, has(win ? 'mvnw.cmd' : 'mvnw') ? (win ? '.\\mvnw.cmd test' : './mvnw test') : 'mvn test');
+  else if (has('build.gradle', 'build.gradle.kts', 'settings.gradle', 'settings.gradle.kts')) {
+    add(/\.(java|kts?|scala|groovy)$/i, has(win ? 'gradlew.bat' : 'gradlew') ? (win ? '.\\gradlew.bat test' : './gradlew test') : 'gradle test');
+  }
+  if ([...files].filter(f => /\.slnx?$/i.test(f)).length === 1
+    || [...files].filter(f => /\.[cf]sproj$/i.test(f)).length === 1) add(/\.[cf]s$/i, 'dotnet test');
+  if (has('Package.swift')) add(/\.swift$/i, 'swift test');
+  if (has('.rspec') && has('Gemfile')) add(/\.rb$/i, 'bundle exec rspec');
+  if (has('phpunit.xml', 'phpunit.xml.dist')) add(/\.php$/i, 'php vendor/bin/phpunit');
+
+  return entries;
+}
+
+async function resolveNodeTestCommand(
   workspaceRoot: string,
   onWarning?: (warning: VerificationPlanWarning) => void,
 ): Promise<string | null> {
@@ -294,14 +414,19 @@ async function resolveRuntimeDefaultCommand(
   }
 
   try {
-    const packageJson = JSON.parse(rawManifest) as { scripts?: { test?: unknown } };
+    const packageJson = JSON.parse(rawManifest) as { scripts?: { test?: unknown }; packageManager?: unknown };
     if (
       !packageJson.scripts
       || typeof packageJson.scripts.test !== 'string'
       || !packageJson.scripts.test.trim()
+      || /^echo\s+["']?Error: no test specified["']?\s*&&\s*exit\s+1\s*$/i.test(packageJson.scripts.test.trim())
     ) {
       return null;
     }
+    // Never interpolate a manifest value into a shell command.
+    const manager = typeof packageJson.packageManager === 'string'
+      ? /^(npm|pnpm|yarn|bun)@\d[0-9a-zA-Z.+-]*$/.exec(packageJson.packageManager)?.[1] : undefined;
+    if (manager) return manager + ' test';
   } catch (error) {
     emitWarning(onWarning, warningFromError(
       'malformed',

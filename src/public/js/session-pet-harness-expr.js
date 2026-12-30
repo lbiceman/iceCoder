@@ -1,611 +1,204 @@
-/**
- * Harness 候选表情：用冰豆同一套 Canvas 线稿画 NOMI 风格道具，带 rAF 动画。
- * 绘制签名与现有表情一致：
- *   (ctx, leftX, rightX, y, eyeColor, timestamp, blinking)
- * 聊天页经 chat-pet-bridge 映射 harness step → 这些 state。
- */
-
-const PET_SCALE = 96 / 120;
-let blinkNow = false;
-
-function ts(timestamp) {
-  return typeof timestamp === 'number' && isFinite(timestamp) ? timestamp : 0;
+/** Pose and prop choreography for the chat indicator and the developer preview. */
+export const HARNESS_PET_DEMO = [
+  { state: 'idle', title: '空闲', en:'Idle', why: '眨眼、张望、招手、喝热饮、打盹' },
+  { state: 'planning', title: '规划', en:'Planning', why: '拿铅笔列清单' },
+  { state: 'running', title: '处理中', en:'Thinking', why: '用放大镜检查线索' },
+  { state: 'executing', title: '执行', en:'Executing', why: '敲键盘，屏幕更新' },
+  { state: 'streaming', title: '正在输出', en:'Writing', why: '对话框逐行打字' },
+  { state: 'tool_calling', title: '调用工具', en:'Using tools', why: '挥动扳手' },
+  { state: 'recovering', title: '重试', en:'Retrying', why: '观察沙漏' },
+  { state: 'restoring', title: '恢复上下文', en:'Restoring', why: '从文件夹取出记录' },
+  { state: 'cancelling', title: '停止中', en:'Stopping', why: '举起停止牌' },
+];
+export const HARNESS_PET_DEMO_EXTRAS = [
+  { state: 'memory', title: '读取记忆', en:'Memory', why: '翻阅紫色笔记本' },
+  { state: 'clap', title: '已完成', en:'Completed', why: '举手跳跃、星光庆祝' },
+  { state: 'error', title: '出错', en:'Error', why: '冒汗，亮起叹号' },
+  { state: 'tool_confirm', title: '等待确认', en:'Waiting for approval', why: '举手提问' },
+  { state: 'user_checkpoint', title: '等待接管', en:'Your turn', why: '挥动格旗' },
+];
+const labels = new Map([...HARNESS_PET_DEMO, ...HARNESS_PET_DEMO_EXTRAS].map(item => [item.state, item]));
+export function petLabel(state, english) {
+  if (state === 'walk') return english ? 'Walking' : '走路';
+  const info = labels.get(state) || labels.get('idle');
+  return english ? info.en : info.title;
 }
 
-function wrapExpr(fn) {
-  return function (ctx, leftX, rightX, y, ec, timestamp, blinking, extra) {
-    blinkNow = !!blinking;
-    try {
-      fn(ctx, leftX, rightX, y, ec, timestamp, extra);
-    } finally {
-      blinkNow = false;
-    }
-  };
-}
-
-function drawClosedEyes(ctx, leftX, rightX, y, ec) {
-  const w = 11 * PET_SCALE;
-  strokeSetup(ctx, ec, 2.4);
-  ctx.beginPath();
-  ctx.moveTo(leftX - w / 2, y);
-  ctx.lineTo(leftX + w / 2, y);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(rightX - w / 2, y);
-  ctx.lineTo(rightX + w / 2, y);
-  ctx.stroke();
-}
-
-function strokeSetup(ctx, ec, width) {
-  ctx.strokeStyle = ec;
-  ctx.fillStyle = ec;
-  ctx.lineWidth = width == null ? 2.2 * PET_SCALE : width;
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-}
-
-/** NOMI 标志性 ∩∩ 笑眼；眨眼时只换成横线，道具仍由表情函数绘制 */
-function drawNomiEyes(ctx, leftX, rightX, y, ec) {
-  if (blinkNow) {
-    drawClosedEyes(ctx, leftX, rightX, y, ec);
-    return;
+export const IDLE_POSES = ['rest','glance','wave','sip','doze'];
+const idleCycle = [['rest',4400],['glance',2200],['rest',3600],['wave',1800],
+  ['rest',5200],['sip',3400],['rest',5200],['doze',5600]];
+const period = idleCycle.reduce((sum,[,ms]) => sum+ms,0);
+function idlePose(time) {
+  let t = time % period;
+  for (const [name, duration] of idleCycle) {
+    if (t < duration) return name;
+    t -= duration;
   }
-  const r = 6.2 * PET_SCALE;
-  strokeSetup(ctx, ec, 2.4);
-  ctx.beginPath();
-  ctx.arc(leftX, y + 3.2, r, Math.PI, 0, true);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(rightX, y + 3.2, r, Math.PI, 0, true);
-  ctx.stroke();
+  return 'rest';
 }
 
-function drawOvalEyes(ctx, leftX, rightX, y, ec, rx, ry) {
-  if (blinkNow) {
-    drawClosedEyes(ctx, leftX, rightX, y, ec);
-    return;
+function star(p, x, y, light = 'Y') {
+  p('d',x-1,y-2,3,5); p('d',x-2,y-1,5,3);
+  p(light,x-2,y,5); p(light,x,y-2,1,5); p('w',x,y);
+}
+function sign(p,x,y,width,height,color) {
+  p('k',x+1,y,width-2,height);
+  p('k',x,y+1,width,height-2);
+  p(color,x+1,y+1,width-2,height-2);
+}
+function idle(p,{action,phase,bob}) {
+  if (action === 'doze') {
+    const y = 7 - Math.floor(phase/2);
+    p('b',38,y,5); p('b',38,y+4,5);
+    for(let i=1;i<=3;i++) p('b',42-i,y+i);
+    if (phase > 2) { p('t',43,1,3); p('t',44,2); p('t',43,3,3); }
   }
-  strokeSetup(ctx, ec, 2.3);
-  ctx.beginPath();
-  ctx.ellipse(leftX, y, rx, ry, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(rightX, y, rx, ry, 0, 0, Math.PI * 2);
-  ctx.stroke();
-}
-
-function drawHCapsuleEyes(ctx, leftX, rightX, y, ec) {
-  if (blinkNow) {
-    drawClosedEyes(ctx, leftX, rightX, y, ec);
-    return;
-  }
-  const hw = 6.5 * PET_SCALE;
-  const hh = 3.2 * PET_SCALE;
-  strokeSetup(ctx, ec, 2.3);
-  ctx.beginPath();
-  ctx.ellipse(leftX, y, hw, hh, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.ellipse(rightX, y, hw, hh, 0, 0, Math.PI * 2);
-  ctx.stroke();
-}
-
-/** 简笔小手（手掌 + 三指） */
-function drawHand(ctx, x, y, rot, scale, ec) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(rot);
-  ctx.scale(scale, scale);
-  strokeSetup(ctx, ec, 1.85);
-  ctx.beginPath();
-  ctx.ellipse(0, 2.2, 4.4, 3.3, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  for (let i = -1; i <= 1; i++) {
-    ctx.beginPath();
-    ctx.moveTo(i * 2.1, -0.2);
-    ctx.quadraticCurveTo(i * 2.5, -5.6, i * 1.5, -7.4);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
-
-function drawHeart(ctx, x, y, s, ec, alpha) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.scale(s, s);
-  ctx.globalAlpha = alpha == null ? 1 : alpha;
-  ctx.fillStyle = '#FC5A76';
-  ctx.beginPath();
-  ctx.moveTo(0, 3.2);
-  ctx.bezierCurveTo(-5.5, -1.2, -3.2, -5.4, 0, -2.6);
-  ctx.bezierCurveTo(3.2, -5.4, 5.5, -1.2, 0, 3.2);
-  ctx.fill();
-  ctx.restore();
-}
-
-function drawPeaceSign(ctx, x, y, rot, scale, ec) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(rot);
-  ctx.scale(scale, scale);
-  strokeSetup(ctx, ec, 1.85);
-  ctx.beginPath();
-  ctx.ellipse(0, 3.4, 3.6, 2.8, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(-1.4, 0.6);
-  ctx.lineTo(-2.6, -8.2);
-  ctx.moveTo(1.4, 0.6);
-  ctx.lineTo(2.8, -8.4);
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawSleepZ(ctx, x, y, t, ec) {
-  const rise = (t / 18) % 16;
-  ctx.save();
-  ctx.globalAlpha = Math.max(0.2, 1 - rise / 16);
-  strokeSetup(ctx, ec, 1.5);
-  ctx.beginPath();
-  ctx.moveTo(x, y - rise);
-  ctx.lineTo(x + 5, y - rise);
-  ctx.lineTo(x, y - rise + 4);
-  ctx.lineTo(x + 5, y - rise + 4);
-  ctx.stroke();
-  ctx.restore();
-}
-
-/** idle 子动作：安静 / 张望 / 打盹 / 短招手 / 比耶 */
-function expressionIdleRest(ctx, leftX, rightX, y, ec) {
-  drawNomiEyes(ctx, leftX, rightX, y, ec);
-}
-
-function expressionIdleGlance(ctx, leftX, rightX, y, ec, dir) {
-  const d = dir >= 0 ? 1 : -1;
-  drawOvalEyes(ctx, leftX + d * 2.2, rightX + d * 2.2, y, ec, 4.1 * PET_SCALE, 6.1 * PET_SCALE);
-}
-
-function expressionIdleDoze(ctx, leftX, rightX, y, ec, timestamp) {
-  drawClosedEyes(ctx, leftX, rightX, y + 1.5, ec);
-  drawSleepZ(ctx, rightX + 8, y - 6, ts(timestamp), ec);
-}
-
-function expressionIdleWave(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawNomiEyes(ctx, leftX, rightX, y, ec);
-  const wag = Math.sin(t / 160) * 0.55;
-  drawHand(ctx, leftX - 11, y + 20, -0.55 + wag, 1, ec);
-}
-
-function expressionIdlePeace(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawNomiEyes(ctx, leftX, rightX, y, ec);
-  const bob = Math.sin(t / 280) * 0.12;
-  drawPeaceSign(ctx, rightX + 10, y + 16, 0.35 + bob, 0.95, ec);
-}
-
-function expressionIdle(ctx, leftX, rightX, y, ec, timestamp, extra) {
-  const pose = extra && extra.pose ? extra.pose : 'rest';
-  const dir = extra && extra.dir < 0 ? -1 : 1;
-  if (pose === 'glance') {
-    expressionIdleGlance(ctx, leftX, rightX, y, ec, dir);
-    return;
-  }
-  if (pose === 'doze') {
-    expressionIdleDoze(ctx, leftX, rightX, y, ec, timestamp);
-    return;
-  }
-  if (pose === 'wave') {
-    expressionIdleWave(ctx, leftX, rightX, y, ec, timestamp);
-    return;
-  }
-  if (pose === 'peace') {
-    expressionIdlePeace(ctx, leftX, rightX, y, ec, timestamp);
-    return;
-  }
-  expressionIdleRest(ctx, leftX, rightX, y, ec);
-}
-
-export const IDLE_POSES = ['rest', 'glance', 'doze', 'wave', 'peace'];
-
-export function idlePoseHoldMs(pose) {
-  if (pose === 'wave') return 1600 + Math.random() * 1400;
-  if (pose === 'peace') return 2200 + Math.random() * 1600;
-  if (pose === 'glance') return 1800 + Math.random() * 2200;
-  if (pose === 'doze') return 4200 + Math.random() * 3800;
-  return 3800 + Math.random() * 5200;
-}
-
-/** 兼容旧名：招手仅作 idle 子动作 */
-function expressionWave(ctx, leftX, rightX, y, ec, timestamp) {
-  expressionIdleWave(ctx, leftX, rightX, y, ec, timestamp);
-}
-
-/** planning：托腮 + 小任务图，只用于真正在规划 */
-function expressionPlanning(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  const bob = Math.sin(t / 520) * 1.2;
-  drawNomiEyes(ctx, leftX, rightX, y + bob * 0.3, ec);
-  drawHand(ctx, leftX - 2, y + 18 + bob, 0.55, 0.92, ec);
-  drawHand(ctx, rightX + 2, y + 18 + bob, -0.55, 0.92, ec);
-  const gx = rightX + 13;
-  const gy = y - 8 + bob;
-  strokeSetup(ctx, ec, 1.45);
-  ctx.globalAlpha = 0.82;
-  ctx.beginPath();
-  ctx.arc(gx, gy, 2.1, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(gx + 8, gy + 7, 2.1, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(gx - 3, gy + 11, 2.1, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(gx + 1.5, gy + 1.5);
-  ctx.lineTo(gx + 6.4, gy + 5.4);
-  ctx.moveTo(gx, gy + 2.1);
-  ctx.lineTo(gx - 1.8, gy + 9);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
-}
-
-/** running：处理中 — 横线速度感，一眼忙碌 */
-function expressionRunning(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  const shift = (t / 70) % 8;
-  strokeSetup(ctx, ec, 1.7);
-  ctx.globalAlpha = 0.85;
-  for (let i = 0; i < 5; i++) {
-    const yy = y - 10 + i * 5;
-    const len = 6 + (i % 2) * 3;
-    const x0 = leftX - 20 + (shift + i * 2) % 8;
-    ctx.beginPath();
-    ctx.moveTo(x0, yy);
-    ctx.lineTo(x0 + len, yy);
-    ctx.stroke();
-    const x1 = rightX + 12 - (shift + i * 2) % 8;
-    ctx.beginPath();
-    ctx.moveTo(x1, yy);
-    ctx.lineTo(x1 + len, yy);
-    ctx.stroke();
-  }
-  ctx.globalAlpha = 1;
-  drawHCapsuleEyes(ctx, leftX, rightX, y, ec);
-}
-
-/** executing / tool_calling：左下手握住扳手柄拧 */
-function expressionToolCalling(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  const swing = Math.sin(t / 130) * 0.28;
-
-  drawOvalEyes(ctx, leftX, rightX, y, ec, 4.6 * PET_SCALE, 6.4 * PET_SCALE);
-  if (!blinkNow) {
-    ctx.fillStyle = ec;
-    ctx.beginPath();
-    ctx.arc(leftX + 1.8, y + 1.6, 1.55, 0, Math.PI * 2);
-    ctx.arc(rightX + 1.8, y + 1.6, 1.55, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  ctx.save();
-  ctx.translate((leftX + rightX) / 2 + 3, y + 17);
-  ctx.rotate(-0.72 + swing);
-
-  strokeSetup(ctx, ec, 2.35);
-  ctx.beginPath();
-  ctx.moveTo(0, -4);
-  ctx.lineTo(0, 17);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(0, -8.5, 5.4, 0.35, Math.PI - 0.35, false);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(-4.4, -5.2);
-  ctx.lineTo(-1.6, -2.6);
-  ctx.moveTo(4.4, -5.2);
-  ctx.lineTo(1.6, -2.6);
-  ctx.stroke();
-
-  // 掌在柄左下，手指横握（相对柄约 80°）
-  drawHand(ctx, -4.6, 12.8, 1.38, 1, ec);
-
-  if (Math.abs(swing) > 0.2) {
-    ctx.globalAlpha = (Math.abs(swing) - 0.2) / 0.08;
-    strokeSetup(ctx, ec, 1.6);
-    ctx.beginPath();
-    ctx.moveTo(0, -15);
-    ctx.lineTo(0, -9);
-    ctx.moveTo(-3.2, -12);
-    ctx.lineTo(3.2, -12);
-    ctx.stroke();
-    ctx.globalAlpha = 1;
-  }
-  ctx.restore();
-}
-
-/** streaming：麦克风 + 音符上浮 */
-function expressionStreaming(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawNomiEyes(ctx, leftX, rightX, y - 1, ec);
-  const bob = Math.sin(t / 180) * 1.4;
-  ctx.save();
-  ctx.translate(leftX - 8, y + 16 + bob);
-  ctx.rotate(-0.55);
-  strokeSetup(ctx, ec, 1.9);
-  ctx.beginPath();
-  ctx.ellipse(0, -6.5, 3.1, 4.6, 0, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(0, -1.4);
-  ctx.lineTo(0, 6.2);
-  ctx.moveTo(-3.2, 6.2);
-  ctx.lineTo(3.2, 6.2);
-  ctx.stroke();
-  ctx.restore();
-
-  for (let n = 0; n < 3; n++) {
-    const phase = (t / 18 + n * 18) % 42;
-    const nx = rightX + 4 + n * 5;
-    const ny = y + 10 - phase;
-    const alpha = Math.max(0, 1 - phase / 42);
-    ctx.save();
-    ctx.globalAlpha = alpha;
-    ctx.fillStyle = ec;
-    ctx.strokeStyle = ec;
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    ctx.ellipse(nx, ny, 2.1, 1.5, -0.35, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.moveTo(nx + 1.8, ny);
-    ctx.lineTo(nx + 1.8, ny - 7);
-    ctx.stroke();
-    ctx.restore();
+  if (action === 'sip') {
+    const y = 27+bob;
+    sign(p,27,y+1,6,6,'i'); sign(p,18,y,11,9,'w');
+    p('r',19,y+1,9); p('a',21,y+4,4,2); p('a',22,y+6,2);
+    p('s',23,y-2); p('s',24,y-3); p('s',23,y-4-phase%2);
   }
 }
-
-/** recovering：指尖陀螺旋转 */
-function expressionRecovering(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawNomiEyes(ctx, leftX, rightX, y - 3, ec);
-  const cx = (leftX + rightX) / 2;
-  const cy = y + 18;
-  ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(t / 160);
-  strokeSetup(ctx, ec, 1.85);
-  for (let i = 0; i < 3; i++) {
-    const a = (i * Math.PI * 2) / 3;
-    ctx.beginPath();
-    ctx.arc(Math.cos(a) * 7.2, Math.sin(a) * 7.2, 3.4, 0, Math.PI * 2);
-    ctx.stroke();
+function planning(p,{phase,bob}) {
+  const y = 29+bob;
+  sign(p,15,y,15,12,'w'); p('n',19,y-1,7,3); p('g',20,y,5);
+  for(let i=0;i<3;i++) {
+    p('b',20,y+3+i*3,7);
+    p(phase>=i*2 ? 'a':'g',17,y+3+i*3,2,2);
   }
-  ctx.beginPath();
-  ctx.arc(0, 0, 1.7, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.restore();
-}
-
-/** restoring：折叠地图展开 */
-function expressionRestoring(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawNomiEyes(ctx, leftX, rightX, y - 4, ec);
-  const cx = (leftX + rightX) / 2;
-  const cy = y + 18;
-  const open = 10 + Math.sin(t / 340) * 3.2;
-  strokeSetup(ctx, ec, 1.9);
-  ctx.beginPath();
-  ctx.moveTo(cx - open, cy - 6);
-  ctx.lineTo(cx - open * 0.35, cy + 7);
-  ctx.lineTo(cx, cy - 5);
-  ctx.lineTo(cx + open * 0.35, cy + 7);
-  ctx.lineTo(cx + open, cy - 6);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(cx - open, cy - 7.5, 2.1, Math.PI, 0, false);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.arc(cx + open, cy - 7.5, 2.1, Math.PI, 0, false);
-  ctx.stroke();
-}
-
-/** cancelling：耷拉眼 + 平嘴 */
-function expressionCancelling(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  const droop = 1.2 + Math.sin(t / 700) * 1.1;
-  const yy = y + droop;
-  if (blinkNow) {
-    drawClosedEyes(ctx, leftX, rightX, yy, ec);
-  } else {
-    strokeSetup(ctx, ec, 2.3);
-    ctx.beginPath();
-    ctx.ellipse(leftX - 1, yy - 2, 4.6, 3.6, 0.35, 0, Math.PI * 2);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.ellipse(rightX + 1, yy - 2, 4.6, 3.6, -0.35, 0, Math.PI * 2);
-    ctx.stroke();
+  const x = 25+phase%3;
+  for(let i=0; i<8; i++) {
+    p('k',x+i,y+7-i,4,2); p(i>5?'o':'Y',x+1+i,y+7-i,2);
   }
-  strokeSetup(ctx, ec, 2.3);
-  ctx.beginPath();
-  ctx.moveTo(leftX + 2, yy + 11);
-  ctx.lineTo(rightX - 2, yy + 11);
-  ctx.moveTo(leftX + 6, yy + 15);
-  ctx.lineTo(rightX - 6, yy + 15);
-  ctx.stroke();
+  p('k',x-1,y+9,2);
 }
-
-/** 完成：睁眼鼓掌，避免和托腮/打盹撞脸 */
-function expressionClap(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawOvalEyes(ctx, leftX, rightX, y - 2, ec, 4.2 * PET_SCALE, 6.0 * PET_SCALE);
-  const g = Math.abs(Math.sin(t / 130));
-  const gap = 10 - g * 7;
-  const cx = (leftX + rightX) / 2;
-  drawHand(ctx, cx - gap, y + 18, 0.7, 0.88, ec);
-  drawHand(ctx, cx + gap, y + 18, -0.7, 0.88, ec);
-  if (g > 0.78) {
-    strokeSetup(ctx, ec, 1.5);
-    ctx.beginPath();
-    ctx.moveTo(cx - 3, y + 8);
-    ctx.lineTo(cx - 7, y + 4);
-    ctx.moveTo(cx + 3, y + 8);
-    ctx.lineTo(cx + 7, y + 4);
-    ctx.stroke();
-    drawHeart(ctx, rightX + 8, y - 4, 0.7, ec, (g - 0.78) / 0.22);
+function running(p,{phase,bob}) {
+  const x = 32 + [0,1,2,2,1,0,-1,-1][phase], y = 22 + bob + (phase>3?1:0);
+  for(let j=7;j>=0;j--) { p('k',x+2+j,y+3+j,4,3); p('y',x+3+j,y+4+j,2); }
+  p('k',x-4,y-6,9,13); p('k',x-6,y-4,13,9); p('k',x-5,y-5,11,11);
+  p('t',x-3,y-5,7,11); p('t',x-5,y-3,11,7); p('i',x-4,y-4,9,9);
+  p('l',x-3,y-3,7,7); p('k',x-3,y-2,4,5); p('w',x-3,y-2,2,2); p('w',x+2,y-3);
+}
+function executing(p,{phase,bob}) {
+  const y = 29+bob;
+  sign(p,14,y,20,11,'b'); p('n',15,y+2,18,8);
+  p('i',18,y+4,2); p('i',20,y+5,2); p('i',18,y+6,2);
+  p('l',23,y+6,phase%6+1); if (phase%2) p('w',24+phase%6,y+4,1,3);
+  p('k',12,y+10,24,3); p('g',13,y+11,22); p('s',21,y+11,6);
+}
+function streaming(p,{phase}) {
+  sign(p,31,4,16,12,'w');
+  p('k',33,16,4); p('k',33,17,2); p('w',34,15,2);
+  p('t',34,7,phase<2 ? 4+phase*5:10);
+  if (phase>1) p('b',34,10,phase===2?6:9);
+  if (phase>3) p('d',34,13,phase-2);
+}
+function tool(p,{phase,bob}) {
+  const lean = [1,2,3,4,3,2,1,0][phase];
+  for(let i=0;i<=10;i++) {
+    const x=35+Math.round(i*lean/8);
+    p('k',x,33-i+bob,4,3); p('g',x+1,34-i+bob,2);
   }
+  const x=32+Math.round(10*lean/8), y=16+bob;
+  p('k',x,y+1,10,6); p('k',x+2,y+5,6,4);
+  p('s',x+1,y+2,8,4); p('g',x+2,y+4,6,3);
+  for(const off of [0,6]) {p('k',x+off,y,4,5); p('w',x+off+1,y+1,2,3);}
+  p('i',35,34+bob,3); if (phase===2) star(p,43,11);
 }
-
-function drawSpark(ctx, x, y, s) {
-  ctx.beginPath();
-  ctx.moveTo(x, y - s);
-  ctx.lineTo(x, y + s);
-  ctx.moveTo(x - s, y);
-  ctx.lineTo(x + s, y);
-  ctx.moveTo(x - s * 0.65, y - s * 0.65);
-  ctx.lineTo(x + s * 0.65, y + s * 0.65);
-  ctx.moveTo(x - s * 0.65, y + s * 0.65);
-  ctx.lineTo(x + s * 0.65, y - s * 0.65);
-  ctx.stroke();
-}
-
-/** memory：记忆注入 — 睁眼接收，星点从外侧吸入头顶 */
-function expressionMemory(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawOvalEyes(ctx, leftX, rightX, y, ec, 4.4 * PET_SCALE, 6.2 * PET_SCALE);
-  const cx = (leftX + rightX) / 2;
-  const pulse = 0.5 + 0.5 * Math.sin(t / 180);
-  strokeSetup(ctx, ec, 1.75);
-  ctx.globalAlpha = 0.4 + 0.5 * pulse;
-  ctx.beginPath();
-  ctx.moveTo(cx - 5.5, y - 17);
-  ctx.lineTo(cx, y - 11.5);
-  ctx.lineTo(cx + 5.5, y - 17);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(cx - 5.5, y - 13);
-  ctx.lineTo(cx, y - 7.5);
-  ctx.lineTo(cx + 5.5, y - 13);
-  ctx.stroke();
-  ctx.globalAlpha = 1;
-  for (let i = 0; i < 6; i++) {
-    const phase = (t / 420 + i / 6) % 1;
-    const x = cx + 20 - phase * 34;
-    const yy = y - 2 + Math.sin((phase * 2 + i) * Math.PI) * 9;
-    ctx.save();
-    ctx.globalAlpha = 0.22 + 0.78 * (1 - phase);
-    strokeSetup(ctx, ec, 1.5);
-    drawSpark(ctx, x, yy, 2.1 + (1 - phase) * 1.5);
-    ctx.restore();
+function recovering(p,{phase,bob}) {
+  const y = 27+bob;
+  for(let i=0;i<10;i++) {
+    const w=Math.abs(i-4);
+    p('k',22-w,y+i,4+w*2);
+    p('l',23-w,y+i,2+w*2);
+    if (i>0 && i<4 && i>=Math.floor(phase/2)) p('y',24-w,y+i,2*w);
+    if (i>7-Math.floor(phase/2)) p('y',24-w,y+i,2*w);
   }
+  sign(p,16,y-1,16,3,'o'); sign(p,16,y+9,16,3,'o'); p('o',23,y+4+phase%3,2);
 }
-
-/** 出错：挑眉 */
-function expressionErrorBrow(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  const shake = Math.sin(t / 70) * 0.8;
-  drawOvalEyes(ctx, leftX + shake, rightX + shake, y, ec, 4.4 * PET_SCALE, 6.2 * PET_SCALE);
-  strokeSetup(ctx, ec, 2.3);
-  ctx.beginPath();
-  ctx.moveTo(rightX - 2 + shake, y - 12);
-  ctx.lineTo(rightX + 9 + shake, y - 8);
-  ctx.stroke();
+function restoring(p,{phase,bob}) {
+  const y=29+bob;
+  sign(p,15,y,18,11,'y'); sign(p,15,y-2,8,5,'Y');
+  const top=y+2-[0,1,2,3,4,3,2,1][phase];
+  sign(p,18,top,13,9,'w'); p('b',20,top+2,8); p('t',20,top+4,5);
+  sign(p,16,y+3,18,8,'Y'); p('y',17,y+8,16);
 }
-
-/** 待确认：捂嘴害羞 */
-function expressionToolConfirm(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  const bob = Math.sin(t / 260) * 0.8;
-  drawNomiEyes(ctx, leftX, rightX, y + bob, ec);
-  ctx.fillStyle = 'rgba(255, 130, 160, 0.42)';
-  ctx.beginPath();
-  ctx.ellipse(leftX - 9, y + 12 + bob, 5.5, 3.4, 0, 0, Math.PI * 2);
-  ctx.ellipse(rightX + 9, y + 12 + bob, 5.5, 3.4, 0, 0, Math.PI * 2);
-  ctx.fill();
-  drawHand(ctx, (leftX + rightX) / 2, y + 16 + bob, 0.05 + Math.sin(t / 200) * 0.08, 0.86, ec);
+function cancelling(p,{bob}) {
+  sign(p,30,20+bob,16,16,'o'); p('w',33,27+bob,10,2);
 }
-
-/** 请接管：格旗摇动 */
-function expressionUserCheckpoint(ctx, leftX, rightX, y, ec, timestamp) {
-  const t = ts(timestamp);
-  drawOvalEyes(ctx, leftX, rightX, y - 2, ec, 4.2 * PET_SCALE, 6.4 * PET_SCALE);
-  const wag = Math.sin(t / 180) * 0.28;
-  ctx.save();
-  ctx.translate(leftX - 10, y + 14);
-  ctx.rotate(-0.35 + wag);
-  strokeSetup(ctx, ec, 1.7);
-  ctx.beginPath();
-  ctx.moveTo(0, 8);
-  ctx.lineTo(0, -11);
-  ctx.stroke();
-  const s = 4;
-  for (let r = 0; r < 2; r++) {
-    for (let c = 0; c < 2; c++) {
-      if ((r + c) % 2 === 0) {
-        ctx.fillRect(1.2 + c * s, -11 + r * s, s, s);
-      } else {
-        ctx.strokeRect(1.2 + c * s, -11 + r * s, s, s);
-      }
-    }
+function memory(p,{phase,bob}) {
+  const y=29+bob;
+  sign(p,14,y,11,10,'v'); sign(p,24,y,11,10,'v');
+  for(const x of [16,25]) {
+    p('w',x,y-1,8,8); p('g',x,y+7,8); p('s',x+1,y+1,6); p('s',x+1,y+3,5);
   }
-  ctx.restore();
+  p('V',23,y,2,8); p('V',25+phase%6,y,1,7);
+  star(p,39,23-Math.floor(phase/3),'V');
 }
-
-const toolUseExpr = wrapExpr(expressionToolCalling);
+function celebrate(p,{phase}) {
+  star(p,5,15+phase%3);
+  star(p,40,7+phase%3,'i');
+  if (phase<4) { p('o',43,20+phase,2,2); p('v',7,8+phase,2,2); }
+}
+function error(p,{phase}) {
+  sign(p,36,5,11,14,'R'); p('w',40,7,3,6); p('w',40,15,3,2);
+  p('d',9,16+phase,3,4); p('i',10,15+phase,1,4);
+}
+function confirm(p,{phase}) {
+  const y = 4+(phase<4?0:1);
+  sign(p,33,y,13,14,'Y');
+  p('k',37,y+3,5); p('k',36,y+4,2,2); p('k',41,y+4,2,3); p('k',39,y+6,3,2);
+  p('k',39,y+7,2,2); p('k',39,y+10,2);
+}
+function checkpoint(p,{phase,bob}) {
+  const x = 35, y = 13+bob;
+  p('k',x,y-1,2,22); p('w',x,y,1,18);
+  for(let i=0;i<3;i++) {
+    const top=y+((i+Math.floor(phase/2))%3===0 ? 1:0);
+    p('k',x+2+i*3,top-1,3,11);
+    for(let j=0;j<3;j++) if ((i+j)%2===0) p('w',x+2+i*3,top+j*3,3,3);
+  }
+  p('o',x-1,y-3,4,3);
+}
 
 export const HARNESS_PET_EXPRESSIONS = {
-  idle: wrapExpr(expressionIdle),
-  planning: wrapExpr(expressionPlanning),
-  running: wrapExpr(expressionRunning),
-  executing: toolUseExpr,
-  streaming: wrapExpr(expressionStreaming),
-  tool_calling: toolUseExpr,
-  recovering: wrapExpr(expressionRecovering),
-  restoring: wrapExpr(expressionRestoring),
-  cancelling: wrapExpr(expressionCancelling),
-  memory: wrapExpr(expressionMemory),
-  clap: wrapExpr(expressionClap),
-  error: wrapExpr(expressionErrorBrow),
-  tool_confirm: wrapExpr(expressionToolConfirm),
-  user_checkpoint: wrapExpr(expressionUserCheckpoint),
+  idle, planning, running, executing, streaming, tool_calling:tool,
+  recovering, restoring, cancelling, memory, clap:celebrate, error, tool_confirm:confirm, user_checkpoint:checkpoint,
 };
 
-/** 这些态自己有持续动画，眨眼会打断道具 */
-export const HARNESS_PET_SKIP_BLINK = {
-  running: 1,
-  executing: 1,
-  streaming: 1,
-  tool_calling: 1,
-  recovering: 1,
-  restoring: 1,
-  memory: 1,
-  clap: 1,
-  user_checkpoint: 1,
-};
-
-export const HARNESS_PET_SKIP_BREATH = {
-  running: 1,
-  executing: 1,
-  tool_calling: 1,
-  recovering: 1,
-};
-
-export const HARNESS_PET_DEMO = [
-  { state: 'idle', title: '空闲', why: '随机休息 / 张望 / 打盹 / 招手 / 比耶' },
-  { state: 'planning', title: '规划', why: '托腮 + 任务图' },
-  { state: 'running', title: '处理中', why: '两侧速度线，忙碌运转' },
-  { state: 'executing', title: '执行', why: '与调工具同一表情' },
-  { state: 'streaming', title: '流式输出', why: '开口写回复' },
-  { state: 'tool_calling', title: '调工具', why: '左下手握住扳手拧' },
-  { state: 'recovering', title: '恢复中', why: '陀螺转圈等待' },
-  { state: 'restoring', title: '回滚恢复', why: '地图展开上下文' },
-  { state: 'cancelling', title: '取消中', why: '耷拉眼收束' },
-];
-
-export const HARNESS_PET_DEMO_EXTRAS = [
-  { state: 'memory', title: '记忆注入', why: '星点吸入，并入提示' },
-  { state: 'clap', title: '完成', why: '鼓掌（model_done）' },
-  { state: 'error', title: '出错', why: '挑眉（工具失败）' },
-  { state: 'tool_confirm', title: '待确认', why: '捂嘴等你点' },
-  { state: 'user_checkpoint', title: '请接管', why: '格旗，需要你介入' },
-];
+export function petPose(state, elapsed, {walking = false, direction = 1, reduced = false} = {}) {
+  const t = reduced ? 0 : elapsed;
+  const phase = Math.floor(t / (walking ? 85 : 150)) % 8;
+  const action = walking ? 'walk' : state === 'idle' ? idlePose(t) : state;
+  const frame = {
+    action, phase, walk:walking, flip:walking && direction < 0, up:0,
+    bob: Math.floor(t / 1050)%2, look:0, style:'normal',
+    blink: t%3410 >= 3260 || t%5300 >= 5170,
+    hands:[[14,36],[34,36]], accessory: walking ? null : HARNESS_PET_EXPRESSIONS[state],
+  };
+  const pulse = phase<4 ? 0 : 1;
+  switch (action) {
+    case 'walk': {
+      const swing = [0,2,5,3,0,-3,-5,-2][phase];
+      frame.bob = phase%4===2 ? -1 : 0;
+      frame.hands = [[16+swing,35-Math.abs(swing)], [33-swing,35-Math.abs(swing)]];
+      frame.look = 1; break;
+    }
+    case 'glance': frame.look = pulse ? 1 : -1; break;
+    case 'wave': frame.hands[1] = [35+phase%3,27+phase%2]; frame.style='joy'; break;
+    case 'sip': frame.hands = [[18,32],[30,32]]; break;
+    case 'doze': frame.style = 'sleep'; break;
+    case 'running': frame.hands[1] = [38,31]; frame.style='focus'; break;
+    case 'planning': frame.hands = [[15,34],[34,31+phase%3]]; break;
+    case 'executing': frame.hands = [[14,34+phase%2],[34,35-phase%2]]; frame.style='focus'; break;
+    case 'streaming': frame.look=1; frame.hands[1]=[34,31+pulse]; break;
+    case 'tool_calling': frame.hands[1]=[35,34]; frame.style='focus'; break;
+    case 'recovering': case 'restoring': case 'memory': frame.hands=[[15,34],[33,34]]; break;
+    case 'cancelling': case 'user_checkpoint': frame.hands[1]=[35,31]; break;
+    case 'clap': frame.style='joy'; frame.up = [0,1,2,2,1,0,0,0][phase]; frame.hands=[[11,28+pulse],[36,28+pulse]]; break;
+    case 'error': frame.style='worry'; break;
+    case 'tool_confirm': frame.look=1; frame.hands[1]=[31,28+pulse]; break;
+  }
+  return frame;
+}

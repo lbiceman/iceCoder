@@ -1000,6 +1000,32 @@ describe('RuntimeRestoreCoordinator', () => {
     expect(await fs.readFile(readmeAbs, 'utf-8')).toBe('# keep me');
   });
 
+  it.each([true, false])('only rewinds explicitly approved read-only targets (approval: %s)', async approve => {
+    const messageId = 'readonly-request';
+    const file = path.join(tmp, 'locked.txt');
+    await fs.writeFile(file, 'original');
+    const params = { sessionDir:tmp, sessionId, messageId, defaultWorkDir:tmp };
+    await captureIntentCheckpoint({ ...params, userMessageTime: 1000, workspaceRoot: tmp,
+      workspaceState: { referenceReads: [], changeCount: 0 },
+      structuredMessages: [{role:'user', content:'change'}],
+      uiMessages: [{role:'user', content:'change', id:messageId, sentAt:1000}],
+    });
+    beginIntentCheckpointTurn(sessionId, messageId, tmp);
+    await capturePreTurnWriteSnapshot(sessionId, tmp, 'locked.txt');
+    await fs.writeFile(file, 'changed');
+    await finalizeIntentCheckpointTurn(tmp, sessionId, messageId);
+    await touchSessionTouchedPaths(tmp, sessionId, ['locked.txt']);
+    await fs.chmod(file, 0o444);
+    const coordinator = new RuntimeRestoreCoordinator();
+    try {
+      const plan = await coordinator.preview(params);
+      expect(plan.readOnly).toEqual(['locked.txt']);
+      await coordinator.restore({ ...params, approvedReadOnly:approve ? plan.readOnly : [] });
+      expect(await fs.readFile(file,'utf8')).toBe(approve ? 'original' : 'changed');
+      expect((await fs.stat(file)).mode & 0o200).toBe(0);
+    } finally { await fs.chmod(file, 0o644); }
+  });
+
   it('deletes a file created by a shell command when restoring that turn', async () => {
     const messageId = 'user-msg-shell';
     const created = path.join(tmp, 'from-shell.txt');

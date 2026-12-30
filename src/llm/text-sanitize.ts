@@ -17,7 +17,7 @@ import { normalizeToolArguments } from '../tools/tool-arguments-normalizer.js';
 export function cleanText(text: string): string {
   text = text.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
   // eslint-disable-next-line no-control-regex
-  text = text.replace(/[\uD800-\uDFFF]/g, '\uFFFD');
+  text = text.replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
   // eslint-disable-next-line no-control-regex
   text = text.replace(/[\x80-\x9F]/g, '');
   return text;

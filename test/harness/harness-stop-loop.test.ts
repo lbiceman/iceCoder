@@ -146,6 +146,58 @@ function executorFor(
 }
 
 describe('Harness D-prime stop loop', () => {
+  it.each(['grep','glob','search_skills','read_skill'])('keeps evidence through the executor for repeated %s reads',async name=>{
+    const root = await workspace();
+    const body = 'workspace inspection result\n'.repeat(70);
+    const instance = harness(root,async()=>({success:true,output:body}),undefined,[tool(name)]);
+    const lookup = (id:string)=>calls([{id,name,arguments:{query:'term'}}]);
+    const model = chat([lookup('r1'),lookup('r2'),final('done')]);
+    const result = await instance.run('Check the item twice.',model);
+    const last = vi.mocked(model).mock.calls[2][0].filter(m=>m.role==='tool');
+    expect(last[0].content).toBe(body);
+    expect(last[1].content).toContain('Same successful result');
+    expect(result.messages.filter(m=>m.role==='tool').map(m=>m.content)).toEqual([body,body]);
+  });
+
+  it.each([false,true])('does not let an unrelated write or a read conceal a missing deliverable (repair=%s)',async repair=>{
+    const root = await workspace();
+    await fs.writeFile(path.join(root,'a.txt'),'original');
+    const command = executorFor(root,()=>({success:true,output:'ok'}),[]);
+    const run = harness(root,async (name,args)=>{
+      if (name==='write_file' && args.content==='first attempt') return {success:false,output:'',error:'conflict'};
+      return command(name,args);
+    });
+    const write = (id:string,file:string,content:string)=>calls([{id,name:'write_file',arguments:{path:file,content}}]);
+    const model = chat([
+      write('first','a.txt','first attempt'),write('second','b.txt','saved'),final('b.txt saved, all done'),
+      calls([{id:'read',name:'read_file',arguments:{path:'a.txt'}}]),
+      ...(repair?[write('repair','./a.txt','corrected')]:[]),final('all done'),
+    ]);
+    const result = await run.run('Update a.txt and b.txt.',model);
+    expect(result.completionStatus).toBe(repair?'completed':'failed');
+    expect(await fs.readFile(path.join(root,'a.txt'),'utf8')).toBe(repair?'corrected':'original');
+    expect(await fs.readFile(path.join(root,'b.txt'),'utf8')).toBe('saved');
+    if(!repair)expect(result.content).toMatch(/write failed.*a\.txt/i);
+    expect(model).toHaveBeenCalledTimes(repair?6:5);
+  });
+
+  it.each(['unchanged','changed','explicit'])('rechecks completed command evidence at delivery (%s)',async mode=>{
+    const root = await workspace({packageTest:true});
+    const sessions = await workspace();
+    const commands:string[] = [];
+    const run = harness(root,executorFor(root,()=>({success:true,output:'all green'}),commands),sessions);
+    let turn = 0;
+    const result = await run.run(mode === 'explicit' ? '实现功能。完成条件：必须运行 `npm test`。' : '实现功能',async()=>{
+      if (++turn === 1) return calls([{id:'write',name:'write_file',arguments:{path:'file.ts',content:'const a=1'}}]);
+      if (turn === 2) return calls([{id:'test',name:'run_command',arguments:{command:'npm test'}}]);
+      if (mode !== 'unchanged') await fs.writeFile(path.join(root,'file.ts'),'const a=2');
+      return final('已通过');
+    });
+    expect(commands).toEqual(mode === 'changed' ? ['npm test','npm test'] : ['npm test']);
+    expect(result.completionStatus).toBe(mode === 'explicit' ? 'paused' : 'completed');
+    if (mode === 'explicit') expect(result.content).toContain('未重复执行');
+  });
+
   it('runs a stale runtime-default plan once and returns the original body without another LLM call', async () => {
     const root = await workspace({ packageTest: true });
     const commands: string[] = [];
@@ -213,9 +265,9 @@ describe('Harness D-prime stop loop', () => {
     const commands: string[] = [];
     const run = harness(root, executorFor(
       root,
-      () => ({
+      (_command, attempt) => ({
         success: false,
-        output: '',
+        output: 'not ok 1 - counts\n  duration_ms: ' + attempt + '.28\n  actual: 3\n# duration_ms ' + attempt * 15,
         error: 'Command failed (exit code: 2)',
       }),
       commands,
@@ -249,6 +301,7 @@ describe('Harness D-prime stop loop', () => {
     expect(result.completionStatus).toBe('failed');
     expect(result.completionReason).toBe('verification_failed');
     expect(result.content).toContain('第二次结束提议');
+    expect(result.messages.at(-1)?.content).toBe(result.content);
     expect(result.content).toMatch(/npm test/);
     expect(result.content).toMatch(/exit code 2/i);
     const saved = JSON.parse(await fs.readFile(
@@ -257,6 +310,20 @@ describe('Harness D-prime stop loop', () => {
     ));
     expect(saved.extensions.legacyApi.status).toBe('failed');
     expect(saved.execution.lastStopReason).toBe('model_done');
+  });
+
+  it('honors an explicit opt-out even when a default test script is available', async () => {
+    const root = await workspace({ packageTest: true });
+    const commands: string[] = [];
+    const run = harness(root, executorFor(root, () => ({success:true, output:'ok'}), commands),
+      path.join(root, 'sessions-no-check'));
+    const result = await run.run('修改标题，不要运行测试。', chat([
+      calls([{id:'write', name:'write_file', arguments:{path:'src/a.ts', content:'export const title = 1;'}}]),
+      final('已编辑。未执行测试。'),
+    ]));
+    expect(commands).toEqual([]);
+    expect(result.completionStatus).toBe('completed');
+    expect(result.completionReason).toBe('verification_not_required');
   });
 
   it('uses one continuation then degrades repeated runtime-default failure to unverified', async () => {
@@ -407,7 +474,7 @@ describe('Harness D-prime stop loop', () => {
       (_command, invocation) => invocation === 1
         ? {
             success: false,
-            output: '',
+            output: 'src/a.ts(1,1): error TS2322: incompatible type\n' + 'progress\n'.repeat(900) + '1 failed',
             error: 'Command failed (exit code: 1)',
           }
         : { success: true, output: 'all green' },
@@ -432,6 +499,10 @@ describe('Harness D-prime stop loop', () => {
 
     expect(commands).toEqual(['npm test', 'npm test']);
     expect(result.completionStatus).toBe('completed');
+    const correction = (llm as ReturnType<typeof vi.fn>).mock.calls[2]?.[0];
+    expect(correction).toEqual(expect.arrayContaining([expect.objectContaining({
+      role: 'user', content: expect.stringMatching(/Stop Verification[\s\S]*src\/a\.ts\(1,1\): error TS2322[\s\S]*1 failed/),
+    })]));
     const saved = JSON.parse(await fs.readFile(
       path.join(sessionDir, 'stop-loop.checkpoint.json'),
       'utf8',
@@ -680,10 +751,10 @@ describe('Harness D-prime stop loop', () => {
 
     await fs.writeFile(path.join(root, 'pnpm-lock.yaml'), '', 'utf8');
     const changedPlan = harness(root, execute, sessionDir);
-    const changedResult = await changedPlan.run(
-      '实现功能。',
-      chat([final('新计划完成')]),
-    );
+    const afterDrift = chat([final('新计划完成')]);
+    const changedResult = await changedPlan.run('实现功能。',afterDrift);
+    expect(JSON.stringify((afterDrift as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]))
+      .toContain('Verification inputs changed');
 
     expect(changedResult.completionStatus).toBe('completed');
     expect(commands).toEqual(['npm test', 'pnpm test']);

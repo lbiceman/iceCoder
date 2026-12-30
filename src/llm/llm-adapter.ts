@@ -5,6 +5,7 @@
  * Requirements: 19.1, 19.2, 19.3, 19.4, 19.5, 19.6, 19.7, 19.8, 19.9, 19.10
  */
 
+import type { TurnModel } from '../config/chat-model-meta.js';
 import type {
   LLMAdapterInterface,
   LLMOptions,
@@ -37,7 +38,7 @@ const DEFAULT_RETRY_CONFIG: RetryConfig = {
 /**
  * 触发重试的网络错误代码。
  */
-const RETRYABLE_ERROR_CODES = ['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EPIPE', 'EAI_AGAIN'];
+const RETRYABLE_ERROR_CODES = ['ECONNREFUSED', 'ETIMEDOUT', 'ECONNRESET', 'ENOTFOUND', 'EPIPE', 'EAI_AGAIN', 'INCOMPLETE_TOOL_STREAM'];
 
 /**
  * 触发重试的 HTTP 状态码（服务器错误 + 速率限制）。
@@ -103,6 +104,7 @@ function isRetryableError(error: unknown): boolean {
  * 管理提供者适配器、委托调用、处理重试并跟踪 token 使用。
  */
 export class LLMAdapter implements LLMAdapterInterface {
+  private models = new Map<string, TurnModel>();
   private providers: Map<string, ProviderAdapter> = new Map();
   private defaultProvider: string = '';
   private tokenCounter: TokenCounter = new TokenCounter();
@@ -126,6 +128,36 @@ export class LLMAdapter implements LLMAdapterInterface {
    */
   registerProvider(adapter: ProviderAdapter): void {
     this.providers.set(adapter.name, adapter);
+    this.models.delete(adapter.name);
+  }
+
+  replaceProviders(entries: { adapter: ProviderAdapter; model: TurnModel }[], defaultName: string) {
+    const next = new Map<string, ProviderAdapter>();
+    const models = new Map<string, TurnModel>();
+    for (const {adapter, model} of entries) {
+      if (!adapter.name || next.has(adapter.name)) throw Error('提供者名称为空或重复');
+      next.set(adapter.name, adapter);
+      models.set(adapter.name, Object.freeze({...model}));
+    }
+    if ((next.size || defaultName) && !next.has(defaultName)) throw Error('找不到默认提供者');
+    this.providers = next;
+    this.models = models;
+    this.defaultProvider = defaultName;
+  }
+
+  /** A reload must not change an ongoing tool loop, even when IDs are reused. */
+  snapshotForTurn() {
+    const turn = new LLMAdapter(this.retryConfig);
+    turn.providers = new Map(this.providers);
+    turn.models = new Map(this.models);
+    turn.defaultProvider = this.defaultProvider;
+    turn.tokenCounter = this.tokenCounter;
+    turn._abortSignal = this._abortSignal;
+    return turn;
+  }
+
+  getTurnModel() {
+    return this.models.get(this.defaultProvider);
   }
 
   /**
@@ -137,6 +169,7 @@ export class LLMAdapter implements LLMAdapterInterface {
     for (const name of Array.from(this.providers.keys())) {
       if (!keep.has(name)) {
         this.providers.delete(name);
+        this.models.delete(name);
         if (this.defaultProvider === name) {
           this.defaultProvider = '';
         }

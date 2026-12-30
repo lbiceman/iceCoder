@@ -8,76 +8,8 @@ import path from 'path';
 import { extractDiffSource } from './tool-display-extract.js';
 import { resolveEffectiveWorkspaceRoot } from '../harness/session-workspace-store.js';
 
-export const MAX_TOOL_TRACE_DIFF_CHARS = 80_000;
-
-export function toolTraceDiffsPath(sessionsDir: string, sessionId: string): string {
-  return path.join(sessionsDir, `${sessionId}.tool-trace-diffs.json`);
-}
-
-export function capToolTraceDiffSource(diff: string | null | undefined): string | null {
-  if (!diff || typeof diff !== 'string') return null;
-  if (diff.length <= MAX_TOOL_TRACE_DIFF_CHARS) return diff;
-  return diff.slice(0, MAX_TOOL_TRACE_DIFF_CHARS) + '\n...[diff truncated for session storage]';
-}
-
-export async function readToolTraceDiffIndex(
-  sessionsDir: string,
-  sessionId: string,
-): Promise<Record<string, string>> {
-  try {
-    const raw = await fs.readFile(toolTraceDiffsPath(sessionsDir, sessionId), 'utf-8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object') return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed)) {
-      if (typeof k === 'string' && typeof v === 'string' && v) out[k] = v;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-export async function removeToolTraceDiffEntries(
-  sessionsDir: string,
-  sessionId: string,
-  toolCallIds: string[],
-): Promise<void> {
-  const toRemove = new Set(toolCallIds.filter((id) => typeof id === 'string' && id.trim()));
-  if (toRemove.size === 0) return;
-
-  const index = await readToolTraceDiffIndex(sessionsDir, sessionId);
-  let changed = false;
-  for (const id of toRemove) {
-    if (Object.prototype.hasOwnProperty.call(index, id)) {
-      delete index[id];
-      changed = true;
-    }
-  }
-  if (!changed) return;
-
-  const file = toolTraceDiffsPath(sessionsDir, sessionId);
-  if (Object.keys(index).length === 0) {
-    await fs.unlink(file).catch(() => {});
-    return;
-  }
-  await fs.writeFile(file, JSON.stringify(index), 'utf-8');
-}
-
-export async function persistToolTraceDiff(
-  sessionsDir: string,
-  sessionId: string,
-  toolCallId: string,
-  diffSource: string | null | undefined,
-): Promise<void> {
-  const capped = capToolTraceDiffSource(diffSource);
-  if (!toolCallId || !capped) return;
-  await fs.mkdir(sessionsDir, { recursive: true });
-  const file = toolTraceDiffsPath(sessionsDir, sessionId);
-  const index = await readToolTraceDiffIndex(sessionsDir, sessionId);
-  index[toolCallId] = capped;
-  await fs.writeFile(file, JSON.stringify(index), 'utf-8');
-}
+import { capToolTraceDiffSource, readToolTraceDiffIndex } from '../session/tool-trace-store.js';
+export * from '../session/tool-trace-store.js';
 
 function normalizeRelPath(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\/+/, '');

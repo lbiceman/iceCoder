@@ -1,8 +1,11 @@
 /**
- * data/config.json 的路径解析与单项开关读写（权限确认、子 Agent、Windows 工具、Shell 黑名单）。
+ * data/config.json 的路径解析与单项开关读写。
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../runtime/data-write.js';
+import { accessDenied, prepareDataFile } from '../runtime/windows-data-access.js';
+import { withStoreClaim } from '../core/process-claims.js';
 import path from 'node:path';
 import { resolveLocalDataDir } from '../cli/paths.js';
 import type { IceCoderConfigFile } from '../web/types.js';
@@ -11,6 +14,10 @@ export async function readMainConfigFile(configPath: string): Promise<IceCoderCo
   try {
     const raw = await fs.readFile(configPath, 'utf-8');
     const parsed = JSON.parse(raw) as IceCoderConfigFile;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) ||
+        ('sandboxEnabled' in parsed && typeof parsed.sandboxEnabled !== 'boolean')) {
+      throw new Error('配置文件或沙箱设置格式错误');
+    }
     if (!parsed.providers) parsed.providers = [];
     return parsed;
   } catch (error) {
@@ -19,6 +26,25 @@ export async function readMainConfigFile(configPath: string): Promise<IceCoderCo
     }
     throw error;
   }
+}
+
+/** Serialize updates so a simultaneous model save cannot turn isolation off.
+ * Never unlink the old config before replacement. A missing file means first run. */
+export async function updateMainConfig(
+  configPath: string,
+  mutate: (config: IceCoderConfigFile) => void | false,
+): Promise<boolean> {
+  return withStoreClaim(configPath, async () => {
+    const config = await readMainConfigFile(configPath).catch(async error => {
+      if (process.platform !== 'win32' || !accessDenied(error)) throw error;
+      await prepareDataFile(configPath);
+      return readMainConfigFile(configPath);
+    });
+    if (mutate(config) === false) return false;
+    Reflect.deleteProperty(config, 'shellBlacklist');
+    await writeFileAtomic(configPath, JSON.stringify(config, null, 2) + '\n');
+    return true;
+  });
 }
 
 /** 与 Web/CLI 共用：优先 `ICE_CONFIG_PATH`，否则 `{ICE_DATA_DIR|本地缓存}/config.json`。 */
@@ -52,9 +78,7 @@ export async function writeSkipPermissionChecksToMainConfig(
   enabled: boolean,
 ): Promise<boolean> {
   const skipPermissionChecks = resolveSkipPermissionChecks(enabled);
-  const config = await readMainConfigFile(configPath);
-  config.skipPermissionChecks = skipPermissionChecks;
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
+  await updateMainConfig(configPath, config => { config.skipPermissionChecks = skipPermissionChecks; });
   return skipPermissionChecks;
 }
 
@@ -76,9 +100,7 @@ export async function writeEnableSubAgentsToMainConfig(
   enabled: boolean,
 ): Promise<boolean> {
   const enableSubAgents = enabled === true;
-  const config = await readMainConfigFile(configPath);
-  config.enableSubAgents = enableSubAgents;
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
+  await updateMainConfig(configPath, config => { config.enableSubAgents = enableSubAgents; });
   return enableSubAgents;
 }
 
@@ -98,23 +120,15 @@ export async function writeUseWindowsToMainConfig(
   enabled: boolean,
 ): Promise<boolean> {
   const useWindows = enabled === true;
-  const config = await readMainConfigFile(configPath);
-  config.useWindows = useWindows;
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
+  await updateMainConfig(configPath, config => { config.useWindows = useWindows; });
   return useWindows;
 }
 
-export async function writeShellBlacklistToMainConfig(
+export async function writeSandboxEnabledToMainConfig(
   configPath: string,
-  patterns: string[],
-): Promise<string[]> {
-  const shellBlacklist = patterns
-    .map(item => item.trim())
-    .filter(item => item.length > 0);
-  const config = await readMainConfigFile(configPath);
-  config.shellBlacklist = shellBlacklist;
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
-  return shellBlacklist;
+  enabled: boolean,
+): Promise<void> {
+  await updateMainConfig(configPath, config => { config.sandboxEnabled = enabled; });
 }
 
 function isMissingFile(error: unknown): boolean {

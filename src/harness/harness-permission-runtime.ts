@@ -1,3 +1,4 @@
+import { isBrowserObservation } from '../tools/browser-actions.js';
 import type { ToolCall } from '../llm/types.js';
 import { analyzeShellSandbox } from '../tools/shell-sandbox.js';
 import {
@@ -96,9 +97,8 @@ export function resolveShellMandatoryConfirm(
     sessionId: string;
     workspaceRoot?: string;
     lockedWorkspaceRoot?: string;
-    /** 为 true 时跳过黑名单确认和工作区外写入确认。硬拦截不受影响。 */
+    /** 为 true 时跳过破坏性操作确认和工作区外写入确认。硬拦截不受影响。 */
     skipPermissionChecks?: boolean;
-    configPath?: string;
   },
 ): ShellMandatoryConfirmDecision {
   const command = extractShellCollabCommandFromToolCall(tc);
@@ -108,8 +108,6 @@ export function resolveShellMandatoryConfirm(
 
   const sandbox = analyzeShellSandbox(command, {
     workDir: options.workspaceRoot,
-    configPath: options.configPath,
-    includeBlacklist: false,
   });
   if (sandbox.blocked) {
     return {
@@ -123,7 +121,7 @@ export function resolveShellMandatoryConfirm(
     return { required: false };
   }
 
-  const risk = classifyShellCollabCommandRisk(command, { configPath: options.configPath })
+  const risk = classifyShellCollabCommandRisk(command)
     ?? outsideWorkspaceWriteRisk(command, options);
   if (!risk) {
     return { required: false };
@@ -196,6 +194,9 @@ function confirmDecision(
  * `fs_operation` / `run_command` 在运行时解析参数；其余工具使用元数据 `isDestructive`。
  */
 export function isDestructiveToolCall(tc: ToolCall): boolean {
+  if (tc.name === 'browser') {
+    return !isBrowserObservation(tc.arguments?.action);
+  }
   if (tc.name === 'fs_operation') {
     const op = (tc.arguments as Record<string, any>)?.operation as string | undefined;
     return op ? isDestructiveOperation(op) : false;
@@ -266,6 +267,7 @@ export function collectRepeatedFailures(
  * 例如：`fs_operation (delete)`、`run_command (rm -rf node_modules)`。
  */
 export function formatConfirmToolName(tc: ToolCall): string {
+  if (tc.name === 'browser' && tc.arguments?.action === 'screenshot') return 'browser_screenshot';
   if (tc.name === 'fs_operation') {
     const op = (tc.arguments as Record<string, any>)?.operation as string | undefined;
     return op ? `fs_operation (${op})` : tc.name;

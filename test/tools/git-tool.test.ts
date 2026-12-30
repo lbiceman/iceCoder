@@ -2,7 +2,7 @@ import { execFile, spawnSync } from 'node:child_process';
 import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 
 import {
   createGitTool,
@@ -25,6 +25,29 @@ const gitAvailable = (() => {
 })();
 
 const dirs: string[] = [];
+
+it.runIf(process.platform === 'win32')('按 PATH 查找 Git，跳过同名目录并响应路径和覆盖配置变化', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'git 路径 '));
+  dirs.push(root);
+  const first = path.join(root, 'one');
+  const second = path.join(root, 'two');
+  await mkdir(path.join(root, 'git.exe'));
+  for (const bin of [first, second]) {
+    await mkdir(bin);
+    await writeFile(path.join(bin, 'git.exe'), '');
+  }
+  try {
+    vi.stubEnv('ICE_GIT_EXECUTABLE', undefined);
+    vi.stubEnv('PATH', `${root};"${first}";${second}`);
+    expect(resolveGitExecutable()).toBe(path.join(first, 'git.exe'));
+    vi.stubEnv('PATH', second);
+    expect(resolveGitExecutable()).toBe(path.join(second, 'git.exe'));
+    vi.stubEnv('ICE_GIT_EXECUTABLE', path.join(first, 'git.exe'));
+    expect(resolveGitExecutable()).toBe(path.join(first, 'git.exe'));
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
 
 afterAll(async () => {
   await Promise.all(dirs.map((dir) => rm(dir, { recursive: true, force: true })));

@@ -53,7 +53,7 @@ describe('session-pet-palette', () => {
     }
   });
 
-  it('buildSessionPetCanvasAriaLabel 提及圆环，不再提监管模式', () => {
+  it('buildSessionPetCanvasAriaLabel 解释进度条和 token 用量', () => {
     const label = buildSessionPetCanvasAriaLabel({
       tokenPct: 40,
       tokenUsed: 1000,
@@ -64,7 +64,7 @@ describe('session-pet-palette', () => {
       outputLabel: '100',
     });
     expect(label).toContain('冰豆');
-    expect(label).toMatch(/圆环/);
+    expect(label).toContain('进度条');
     expect(label).not.toMatch(/监管/);
     expect(label).toContain('40%');
   });

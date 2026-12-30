@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writeTextFileIfChanged } from './write-text-file-if-changed.cjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -29,24 +30,29 @@ export function shouldBumpVersion(env = process.env) {
   return true;
 }
 
-export function patchJsonVersionField(text, oldVersion, newVersion, limit = 1) {
-  const from = `"version": "${oldVersion}"`;
-  const to = `"version": "${newVersion}"`;
-  let out = text;
-  let start = 0;
-  for (let i = 0; i < limit; i++) {
-    const idx = out.indexOf(from, start);
-    if (idx === -1) break;
-    out = `${out.slice(0, idx)}${to}${out.slice(idx + from.length)}`;
-    start = idx + to.length;
-  }
-  return out;
+function formatJson(data, source) {
+  const eol = source.includes('\r\n') ? '\r\n' : '\n';
+  const indent = source.match(/\n([ \t]+)"/)?.[1] ?? 2;
+  return JSON.stringify(data, null, indent).replaceAll('\n', eol) + (source.endsWith('\n') ? eol : '');
 }
 
-export function listPackTarballs(names, pkgName = 'ice-coder') {
-  const escaped = pkgName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`^${escaped}-\\d+\\.\\d+\\.\\d+.*\\.tgz$`);
-  return names.filter((name) => re.test(name));
+// Only update package roots. Dependencies can share the project's version.
+export function prepareVersionBump(pkgText, lockText) {
+  const pkg = JSON.parse(pkgText);
+  const oldVersion = pkg.version;
+  const newVersion = bumpPatch(oldVersion);
+  pkg.version = newVersion;
+  const lock = lockText == null ? null : JSON.parse(lockText);
+  if (lock) {
+    lock.version = newVersion;
+    if (lock.packages?.['']) lock.packages[''].version = newVersion;
+  }
+  return {
+    oldVersion,
+    newVersion,
+    pkg: formatJson(pkg, pkgText),
+    lock: lock ? formatJson(lock, lockText) : null,
+  };
 }
 
 function main() {
@@ -57,19 +63,15 @@ function main() {
 
   const pkgPath = path.join(root, 'package.json');
   const pkgText = fs.readFileSync(pkgPath, 'utf8');
-  const pkg = JSON.parse(pkgText);
-  const oldVersion = String(pkg.version ?? '');
-  const newVersion = bumpPatch(oldVersion);
-  fs.writeFileSync(pkgPath, patchJsonVersionField(pkgText, oldVersion, newVersion, 1), 'utf8');
-
   const lockPath = path.join(root, 'package-lock.json');
-  if (fs.existsSync(lockPath)) {
-    const lockText = fs.readFileSync(lockPath, 'utf8');
-    fs.writeFileSync(lockPath, patchJsonVersionField(lockText, oldVersion, newVersion, 2), 'utf8');
-  }
-
-  for (const name of listPackTarballs(fs.readdirSync(root), pkg.name)) {
-    fs.unlinkSync(path.join(root, name));
+  const lockText = fs.existsSync(lockPath) ? fs.readFileSync(lockPath, 'utf8') : null;
+  const { oldVersion, newVersion, pkg, lock } = prepareVersionBump(pkgText, lockText);
+  writeTextFileIfChanged(pkgPath, pkg);
+  try {
+    if (lock) writeTextFileIfChanged(lockPath, lock);
+  } catch (error) {
+    writeTextFileIfChanged(pkgPath, pkgText);
+    throw error;
   }
 
   console.log(`[bump-pack-version] ${oldVersion} -> ${newVersion}`);

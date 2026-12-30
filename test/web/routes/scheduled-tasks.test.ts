@@ -84,6 +84,17 @@ describe('scheduled tasks router', () => {
     expect(list.body.tasks).toHaveLength(1);
   });
 
+  it('persists explicit unattended approval per task and allows revocation', async () => {
+    const { body } = await call('POST', '/api/scheduled-tasks', validInput);
+    expect(body.task.autoApprove).toBe(false);
+    const url = '/api/scheduled-tasks/' + body.task.id;
+    expect((await call('PUT', url, { autoApprove: 'true' })).body.task.autoApprove).toBe(false);
+    await call('PUT', url, { autoApprove: true });
+    const reloaded = new ScheduledTaskStore(path.join(dir, 'tasks.json'), () => now);
+    expect((await reloaded.get(body.task.id))?.autoApprove).toBe(true);
+    expect((await call('PUT', url, { autoApprove: false })).body.task.autoApprove).toBe(false);
+  });
+
   it('rejects invalid input with 400 and creates nothing', async () => {
     for (const bad of [
       { ...validInput, name: ' ' },

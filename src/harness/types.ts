@@ -17,6 +17,8 @@ import type { CompletionReason, CompletionStatus } from './completion-state.js';
 export interface ContextAssemblyConfig {
   /** 系统提示词（静态部分，可缓存） */
   systemPrompt: string;
+  /** 主会话可切换角色时按本轮配置刷新前缀。默认保留调用方传入的历史提示词。 */
+  refreshPromptOnResume?: boolean;
   /** 可用工具定义 */
   tools: ToolDefinition[];
   /** 可选：固定工作语言时注入动态层；留空则不由系统指定语种 */
@@ -25,6 +27,7 @@ export interface ContextAssemblyConfig {
   environment?: Record<string, string>;
   /** 持久化记忆提示词（由 loadMemoryPrompt 生成，包含记忆指令 + MEMORY.md 内容） */
   memoryPrompt?: string;
+  memoryPolicy?: import('../agents/agent-profile.js').AgentMemoryPolicy;
   /** 额外记忆片段（向后兼容） */
   memories?: string[];
   /** 用户偏好 */
@@ -75,6 +78,12 @@ export interface LoopControlConfig {
   maxRounds: number;
   /** Token 预算上限（输入+输出总计） */
   tokenBudget?: number;
+  /** Runtime only. Subtasks inherit the ledger of the turn that launched them. */
+  sharedBudget?: import('./token-budget.js').TokenBudgetTracker;
+  /** 本轮模型的上下文窗口，包含输入与输出。 */
+  maxContextTokens?: number;
+  /** 续跑和紧急压缩的模型特定上限。 */
+  compactionCap?: number;
   /** 单轮最大输出 token */
   maxOutputTokens?: number;
   /** 超时时间（毫秒） */
@@ -137,6 +146,8 @@ export interface LoopState {
  * Harness 配置。
  */
 export interface HarnessConfig {
+  /** Request-scoped skill suggestions and explicit guides, separate from the user goal. */
+  skillContext?: string;
   /** 上下文组装配置 */
   context: ContextAssemblyConfig;
   /** 循环控制配置 */
@@ -144,9 +155,9 @@ export interface HarnessConfig {
   /** 权限规则 */
   permissions?: ToolPermissionRule[];
   /**
-   * 为 true 时跳过 confirm、破坏性操作确认、Shell 黑名单确认、工作区外写入确认，
+   * 为 true 时跳过 confirm、破坏性操作确认、工作区外写入确认，
    * 以及 Shell 协作里的文件工具确认。
-   * 显式 deny、Shell 硬拦截和 HostGuard 仍生效。
+   * 显式 deny、Shell 硬拦截、HostGuard 和已启用的进程沙箱仍生效。
    */
   skipPermissionChecks?: boolean;
   /** 上下文压缩阈值（消息数量，向后兼容） */
@@ -160,10 +171,11 @@ export interface HarnessConfig {
   /** 硬压缩后再注入的 read_file 唯一路径数上限（传入则由 Harness 交给 ContextCompactor，默认 12） */
   compactionMaxReinjectFiles?: number;
   /** confirm 权限的回调：返回 true 允许，false 拒绝 */
-  onConfirm?: (toolName: string, args: Record<string, any>) => Promise<boolean>;
-  /** Shell 黑名单或工作区外写入需要确认时的回调。skipPermissionChecks 为 true 时不会调用。 */
+  onConfirm?: (toolName: string, args: Record<string, any>, signal?: AbortSignal) => Promise<boolean>;
+  /** 破坏性 Shell 操作或工作区外写入需要确认时的回调。skipPermissionChecks 为 true 时不会调用。 */
   onShellMandatoryConfirm?: (
     request: import('./harness-permission-runtime.js').ShellMandatoryConfirmRequest,
+    signal?: AbortSignal,
   ) => Promise<boolean>;
   /** 当前 session 处于 Shell 协作模式时为 true */
   shellCollabActive?: boolean;
@@ -198,6 +210,11 @@ export interface HarnessConfig {
   workspaceLock?: { lockedRoot?: string; referenceReads: string[] };
   /** 不召回、不提取长期记忆，不写会话笔记（子 Agent）。 */
   memoryDisabled?: boolean;
+  /** Read recalled evidence without running automatic long-term extraction. */
+  memoryReadOnly?: boolean;
+  /** The user's own words, before skills and file references expand. */
+  memoryUserText?: string;
+  onMemoryNotice?: (notice: string) => void;
   /**
    * 定时任务：不跑收尾硬状态门禁（失败写入、未决操作、缺回执等）。
    * 回合按模型自己的回复结束；任务成败另由回复正文判断。
@@ -207,6 +224,7 @@ export interface HarnessConfig {
 
 /** 子 Agent 工具作用域：由 AgentSpawner 为每个子 Harness 构造。 */
 export interface AgentToolScope {
+  mailbox?: import('./agents/team-board.js').Mailbox;
   agentId: string;
   /** 返回非空时按 Harness 策略拦截该调用（不执行）。 */
   checkBeforeTool(
@@ -288,6 +306,8 @@ export interface HarnessStepEvent {
   totalTokenUsage?: TokenUsageTotals;
   /** 记忆子状态（仅 type === 'memory_event'） */
   memoryKind?: MemoryStepKind;
+  /** 恢复来源独立于本地化的展示文案。 */
+  memorySource?: 'session-notes' | 'checkpoint';
   /** 给用户看的短说明（气泡） */
   memoryDetail?: string;
 }

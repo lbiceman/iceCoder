@@ -7,6 +7,7 @@
  *   ice run "写一个用户注册 API" --json
  */
 
+import { createCliAgents } from '../utils/cli-agents.js';
 import type { BootstrapResult } from '../bootstrap.js';
 import type { ParsedArgs } from '../utils/args-parser.js';
 import { getFlagNum, hasFlag } from '../utils/args-parser.js';
@@ -17,13 +18,9 @@ import {
 } from '../utils/harness-confirm-handlers.js';
 import { Harness } from '../../harness/harness.js';
 import type { HarnessConfig } from '../../harness/types.js';
-import { loadMemoryPrompt } from '../../memory/file-memory/index.js';
-import {
-  alignPromptWithAvailableTools,
-  harnessOverlayToContextFields,
-} from '../../prompts/prompt-assembler.js';
+import { buildTurnContext } from '../../prompts/turn-context.js';
 import { loadAssembledChatPrompt, shouldDisableRuntimeTools } from '../../prompts/load-chat-prompt.js';
-import { DEFAULT_SYSTEM_PROMPT, getDefaultWorkDir } from '../paths.js';
+import { getDefaultWorkDir } from '../paths.js';
 import {
   getHarnessMaxRoundsFromEnv,
   getHarnessTimeoutMsFromEnv,
@@ -40,8 +37,6 @@ import {
   selectToolsForOffering,
   recordCliDeferredToolCall,
   getCliDeferredToolCalls,
-  buildAvailableDocToolsContext,
-  DEFERRED_TOOLS,
   lazyToolOfferingLogEnabled,
 } from '../../tools/tool-offering-selector.js';
 
@@ -65,7 +60,7 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
   if (!jsonOutput) spinner.start();
 
   try {
-    let toolDefs = shouldDisableRuntimeTools() ? [] : ctx.toolRegistry.getDefinitions();
+    const toolsDisabled = shouldDisableRuntimeTools();
     const skipPermissionChecks = await readSkipPermissionChecksFromMainConfig(ctx.paths.configPath);
     const verificationExemptDirs = await readVerificationExemptDirsFromMainConfig(ctx.paths.configPath);
 
@@ -80,15 +75,13 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
       llmAdapter: ctx.llmAdapter,
       mcpManager: ctx.mcpManager,
     });
-    toolDefs = shouldDisableRuntimeTools() ? [] : wsCtx.toolDefs;
+    let toolDefs = toolsDisabled ? [] : wsCtx.toolDefs;
     toolDefs = await applyUseWindowsToolOffering(toolDefs, ctx.paths.configPath);
     const assembled = await loadAssembledChatPrompt({
       logPrefix: '[run]',
       workspaceRoot: wsCtx.effectiveWorkspaceRoot,
-      systemPromptPath: ctx.paths.systemPromptPath,
-      defaultSystemPrompt: DEFAULT_SYSTEM_PROMPT,
     });
-    const promptToolNames = toolDefs.map((tool) => tool.name);
+    const agentSpawner = await createCliAgents(ctx, toolDefs.length > 0);
     // Lazy Tool Offering（CLI）：按信号裁剪文档工具；CLI 暂无上传/引用/多模态
     const offeringResult = selectToolsForOffering(toolDefs, {
       userMessage: task,
@@ -99,40 +92,27 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
       hasInlineVisionImages: false,
     });
     toolDefs = offeringResult.tools;
-    const effectiveAssembled = alignPromptWithAvailableTools(
-      assembled,
-      promptToolNames,
-    );
     if (lazyToolOfferingLogEnabled() && offeringResult.reasons.length > 0) {
       console.log(`[lazy-tools] run reasons=${offeringResult.reasons.join(',')}`);
     }
-    // Prompt 与 tools 对齐：已激活文档工具注入 systemContext（工具禁用时不注入）
-    const docToolsContext = shouldDisableRuntimeTools()
-      ? {}
-      : buildAvailableDocToolsContext(
-          [...offeringResult.activated].filter((n) => DEFERRED_TOOLS.has(n)),
-        );
-    const mcpRuntimeContext = buildMcpRuntimeContext(
-      ctx.mcpManager,
-      toolDefs.map((t) => t.name),
-    );
-    const mergedSystemContext = { ...docToolsContext, ...mcpRuntimeContext };
 
+    const modelLimits = ctx.llmAdapter.getTurnModel?.();
     const harnessConfig: HarnessConfig = {
-      context: {
-        systemPrompt: effectiveAssembled.systemPrompt,
-        tools: toolDefs,
-        memoryPrompt: await loadMemoryPrompt(
-          { memoryDir: memoryFilesDir },
-          { readOnly: shouldDisableRuntimeTools() },
-        ) ?? undefined,
-        ...harnessOverlayToContextFields(effectiveAssembled),
-        ...(Object.keys(mergedSystemContext).length > 0 ? { systemContext: mergedSystemContext } : {}),
-      },
+      agentSpawner,
+      memoryDisabled: process.env.ICE_EVAL_MODE === '1',
+      memoryReadOnly: toolsDisabled,
+      context: await buildTurnContext({
+        modelLimits, assembled, tools: toolDefs, toolsDisabled, subAgents: !!agentSpawner,
+        workspaceRoot: wsCtx.effectiveWorkspaceRoot, memoryDir: memoryFilesDir,
+        mcpRuntimeContext: toolsDisabled ? {} : buildMcpRuntimeContext(ctx.mcpManager, toolDefs),
+      }),
       loop: {
         maxRounds,
         timeout: getHarnessTimeoutMsFromEnv(),
         tokenBudget: getHarnessTokenBudget(),
+        maxContextTokens: modelLimits?.maxContextTokens,
+        maxOutputTokens: modelLimits?.maxOutputTokens,
+        compactionCap: modelLimits?.compactionCap,
       },
       permissions: [],
       skipPermissionChecks,
@@ -142,6 +122,7 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
       memoryDir: memoryFilesDir,
       sessionDir: ctx.paths.sessionsDir,
       sessionId: 'default',
+      skillContext: wsCtx.skillContext,
       workspaceRoot: wsCtx.effectiveWorkspaceRoot,
       verificationExemptDirs,
       onConfirm: createCliOnConfirm(!jsonOutput ? spinner : undefined),
@@ -193,6 +174,7 @@ export async function runRun(ctx: BootstrapResult, args: ParsedArgs): Promise<vo
       console.log(`${c.dim}[${state.totalToolCalls} 次工具调用 | ${state.currentRound} 轮 | ↑${state.totalInputTokens} ↓${state.totalOutputTokens} tokens]${c.reset}`);
     }
 
+    await harness.drainMemory(5000);
     process.exit(0);
   } catch (err) {
     spinner.stop();

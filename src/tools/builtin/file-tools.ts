@@ -3,9 +3,11 @@
  * 提供文件读取、写入、追加、删除、列目录等操作。
  */
 
+import { readVersion } from '../../harness/file-read-freshness.js';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { RegisteredTool } from '../types.js';
+import { fileSandboxError } from '../sandbox/policy.js';
 import { getEditHistory } from './undo-edit-tool.js';
 import {
   getReadFileMaxTokens,
@@ -32,13 +34,15 @@ import {
   resolveMemoryRootForPath,
   assertAgentMemoryWriteAllowed,
   canonicalizeMemoryToolPath,
-  resolveMemoryWritePath,
+  resolveMemoryWritePath as memoryWritePath,
   formatMemoryWritePathNote,
   removeStaleMemoryFileIfMoved,
-  resolveExistingMemoryToolPath,
+  resolveExistingMemoryToolPath as existingMemoryPath,
   isMemoryToolPath,
 } from '../../memory/file-memory/memory-write-pipeline.js';
 import { gateMemoryToolRead, isHiddenMemoryToolPath, SESSION_PROGRESS_TOOL_SKIP_MESSAGE } from '../../memory/file-memory/memory-tool-access.js';
+
+class FileSandboxFailure extends Error {}
 
 async function applyMemoryWriteGuard(
   filePath: string,
@@ -85,7 +89,20 @@ function resolveToolFilePath(filePath: string, workDir: string): string {
  * @param workDir - 默认工作目录；相对路径基于此解析，绝对路径直接使用
  */
 export function createFileTools(workDir: string, sessionId = 'default'): RegisteredTool[] {
-  return [
+  // Memory may redirect a path after reading metadata or classifying new text.
+  // Validate the final destination as well as the user's original path.
+  function checkResolved(filePath: string): string {
+    const error = fileSandboxError(workDir, filePath);
+    if (error) throw new FileSandboxFailure(error);
+    return filePath;
+  }
+  function resolveMemoryWritePath(...args: Parameters<typeof memoryWritePath>) {
+    return checkResolved(memoryWritePath(...args));
+  }
+  async function resolveExistingMemoryToolPath(...args: Parameters<typeof existingMemoryPath>) {
+    return checkResolved(await existingMemoryPath(...args));
+  }
+  const tools: RegisteredTool[] = [
     // ---- 读取文件 ----
     {
       definition: {
@@ -130,6 +147,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
           }
         }
         const encoding = (args.encoding || 'utf-8') as BufferEncoding;
+        const version = await readVersion(resolvedPath);
         const content = await fs.readFile(resolvedPath, encoding);
         const capTokens = getReadFileMaxTokens();
         const allLines = content.split('\n');
@@ -162,7 +180,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
             };
           }
           markFileRead(workDir, rawPath, sessionId);
-          return { success: true, output: page.output, readRange: page.range };
+          return { success: true, output: page.output, readRange: { ...page.range, readVersion: version } };
         }
 
         if (estimateStringTokens(content) <= capTokens) {
@@ -172,6 +190,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
             output: content,
             readRange: {
               path: rawPath,
+              readVersion: version,
               startLine: 1,
               endLine: totalLines,
               requestedEnd: totalLines,
@@ -185,7 +204,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
 
         const page = formatReadFileCappedPage(rawPath, allLines, 1, totalLines, capTokens);
         markFileRead(workDir, rawPath, sessionId);
-        return { success: true, output: page.output, readRange: page.range };
+        return { success: true, output: page.output, readRange: { ...page.range, readVersion: version } };
       },
     },
 
@@ -328,7 +347,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
       definition: {
         name: 'edit_file',
         // 查找替换。search 必须精确匹配现有内容。多处修改用 batch_edit_file。大段修改用 patch_file。
-        description: 'Find and replace in existing file. search matches exactly or with fuzzy whitespace/line trim. Keep search short and unique. Pass path, search, replace as top-level fields (alias: filePath). For multiple changes use batch_edit_file. For large/multi-hunk changes prefer patch_file. For new files use write_file.',
+        description: 'Find and replace in an existing file after read_file in the current turn. search matches exactly or with fuzzy whitespace/line trim. Keep search short and unique. Pass path, search, replace as top-level fields (alias: filePath). For multiple changes use batch_edit_file. For large/multi-hunk changes prefer patch_file. For new files use write_file.',
         parameters: {
           type: 'object',
           properties: {
@@ -521,7 +540,7 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
             }
             await fs.mkdir(path.dirname(destPath), { recursive: true });
             if (srcStat.isDirectory()) {
-              await copyDir(filePath, destPath);
+              await copyDir(filePath, destPath, workDir);
               return { success: true, output: `Copied directory: ${args.path} → ${target}` };
             }
             await fs.copyFile(filePath, destPath);
@@ -585,19 +604,37 @@ export function createFileTools(workDir: string, sessionId = 'default'): Registe
       },
     },
   ];
+  return tools.map(tool=>({
+    ...tool,
+    handler: async (args,output,signal) => {
+      const paths = [args.path || args.filePath, args.target]
+        .filter((value):value is string=>typeof value==='string' && !!value)
+        .flatMap(value=>[value,resolveToolFilePath(value,workDir)]);
+      const error = fileSandboxError(workDir,...paths);
+      if (error) return {success:false,output:'',error};
+      try {
+        return await tool.handler(args, output, signal);
+      } catch (err) {
+        if (err instanceof FileSandboxFailure) return { success: false, output: '', error: err.message };
+        throw err;
+      }
+    },
+  }));
 }
 
 /**
  * 递归复制目录。
  */
-async function copyDir(src: string, dest: string): Promise<void> {
+async function copyDir(src: string, dest: string, workDir: string): Promise<void> {
   await fs.mkdir(dest, { recursive: true });
   const entries = await fs.readdir(src, { withFileTypes: true });
   for (const entry of entries) {
     const srcPath = path.join(src, entry.name);
     const destPath = path.join(dest, entry.name);
+    const error = fileSandboxError(workDir,srcPath,destPath);
+    if (error) throw new FileSandboxFailure(error);
     if (entry.isDirectory()) {
-      await copyDir(srcPath, destPath);
+      await copyDir(srcPath, destPath, workDir);
     } else {
       await fs.copyFile(srcPath, destPath);
     }

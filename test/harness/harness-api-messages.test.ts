@@ -9,9 +9,120 @@ import {
   truncateOldSubAgentResult,
 } from '../../src/harness/harness-message-budget.js';
 import type { UnifiedMessage } from '../../src/llm/types.js';
+import { formatReadFileCappedPage, formatReadFileRange } from '../../src/tools/read-file-page.js';
+import { shapeToolResult } from '../../src/harness/tool-result-budget.js';
 
 const KEEP_RECENT = 6;
 const OLD_BUDGET = 3000;
+
+it('keeps request-only context fixed while tools and volatile status advance', () => {
+  const messages: UnifiedMessage[] = [
+    {role:'system',content:'rules'}, {role:'user',content:'past'}, {role:'assistant',content:'done'},
+    {role:'user',content:[{type:'text',text:'now'}]},
+  ];
+  const first = buildMessagesForLlm(messages,{sessionContext:'workspace',turnContext:'skill',blocks:['status A']});
+  messages.push({role:'assistant',content:'',toolCalls:[{id:'f', name:'read_file', arguments:{path:'x'}}]},
+    {role:'tool',toolCallId:'f',content:'result'});
+  const next = buildMessagesForLlm(messages,{sessionContext:'workspace',turnContext:'skill',blocks:['status B']});
+  expect(next.slice(0,first.length - 1)).toEqual(first.slice(0,-1));
+  expect(next[3].content).toBe('skill');
+  expect(next.at(-1)?.content).toBe('status B');
+  expect(next[5].toolCalls?.[0].id).toBe(next[6].toolCallId);
+  expect(JSON.stringify(buildMessagesForLlm(messages))).not.toMatch(/workspace|skill|status/);
+});
+
+it.each(['read_skill','search_skills','glob','grep'])('folds repeated %s results only for matching local calls',name=>{
+  const content = '说明文档'.repeat(200);
+  const call = (id:string, args:Record<string,unknown>, toolName=name):UnifiedMessage[]=>[
+    {role:'assistant',content:'',toolCalls:[{id,name:toolName,arguments:args}]},
+    {role:'tool',toolCallId:id,content,toolResultMeta:{toolName,success:true,strategy:'full',
+      originalChars:content.length,injectedChars:content.length,originalTokens:800,injectedTokens:800}},
+  ];
+  const history = [...call('a',{query:'one'}),...call('b',{query:'one'})];
+  expect(buildMessagesForLlm(history)[3].content).toContain('Same successful result');
+  expect(history[3].content).toBe(content);
+  expect(buildMessagesForLlm(history.slice(2))[1].content).toBe(content);
+  expect(buildMessagesForLlm([...history,...call('c',{query:'two'})]).at(-1)?.content).toBe(content);
+  for (const tool of ['run_command','write_file','search_mcp_tools','mcp_remote_status']) {
+    expect(buildMessagesForLlm([...call('a',{},tool),...call('b',{},tool)])[3].content).toBe(content);
+  }
+});
+
+it('references identical reads only when their complete original is still in this request', () => {
+  const text = 'original content '.repeat(100);
+  function read(id:string, content=text, path='a.ts'):UnifiedMessage[] {
+    return [{role:'assistant',content:'',toolCalls:[{id,name:'read_file',arguments:{path}}]},
+      {role:'tool',toolCallId:id,content,toolResultMeta:{
+        toolName:'read_file',success:true,strategy:'full',path,readVersion:'v1',
+        lines:{start:1,end:2,total:2},originalChars:content.length,injectedChars:content.length,
+        originalTokens:420,injectedTokens:420,
+      }}];
+  }
+  const history = [...read('one'),...read('two')];
+  const wire = buildMessagesForLlm(history);
+  expect(wire[1].content).toBe(text);
+  expect(wire[3].content).toContain('Re-read succeeded');
+  expect(wire[3].toolCallId).toBe('two');
+  expect(history[3].content).toBe(text);
+  expect(buildMessagesForLlm(history.slice(2))[1].content).toBe(text);
+  const changed = text.replace('original','modified');
+  for (const more of [read('other',text,'b.ts'),read('changed',changed),
+    [{role:'user' as const,content:'check again'},...read('new')]]) {
+    expect(buildMessagesForLlm([...history,...more]).at(-1)?.content).toBe(more.at(-1)?.content);
+  }
+  const meta = history[1].toolResultMeta!;
+  meta.success = false;
+  expect(buildMessagesForLlm(history)[3].content).toBe(text);
+  meta.success = true;
+  meta.strategy = 'page';
+  expect(buildMessagesForLlm(history)[3].content).toBe(text);
+});
+
+describe('visible file ranges in the request', () => {
+  const path = 'src/examples.ts';
+  const lines = Array.from({ length: 140 }, (_, i) => 'row ' + i + ' 内容 '.repeat(15));
+  const range = (start: number, end: number) => formatReadFileRange(path, lines, start, end);
+  function read(id: string, page: ReturnType<typeof range>, version = 'v1'): UnifiedMessage[] {
+    const { view, meta } = shapeToolResult({toolName:'read_file', output:page.output,
+      readRange:{...page.range, readVersion:version}, budget:{cls:'file_read', source:'tier', capTokens:12000}});
+    return [{role:'assistant', content:'', toolCalls:[{id,name:'read_file',arguments:{path}}]},
+      {role:'tool',toolCallId:id,content:view,toolResultMeta:{...meta,success:true}}];
+  }
+  it('references only a fully covered, identical excerpt, retaining its header and canonical body', () => {
+    const excerpt = range(8, 25);
+    for (const first of [range(4,40), {output:lines.join('\n'), range:{
+      ...range(1,lines.length).range, numbered:false, headerLines:0,
+    }}]) {
+      const history = [...read('a',first),...read('b',excerpt)];
+      const wire = buildMessagesForLlm(history);
+      expect(wire[3].content).toContain('lines 8-25');
+      expect(wire[3].content).toContain('Re-read succeeded');
+      expect(wire[3].toolCallId).toBe('b');
+      expect(history[3].content).toBe(excerpt.output);
+      expect(buildMessagesForLlm(history.slice(2))[1].content).toBe(excerpt.output);
+    }
+  });
+  it('preserves the continuation instruction when a capped page is repeated', () => {
+    const page = formatReadFileCappedPage(path,lines,1,lines.length,1000);
+    const wire = buildMessagesForLlm([...read('a',page),...read('b',page)]);
+    expect(wire[1].content).toBe(page.output);
+    expect(wire[3].content).toContain('Re-read succeeded');
+    expect(wire[3].content).toContain('Next: read_file offset=' + (page.range.endLine + 1));
+    expect(String(wire[3].content).length).toBeLessThan(page.output.length);
+  });
+  it('keeps the body on partial overlap, edits, a new version, a new request or a sealed source', () => {
+    const excerpt = range(8,25);
+    const sealed = read('sealed', range(1,40));
+    sealed[1].apiSealedContent = 'omitted';
+    sealed[1].apiSealedBy = 'pressureClear';
+    for (const first of [
+      read('partial',range(9,40)),
+      read('changed',formatReadFileRange(path, lines.map((l,i) => i === 16 ? l.replace('16','xx') : l),1,40)),
+      read('older',range(1,40),'v0'),
+      [...read('old',range(1,40)),{role:'user' as const,content:'Inspect it again'}], sealed,
+    ]) expect(buildMessagesForLlm([...first,...read('b',excerpt)]).at(-1)?.content).toBe(excerpt.output);
+  });
+});
 
 function makeAssistantToolRound(i: number, contentLen: number): UnifiedMessage[] {
   const tcId = `tc-${i}`;
@@ -220,6 +331,25 @@ describe('truncateOldSubAgentResult', () => {
 });
 
 describe('sealSubAgentResultsForApi', () => {
+  it('keeps current worker receipts and risks, guarding unrelated output and failures', () => {
+    const messages: UnifiedMessage[] = [];
+    for (let i = 0; i < 12; i++) {
+      const id = String(i || 1); // Call IDs can be reused in a later exchange.
+      messages.push({role:'assistant',content:'',toolCalls:[{id,name:i===0?'read_file':'task',arguments:{}}]},
+        {role:'tool',toolCallId:id,content:'[Agent Result] agent=general id=' + id + ' status=' +
+          (i===1?'failed':'completed') + '\ncommands: check → exit 0\n--- report ---\n' +
+          'summary ' + 'x'.repeat(4000) + 'remaining risk'});
+    }
+    sealSubAgentResultsForApi(messages);
+    expect(messages[1].apiSealedContent).toBeUndefined();
+    expect(messages[3].apiSealedContent).toBeUndefined();
+    expect(messages[5].apiSealedContent).toContain('commands: check → exit 0');
+    expect(messages[5].apiSealedContent).toContain('remaining risk');
+    expect(messages[5].apiSealedContent!.length).toBeLessThan(1000);
+    expect(messages[5].content!.length).toBeGreaterThan(4000);
+    expect(messages.at(-1)?.apiSealedContent).toBeUndefined();
+  });
+
   it('writes apiSealedContent without changing content', () => {
     const body = `agent\nsummary:\n${'s'.repeat(500)}`;
     const msgs: UnifiedMessage[] = Array.from({ length: 8 }, (_, i) => ({

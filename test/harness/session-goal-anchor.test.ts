@@ -122,12 +122,19 @@ describe('isFreshQueryMessage / sticky-state isolation on topic switch', () => {
     });
 
     const newMsg = '使用 git diff 分析刚才的变动';
-    syncHydratedTaskState(newMsg, [], taskState, repoContext, editGoal);
+    taskState.recordCommandWorkspaceMutation(['packages/lib/package.json']);
+    repoContext.applySnapshot({...repoContext.snapshot(), filesChanged:['src/old.ts'], recentDiagnostics:['old failure']});
+    expect(syncHydratedTaskState(newMsg, [], taskState, repoContext, editGoal)).toBe(newMsg);
 
     const snap = taskState.snapshot();
     expect(snap.goal).toBe(newMsg);
     expect(snap.intent === 'question' || snap.intent === 'inspect').toBe(true);
     expect(snap.filesChanged).toEqual([]);
+    expect(snap.workspaceMutationVersion).toBe(0);
+    expect(snap.fileDeliverableWriteVersions).toBeUndefined();
+    expect(repoContext.hasContent()).toBe(false);
+    syncHydratedTaskState('继续', [], taskState, repoContext, newMsg);
+    expect(taskState.verificationTargets()).toEqual([]);
   });
 
   it('syncHydratedTaskState 不因 read-before-edit 软错误强制 verification failed', () => {

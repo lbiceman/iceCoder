@@ -4,6 +4,7 @@ import { hasExecutableSideSignal } from './task-state.js';
 /** 从 user 消息 content 提取纯文本（含多模态消息中的 text 块）。 */
 export function extractUserMessageText(content: string | ContentBlock[]): string {
   if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
   return content
     .filter((b) => b.type === 'text' && b.text)
     .map((b) => b.text!)
@@ -57,9 +58,11 @@ const SYSTEM_INJECTED_USER_PREFIXES = [
   '<system-reminder>',
   '<session-notes>',
   '<context-summary>',
+  '<continuation-guide>',
   '<compact_boundary',
   '<recent-dialogue-focus',
   '<runtime-recovery-context>',
+  '<runtime-recovery-context ',
   '<recent-file-contents>',
   '<resume-checkpoint>',
   '[Background Task Status]',
@@ -109,13 +112,26 @@ export function splitDynamicContextUserMessage(
   };
 }
 
+/** State blocks are generated with budget attributes, older checkpoints omit them. */
+export function isRuntimeRecoveryMessage(msg: UnifiedMessage): boolean {
+  return msg.role === 'user' && typeof msg.content === 'string'
+    && /^<runtime-recovery-context(?:\s[^>]*)?>/.test(msg.content);
+}
+
+/** First-turn requests may share a message with dynamic context. */
+export function userRequestText(msg: UnifiedMessage): string {
+  if (msg.role !== 'user') return '';
+  const text = extractUserMessageText(msg.content);
+  const explicit = splitDynamicContextUserMessage(text);
+  if (explicit) return explicit.userText;
+  return isSystemInjectedUserContent(text) ? '' : text;
+}
+
 /** 统计真实用户消息条数（不含 system 注入块）。 */
 export function countRealUserMessages(messages: UnifiedMessage[]): number {
   let count = 0;
   for (const msg of messages) {
-    if (msg.role !== 'user' || typeof msg.content !== 'string') continue;
-    if (isSystemInjectedUserContent(msg.content)) continue;
-    count++;
+    if (userRequestText(msg).trim()) count++;
   }
   return count;
 }
@@ -129,9 +145,8 @@ export function getLatestUserTextForTaskSwitch(messages: UnifiedMessage[], fallb
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role !== 'user' || isAlsoNoteMessage(msg)) continue;
-    const text = extractUserMessageText(msg.content);
+    const text = userRequestText(msg);
     if (!text.trim()) continue;
-    if (isSystemInjectedUserContent(text)) continue;
     return text;
   }
   return fallback;
@@ -142,9 +157,8 @@ export function getLatestRealUserText(messages: UnifiedMessage[], fallback = '')
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role !== 'user') continue;
-    const text = extractUserMessageText(msg.content);
+    const text = userRequestText(msg);
     if (!text.trim()) continue;
-    if (isSystemInjectedUserContent(text)) continue;
     return text;
   }
   return fallback;
@@ -156,9 +170,8 @@ export function getPreviousRealUserText(messages: UnifiedMessage[], latest: stri
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role !== 'user') continue;
-    const text = extractUserMessageText(msg.content);
+    const text = userRequestText(msg);
     if (!text.trim()) continue;
-    if (isSystemInjectedUserContent(text)) continue;
     if (!skippedLatest && text === latest) {
       skippedLatest = true;
       continue;
@@ -182,9 +195,8 @@ export function hasAssistantToolCallAfterLatestRealUser(messages: UnifiedMessage
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (msg.role !== 'user') continue;
-    const text = extractUserMessageText(msg.content);
+    const text = userRequestText(msg);
     if (!text.trim()) continue;
-    if (isSystemInjectedUserContent(text)) continue;
     latestRealUserIndex = i;
     break;
   }

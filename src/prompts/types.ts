@@ -52,7 +52,7 @@ export interface PromptAssemblyConfig {
 }
 
 /**
- * 运行环境 — 经 `harnessOverlay.environment` 注入首轮 `<system-context>`，不写入静态 system。
+ * 运行环境 — 经 `harnessOverlay.environment` 注入本轮 `<system-context>`，不写入静态 system。
  */
 export interface EnvironmentInfo {
   /** 工作目录 */
@@ -89,7 +89,7 @@ export interface SystemContext {
 }
 
 /**
- * 不拼入静态 system、而交给 Harness 动态上下文的切片（首轮 &lt;system-context&gt;），
+ * 不拼入静态 system、而交给 Harness 动态上下文的切片（本轮 &lt;system-context&gt;），
  * 避免日期/语言导致前缀缓存失效，并与 Execution 段落职责分离。
  */
 export interface HarnessPromptOverlay {

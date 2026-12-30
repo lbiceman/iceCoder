@@ -10,13 +10,7 @@ import {
   asksAboutRememberedContext,
   resolveRecallInjectMode,
 } from '../../src/harness/harness-round-prep.js';
-import {
-  enqueueOutboundMessage,
-  flushOutboundMessages,
-  planSocketSend,
-  shouldResetProcessingOnSocketClose,
-  WS_OUTBOUND_QUEUE_LIMIT,
-} from '../../src/web/ws-outbound-queue.js';
+import { ChatOutbox } from '../../src/public/js/chat-outbox';
 
 describe('eval: recall yield and reconnect queue', () => {
   it('keeps keyword recall after tools unless the user changes topic or asks what was remembered', () => {
@@ -57,24 +51,35 @@ describe('eval: recall yield and reconnect queue', () => {
     expect(Date.now() - started).toBeLessThan(500);
   });
 
-  it('queues unsent chat messages in order and keeps the processing flag across a dropped socket', () => {
-    expect(planSocketSend(true, 'message')).toBe('send');
-    expect(planSocketSend(false, 'message')).toBe('queue');
-    expect(planSocketSend(false, 'stop')).toBe('drop');
-    expect(shouldResetProcessingOnSocketClose()).toBe(false);
+  it('preserves ordering on reconnect and never evicts an older pending input', () => {
+    const queue = new ChatOutbox(2);
+    const add = (content:string) => queue.enqueue('s',{ type:'message', content });
+    expect([add('a'),add('b'),add('c')]).toEqual([true,true,false]);
+    expect(queue.next()).toBeUndefined();
+    queue.subscribe('s','one');
+    const first = queue.next()!;
+    expect(first.content).toBe('a');
+    queue.disconnect();
+    queue.subscribe('s','one');
+    expect(queue.next()).toEqual(first);
+    queue.acknowledge({...first,state:'accepted'});
+    expect(queue.next()?.content).toBe('b');
+  });
 
-    let queue = enqueueOutboundMessage([], { type: 'message', messageId: 'a', content: 'one' });
-    queue = enqueueOutboundMessage(queue, { type: 'message', messageId: 'b', content: 'two' });
-    const flushed = flushOutboundMessages(queue);
-    expect(flushed.rest).toEqual([]);
-    expect(flushed.pending.map((item) => item.messageId)).toEqual(['a', 'b']);
-
-    let capped: Array<{ messageId: string }> = [];
-    for (let i = 0; i < WS_OUTBOUND_QUEUE_LIMIT + 3; i++) {
-      capped = enqueueOutboundMessage(capped, { messageId: String(i) });
-    }
-    expect(capped).toHaveLength(WS_OUTBOUND_QUEUE_LIMIT);
-    expect(capped[0]?.messageId).toBe('3');
-    expect(capped.at(-1)?.messageId).toBe(String(WS_OUTBOUND_QUEUE_LIMIT + 2));
+  it('stops retries and allows manual recovery without pausing unrelated sessions', () => {
+    const queue = new ChatOutbox();
+    for (const session of ['a','a','b']) queue.enqueue(session,{type:'message',content:session});
+    queue.subscribe('a','one');
+    const sent = queue.next()!;
+    queue.pause('a');
+    expect(queue.retry(sent.deliveryId)).toBe(false);
+    queue.disconnect();
+    queue.subscribe('a','one');
+    expect(queue.next()).toBeUndefined();
+    queue.acknowledge({...sent,state:'accepted'});
+    expect(queue.next()).toBeUndefined();
+    expect(queue.takeUncertain('a')?.content).toBe('a');
+    queue.subscribe('b','one');
+    expect(queue.next()?.content).toBe('b');
   });
 });

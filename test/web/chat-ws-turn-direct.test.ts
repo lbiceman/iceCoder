@@ -4,6 +4,17 @@ import { handleChatMessage, toSessionToolTrace } from '../../src/web/chat-ws-tur
 import { subscribeWsToSession, clearBroadcastState } from '../../src/web/chat-ws-broadcast.js';
 import { clearRunningTurn } from '../../src/web/chat-ws-running-turn.js';
 import { getFileBrowserState } from '../../src/web/chat-ws-runtime.js';
+import { resolveActiveAgentForTurn } from '../../src/web/chat-ws-agent.js';
+import { tryDirectFileBrowserTurn } from '../../src/web/file-browser-direct.js';
+import { resolveSessionHarnessToolContext } from '../../src/session/session-tool-policy.js';
+
+vi.mock('../../src/web/chat-ws-agent.js', () => ({
+  resolveActiveAgentForTurn: vi.fn(async () => null),
+}));
+
+vi.mock('../../src/session/session-tool-policy.js', () => ({
+  resolveSessionHarnessToolContext: vi.fn(),
+}));
 
 vi.mock('../../src/web/chat-ws-bg-tasks.js', () => ({
   rebindBgTaskPusher: vi.fn(async () => {}),
@@ -97,6 +108,7 @@ function fakeWs() {
 const SID = `turn-direct-${Date.now()}`;
 
 afterEach(() => {
+  vi.clearAllMocks();
   clearBroadcastState();
   clearRunningTurn(SID);
   const fbs = getFileBrowserState(SID);
@@ -105,6 +117,25 @@ afterEach(() => {
 });
 
 describe('chat-ws-turn file-browser 旁路', () => {
+  it('自定义角色不经目录浏览快捷路径，先进入会话工具策略', async () => {
+    vi.mocked(resolveActiveAgentForTurn).mockResolvedValueOnce({
+      id: 'writer', name: '编辑', prompt: '润色文章', tools: [],
+      description: '', createdAt: '', updatedAt: '',
+    });
+    const reachedPolicy = new Error('已进入会话工具策略');
+    vi.mocked(resolveSessionHarnessToolContext).mockRejectedValueOnce(reachedPolicy);
+    await expect(handleChatMessage({
+      ws: fakeWs(),
+      message: '~open',
+      runSessionId: SID,
+      orchestrator: { getLLMAdapter: () => ({}), getFileParser: () => ({}) } as never,
+      toolRegistry: { getDefinitions: () => [] } as never,
+      toolExecutor: {} as never,
+    })).rejects.toBe(reachedPolicy);
+    expect(tryDirectFileBrowserTurn).not.toHaveBeenCalled();
+    expect(getFileBrowserState(SID).active).toBe(false);
+  });
+
   it('deterministic 目录列举不构造 Harness，并推送 stream_end/response', async () => {
     const ws = fakeWs();
     subscribeWsToSession(ws, SID);

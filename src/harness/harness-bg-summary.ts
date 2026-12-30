@@ -28,6 +28,7 @@ export interface BgStatusMessage {
   taskIds: string[];
   /** 摘要中包含的 running task 数量 */
   taskCount: number;
+  acknowledge(): void;
 }
 
 export interface ComposeBgStatusOptions {
@@ -59,10 +60,15 @@ export function composeBgStatusUserMessage(
   const content = mgr.formatRunningSummaryBlock({ intervalMs, maxChars });
   if (!content) return null;
 
+  const shown = summaries.filter(s => content.includes('\n- ' + s.taskId + ' ('));
   return {
     content,
-    taskIds: summaries.map((s) => s.taskId),
-    taskCount: summaries.length,
+    taskIds: shown.map(s => s.taskId),
+    taskCount: shown.length,
+    acknowledge() {
+      // Elapsed time and output can advance during inference. A terminal transition must be delivered separately.
+      mgr.markSummaryEmitted(shown.filter(s => mgr.getStatus(s.taskId)?.status === s.status).map(s => s.taskId));
+    },
   };
 }
 
@@ -94,6 +100,6 @@ export function takeBgStatusForInjection(
 ): string | null {
   const msg = composeBgStatusUserMessage(sessionId, workDir, options);
   if (!msg) return null;
-  markBgSummaryEmitted(sessionId, workDir, msg.taskIds, options.manager);
+  msg.acknowledge();
   return msg.content;
 }

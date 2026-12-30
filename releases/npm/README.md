@@ -4,7 +4,7 @@
 |------|------|
 | [ice-coder.tgz](./ice-coder.tgz) | `npm pack` 产物，固定文件名；需本机 Node.js 22+ |
 
-构建产物位于仓库根 `ice-coder-<version>.tgz`；执行根目录 `npm run build` 会自动复制到本目录。安装：
+在仓库根执行 `npm run release` 会生成 `ice-coder-<version>.tgz` 并复制到本目录。使用以下命令安装。
 
 ```bash
 npm install -g ./ice-coder.tgz

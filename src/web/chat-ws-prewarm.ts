@@ -5,7 +5,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { AssembledPrompt } from '../prompts/types.js';
-import { loadAssembledChatPrompt } from '../prompts/load-chat-prompt.js';
+import { chatPromptPath, loadAssembledChatPrompt } from '../prompts/load-chat-prompt.js';
 import { projectInstructionsFingerprint } from '../prompts/project-instructions.js';
 import { userRulesFingerprint } from '../prompts/user-rules-store.js';
 import { getDefaultWorkDir } from '../cli/paths.js';
@@ -27,18 +27,17 @@ async function fileFingerprint(filePath: string): Promise<string> {
  * 普通会话中指纹不变，静态 system 保持字节稳定，避免损害 provider 前缀缓存。
  */
 async function resolvePromptInputFingerprint(workspaceRoot: string): Promise<string> {
-  const customPath = process.env.ICE_SYSTEM_PROMPT_PATH
-    ? path.resolve(process.env.ICE_SYSTEM_PROMPT_PATH)
-    : '';
+  const customPath = chatPromptPath();
   const [instructions, custom, userRules] = await Promise.all([
     projectInstructionsFingerprint(workspaceRoot),
-    customPath ? fileFingerprint(customPath) : Promise.resolve('none'),
+    fileFingerprint(customPath),
     userRulesFingerprint(),
   ]);
   return [
     new Date().toISOString().slice(0, 10),
     process.env.ICE_EVAL_MODE ?? '',
     process.env.ICE_DISABLE_TOOLS ?? '',
+    process.env.ICE_SYSTEM_PROMPT_PATH ? 'explicit' : 'default',
     path.resolve(workspaceRoot),
     instructions,
     customPath,

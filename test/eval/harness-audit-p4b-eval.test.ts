@@ -73,7 +73,8 @@ function stubMemoryPersist(harness: Harness): void {
 }
 
 const EDIT_GOAL = '修改 src/app.ts 的标题';
-const V3_HYDRATE = '已从 V3 checkpoint 恢复执行与完成状态';
+const fromCheckpoint = (event: HarnessStepEvent) => event.type === 'memory_event'
+  && event.memoryKind === 'session_hydrate' && event.memorySource === 'checkpoint';
 
 describe('eval: harness audit P4 #85', () => {
   let workDir: string;
@@ -137,7 +138,7 @@ describe('eval: harness audit P4 #85', () => {
 
     const continued = await followUp(continueDir, '继续');
     const fresh = await followUp(freshDir, '为什么我今天这么困');
-    expect(continued.some(event => event.type === 'memory_event' && event.memoryDetail === V3_HYDRATE)).toBe(true);
-    expect(fresh.some(event => event.type === 'memory_event' && event.memoryDetail === V3_HYDRATE)).toBe(false);
+    expect(continued.filter(fromCheckpoint)).toHaveLength(1);
+    expect(fresh.filter(fromCheckpoint)).toHaveLength(0);
   });
 });

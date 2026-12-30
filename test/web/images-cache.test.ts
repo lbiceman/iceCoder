@@ -95,4 +95,17 @@ describe('images-cache', () => {
       { type: 'image', imageUrl: dataUrl },
     ]);
   });
+
+  it('工具受限时不推荐未提供的附件工具', () => {
+    const options = {
+      userText: '查看附件', filePaths: ['report.pdf'], imageAbsolutePaths: ['photo.png'],
+      imageDataUrls: [], supportsVision: false,
+    };
+    const chat = buildUserMessageWithImages({ ...options, allowedTools: [] });
+    expect(chat.harnessUserMessage).not.toMatch(/parse_document|read_file|open_file|image_read/);
+    expect(chat.harnessUserMessage).toContain('无法读取图片');
+    const reader = buildUserMessageWithImages({ ...options, allowedTools: ['read_file'] });
+    expect(reader.harnessUserMessage).toContain('read_file');
+    expect(reader.harnessUserMessage).not.toMatch(/parse_document|open_file|image_read/);
+  });
 });

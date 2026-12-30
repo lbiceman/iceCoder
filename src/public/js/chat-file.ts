@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 文件上传与图片处理模块
@@ -58,10 +57,7 @@ export const ChatFile = (() => {
           appendFn(uploadErrMsg);
           saveFn();
         } else {
-          entry.fileId = data.fileId;
-          entry.filename = data.filename;
-          entry.size = data.size;
-          entry.status = 'ready';
+          Object.assign(entry, { fileId: data.fileId, filename: data.filename, size: data.size, status: 'ready' });
         }
         renderUploadedFiles();
       })
@@ -211,6 +207,9 @@ export const ChatFile = (() => {
         img.src = pendingImages[idx].dataUrl;
         img.className = 'pending-image-thumb';
         img.alt = t('chat.pendingImage');
+        img.tabIndex = 0;
+        img.setAttribute('role', 'button');
+        if (pendingImages[idx].file?.name) img.dataset.filename = pendingImages[idx].file.name;
         wrapper.appendChild(img);
 
         const removeBtn = document.createElement('button');

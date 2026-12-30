@@ -96,6 +96,20 @@ describe('executeStopVerificationPlan', () => {
     ]);
   });
 
+  it('preserves the actionable error before a long progress log for the repair round', async () => {
+    const result = await executeStopVerificationPlan({
+      plan: makePlan(['npm test']),
+      taskState: new TaskState('edit'),
+      verificationState: createVerificationRuntimeState(),
+      executeToolCall: async () => foreground('npm test', false,
+        'src/store.ts(7,2): error TS2322: incompatible type\n' + 'progress\n'.repeat(600) + '1 failed'),
+      outputTailChars: 300,
+    });
+    expect(result.outputTail).toContain('src/store.ts(7,2): error TS2322');
+    expect(result.outputTail).toMatch(/1 failed$/);
+    expect(result.outputTail!.length).toBeLessThanOrEqual(300);
+  });
+
   it('stops at the second foreground failure and returns bounded failure evidence', async () => {
     const plan = makePlan(['npm test', 'npm run lint', 'npm run e2e']);
     const taskState = new TaskState('edit');

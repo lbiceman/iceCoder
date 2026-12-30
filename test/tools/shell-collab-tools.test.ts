@@ -14,11 +14,10 @@ import {
   SHELL_FILE_TOOL_NAMES,
   SHELL_ONLY_TOOL_NAMES,
   createShellCollabTools,
-  shellCollabDefinitionsMatchWhitelist,
   sortedShellCollabDefinitionNames,
 } from '../../src/tools/shell-collab-tools.js';
 
-describe('shell-collab-tools — factory & whitelist (task 2.5)', () => {
+describe('shell-collab-tools — factory & capabilities (task 2.5)', () => {
   it('createShellCollabTools returns shell PTY tools plus file CRUD tools', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'ice-shell-collab-'));
     const tools = createShellCollabTools({ sessionId: 'sess-collab', cwd });
@@ -41,7 +40,6 @@ describe('shell-collab-tools — factory & whitelist (task 2.5)', () => {
     const expected = [...SHELL_COLLAB_TOOL_NAMES].sort();
 
     expect(sorted).toEqual(expected);
-    expect(shellCollabDefinitionsMatchWhitelist(tools)).toBe(true);
   });
 
   it('SHELL_COLLAB_TOOL_NAMES contains shell PTY tools and file CRUD tools', () => {

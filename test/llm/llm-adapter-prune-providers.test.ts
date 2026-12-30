@@ -26,6 +26,23 @@ function fakeProvider(name: string): ProviderAdapter {
 
 const msgs: UnifiedMessage[] = [{ role: 'user', content: 'hi' }];
 
+it('pins capability limits and credentials by generation, including a reused provider id', async () => {
+  const live = new LLMAdapter({maxRetries:0});
+  const before = fakeProvider('shared'), after = fakeProvider('shared');
+  const model = {modelName:'small', supportsVision:false, maxContextTokens:16000, maxOutputTokens:1000};
+  live.replaceProviders([{adapter:before, model}], 'shared');
+  const turn = live.snapshotForTurn();
+  live.replaceProviders([{adapter:after, model:{...model, modelName:'large', supportsVision:true}}], 'shared');
+  expect(() => live.replaceProviders([{adapter:before, model}], 'missing')).toThrow();
+  await turn.chat(msgs);
+  expect(before.chat).toHaveBeenCalledTimes(1);
+  expect(after.chat).not.toHaveBeenCalled();
+  expect(turn.getTurnModel()).toEqual(model);
+  await live.chat(msgs);
+  expect(after.chat).toHaveBeenCalledTimes(1);
+  expect(live.getTurnModel()).toMatchObject({modelName:'large',supportsVision:true});
+});
+
 describe('LLMAdapter.pruneProviders（P2-18）', () => {
   it('移除不在 keepNames 内的陈旧 provider', () => {
     const adapter = new LLMAdapter({ maxRetries: 0 });

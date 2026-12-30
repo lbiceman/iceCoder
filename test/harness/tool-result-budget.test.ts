@@ -195,6 +195,17 @@ describe('shapeToolResult', () => {
     expect(shaped.meta.injectedTokens).toBeLessThan(shaped.meta.originalTokens);
   });
 
+  it.each([true,false])('retains diagnostic lines in the middle of a long command, success=%s', success => {
+    const output = 'begin\n' + 'building\n'.repeat(2000) + 'ERROR module=widget bad checksum\n'.repeat(50)
+      + 'building\n'.repeat(2000) + 'done';
+    const result = shapeToolResult({toolName:'run_command', output,
+      budget:{cls:success ? 'command':'failed_command', capChars:1500, source:'chars'}});
+    expect(result.view).toContain('begin');
+    expect(result.view).toContain('done');
+    expect(result.view.match(/module=widget/g)).toHaveLength(1);
+    expect(result.view.length).toBeLessThan(1700);
+  });
+
   it('uses tail-heavy truncation for failed commands', () => {
     const output = 'x'.repeat(100_000);
     const shaped = shapeToolResult({

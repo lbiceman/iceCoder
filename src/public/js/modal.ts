@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 通用 Modal 组件
@@ -69,10 +68,11 @@ export const Modal = (() => {
       box.setAttribute('aria-labelledby', 'modal-confirm-title');
 
       // body
-      if (opts.message) {
+      if (opts.message || opts.content) {
         const body = document.createElement('div');
         body.className = 'modal-body';
-        body.textContent = opts.message;
+        body.textContent = opts.message ?? '';
+        if (opts.content instanceof HTMLElement) body.append(opts.content);
         box.appendChild(body);
       }
 
@@ -83,7 +83,7 @@ export const Modal = (() => {
       const cancelBtn = document.createElement('button');
       cancelBtn.className = 'modal-btn';
       cancelBtn.textContent = opts.cancelText || t('common.cancel');
-      footer.appendChild(cancelBtn);
+      if (opts.cancelText !== '') footer.appendChild(cancelBtn);
 
       const confirmBtn = document.createElement('button');
       confirmBtn.className = 'modal-btn' + (opts.dangerConfirm ? ' danger' : ' primary');
@@ -96,6 +96,7 @@ export const Modal = (() => {
 
       // 入场动画（下一帧添加 visible）
       requestAnimationFrame(() => {
+        if (settled) return;
         overlay.classList.add('visible');
       });
 
@@ -105,7 +106,9 @@ export const Modal = (() => {
       function close(result) {
         if (settled) return;
         settled = true;
+        document.removeEventListener('keydown', onKeydown);
         if (activeDismiss === dismissRef) activeDismiss = null;
+        box.removeAttribute('aria-modal');
         overlay.classList.remove('visible');
         setTimeout(() => {
           if (overlay.parentNode) overlay.remove();
@@ -126,16 +129,10 @@ export const Modal = (() => {
       }
       document.addEventListener('keydown', onKeydown);
 
-      // 清理 keydown 监听
-      const origClose = close;
-      close = function (result) {
-        document.removeEventListener('keydown', onKeydown);
-        origClose(result);
-      };
       dismissRef = close;
       activeDismiss = close;
 
-      if (opts.defaultFocus === 'cancel') {
+      if (opts.defaultFocus === 'cancel' && cancelBtn.isConnected) {
         cancelBtn.focus();
       } else {
         confirmBtn.focus();
@@ -198,6 +195,8 @@ export const Modal = (() => {
    * @param {string} [opts.bodyHtml]
    * @param {string} [opts.toolbarHtml] - 标题与正文之间的工具条（如内容切换）
    * @param {string} [opts.reuseKey] - 相同 key 再次打开时复用当前弹层
+   * @param {HTMLElement} [opts.initialFocus] - 面板打开后优先聚焦的控件
+   * @param {HTMLElement} [opts.returnFocus] - 用户关闭后归还焦点
    * @returns {{ overlay: HTMLElement, body: HTMLElement, toolbar: HTMLElement, close: Function, setHeading: Function, setToolbar: Function, setBody: Function }}
    */
   function panel(opts) {
@@ -256,7 +255,8 @@ export const Modal = (() => {
     let closed = false;
     let closeTimer = null;
 
-    function close(immediate) {
+    function close(immediate = false) {
+      if (closed && !immediate) return;
       document.removeEventListener('keydown', onKeydown);
       if (closeTimer) {
         clearTimeout(closeTimer);
@@ -268,9 +268,12 @@ export const Modal = (() => {
         if (overlay.parentNode) overlay.remove();
         return;
       }
-      if (closed) return;
       closed = true;
+      box.removeAttribute('aria-modal');
       overlay.classList.remove('visible');
+      if (opts.returnFocus?.isConnected && overlay.contains(document.activeElement)) {
+        opts.returnFocus.focus({ preventScroll: true });
+      }
       closeTimer = setTimeout(() => {
         closeTimer = null;
         if (activePanel && activePanel.overlay === overlay) activePanel = null;
@@ -332,8 +335,11 @@ export const Modal = (() => {
     document.addEventListener('keydown', onKeydown);
 
     requestAnimationFrame(() => {
+      if (closed) return;
       overlay.classList.add('visible');
-      closeBtn.focus();
+      const target = opts.initialFocus;
+      if (target && box.contains(target)) target.focus({ preventScroll: true });
+      else closeBtn.focus();
     });
 
     const handle = {

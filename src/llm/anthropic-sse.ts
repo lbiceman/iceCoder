@@ -3,9 +3,9 @@
  * 不依赖官方 SDK。
  */
 
-import type { LLMResponse, StreamCallback, ToolCall } from './types.js';
+import type { LLMResponse, StreamCallback } from './types.js';
 import { mapAnthropicStopReason, usageFromAnthropic, type AnthropicUsage } from './anthropic-messages.js';
-import { safeParseToolArguments } from './text-sanitize.js';
+import { finishToolStream, incompleteToolStream, type ToolFragment } from './stream-tool-calls.js';
 
 export interface SseFrame {
   event: string;
@@ -18,16 +18,11 @@ export interface AnthropicSseParser {
   flush(): SseFrame[];
 }
 
-interface ToolUseAcc {
-  id: string;
-  name: string;
-  json: string;
-}
 
 export interface AnthropicStreamState {
   content: string;
   reasoningContent: string;
-  toolCalls: Map<number, ToolUseAcc>;
+  toolCalls: Map<number, ToolFragment>;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -245,6 +240,7 @@ export function applyAnthropicSseEvent(
       ? payload.content_block as Record<string, unknown>
       : undefined;
     if (block?.type === 'tool_use') {
+      if (state.toolCalls.has(index)) throw incompleteToolStream();
       const input = block.input;
       const hasInput = input && typeof input === 'object' && !Array.isArray(input)
         && Object.keys(input as Record<string, unknown>).length > 0;
@@ -289,11 +285,8 @@ export function applyAnthropicSseEvent(
     }
     if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
       const existing = state.toolCalls.get(index);
-      if (existing) {
-        existing.json += delta.partial_json;
-      } else {
-        state.toolCalls.set(index, { id: '', name: '', json: delta.partial_json });
-      }
+      if (!existing) throw incompleteToolStream();
+      existing.json += delta.partial_json;
     }
     return {};
   }
@@ -320,16 +313,7 @@ export function finalizeAnthropicStream(
     throw err;
   }
 
-  const toolCalls: ToolCall[] = [];
-  const indexes = [...state.toolCalls.keys()].sort((a, b) => a - b);
-  for (const index of indexes) {
-    const tc = state.toolCalls.get(index)!;
-    toolCalls.push({
-      id: tc.id,
-      name: tc.name,
-      arguments: safeParseToolArguments(tc.json || '{}'),
-    });
-  }
+  const toolCalls = finishToolStream(state.toolCalls, state.stopReason && mapAnthropicStopReason(state.stopReason));
 
   return {
     content: state.content,

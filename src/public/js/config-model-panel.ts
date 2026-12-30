@@ -194,7 +194,9 @@ export const ModelConfigPanel = (() => {
       .then((res) => { return res.json().then((body) =>  ({ ok: res.ok, body })); })
       .then((result) => {
         if (!result.ok || result.body.error) {
-          callback(new Error(result.body.error || t('common.saveFailed')));
+          const message = result.body.code === 'config_busy' ? t('settings.data.fileBusy')
+            : result.body.code === 'config_denied' ? t('settings.data.saveDenied') : result.body.error;
+          callback(new Error(message || t('common.saveFailed')));
         } else {
           callback(null, result.body);
         }
@@ -762,6 +764,7 @@ export const ModelConfigPanel = (() => {
         (options.showSetupBanner ? (
           '<div class="setup-banner" id="setup-banner" hidden>' +
             t('model.firstRun') +
+            '<button type="button" id="setup-data-repair" hidden>' + t('settings.data.repairLink') + '</button>' +
           '</div>'
         ) : '') +
         '<div class="config-split">' +

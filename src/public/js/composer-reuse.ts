@@ -85,6 +85,7 @@ export function buildComposerReusePayload(msg: {
   referencePaths?: string[];
   shellCommand?: string;
   planCommand?: string;
+  agentCommand?: string;
   openCommand?: string;
   alsoNote?: boolean;
   attachedFiles?: unknown;

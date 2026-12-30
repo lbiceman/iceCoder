@@ -3,7 +3,7 @@
  *
  * 超出时只收紧「本轮还没发给模型」的工具结果（上一次调用之后写入的那批），
  * 已发送过的历史不动，前缀缓存不受影响。收紧后仍超出的部分记为 overflow，
- * 交给 provider 报错后的紧急压缩兜底。
+ * 由 fitRequestWindow 在发送前进一步缩减历史或暂停请求。
  */
 
 import type { ToolDefinition, UnifiedMessage } from '../llm/types.js';
@@ -82,10 +82,12 @@ export function enforcePreSendBudget(input: {
   maxOutputTokens: number;
   /** {@link resolveBudgetCalibration}；缺省 1 */
   calibration?: number;
+  /** Already counted normalized view plus tool schemas. */
+  estimatedTokens?: number;
 }): PreSendBudgetResult {
   const ratio = Math.max(1, input.calibration ?? 1);
   const limitTokens = Math.max(0, input.contextWindowTokens - input.maxOutputTokens);
-  let estimated = estimateMessagesTokens(input.view) + estimateToolsTokens(input.tools);
+  let estimated = input.estimatedTokens ?? (estimateMessagesTokens(input.view) + estimateToolsTokens(input.tools));
   const scaled = () => Math.ceil(estimated * ratio);
   const result: PreSendBudgetResult = {
     totalTokens: scaled(),

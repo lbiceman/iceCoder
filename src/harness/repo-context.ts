@@ -1,3 +1,4 @@
+import { isTestCommand } from './chapter-scene.js';
 import type { ToolCall } from '../llm/types.js';
 import type { ToolResult } from '../tools/types.js';
 import { extractDeletedPathsFromCommand, isMissingFileToolResult, missingChangedFilePaths } from './document-deliverable.js';
@@ -5,7 +6,7 @@ import type { RepoContextSnapshot } from '../types/runtime-snapshot.js';
 
 export type { RepoContextSnapshot } from '../types/runtime-snapshot.js';
 
-const READ_TOOLS = new Set(['read_file', 'open_file', 'file_info']);
+const READ_TOOLS = new Set(['read_file', 'open_file', 'file_info', 'code_intelligence']);
 const WRITE_TOOLS = new Set(['write_file', 'edit_file', 'append_file', 'batch_edit_file', 'patch_file']);
 
 export class RepoContext {
@@ -25,7 +26,14 @@ export class RepoContext {
         this.removeChangedFile(path);
       }
     }
-    if (path && WRITE_TOOLS.has(toolCall.name)) this.filesChanged.add(path);
+    if (path && WRITE_TOOLS.has(toolCall.name) && result.success) this.filesChanged.add(path);
+    if (path && result.success && toolCall.name === 'code_intelligence' && toolCall.arguments.action === 'diagnostics') {
+      const prefix = 'diagnostics [' + path + '] ';
+      this.recentDiagnostics = this.recentDiagnostics.filter(s => !s.startsWith(prefix));
+      const issues = result.output.split('\n').slice(1, 4).filter(Boolean);
+      if (issues.length) this.recentDiagnostics.push((prefix + issues.join(' | ')).slice(0, 420));
+      this.recentDiagnostics = this.recentDiagnostics.slice(-5);
+    }
 
     if (toolCall.name === 'fs_operation') {
       const op = String(toolCall.arguments?.operation ?? '');
@@ -38,7 +46,7 @@ export class RepoContext {
       const command = String(toolCall.arguments?.command ?? '');
       if (command) {
         this.commandsRun.push(command);
-        this.testCommands.push(command);
+        if (isTestCommand(command)) this.testCommands.push(command);
         if (result.success) {
           for (const deletedPath of extractDeletedPathsFromCommand(command)) {
             this.removeChangedFile(deletedPath);

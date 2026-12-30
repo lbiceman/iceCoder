@@ -73,6 +73,15 @@ export function memoryFreshnessNote(mtimeMs: number): string {
  */
 export type MemoryDecayStatus = 'fresh' | 'stale' | 'expired';
 
+/** Recalling an inference does not renew its evidence. Keep explicit rules until revoked. */
+export function retirementReason(m: MemoryHeader, now = Date.now()): string | undefined {
+  if (m.expiresAtMs != null && m.expiresAtMs <= now) return 'expired';
+  if (m.evidenceStrength === 'explicit' || m.level === 'hard_rule') return;
+  if (m.level === 'session_state' || m.level === 'observation' || m.level === 'project_fact') {
+    if (getMemoryDecayStatus({ ...m, lastRecalledMs: 0 }, now) === 'expired') return 'stale evidence';
+  }
+}
+
 /**
  * 计算记忆的衰减状态。
  *
@@ -80,16 +89,18 @@ export type MemoryDecayStatus = 'fresh' | 'stale' | 'expired';
  * - 高置信度（>=0.8）记忆的衰减阈值翻倍（用户明确声明的偏好不容易过时）
  * - 从未被召回的记忆衰减更快
  */
-export function getMemoryDecayStatus(memory: MemoryHeader): MemoryDecayStatus {
+export function getMemoryDecayStatus(memory: MemoryHeader, now = Date.now()): MemoryDecayStatus {
+  if (memory.expiresAtMs != null && now >= memory.expiresAtMs) return 'expired';
   const lastActiveMs = Math.max(memory.lastRecalledMs || 0, memory.mtimeMs);
-  const daysSinceActive = Math.max(0, Math.floor((Date.now() - lastActiveMs) / 86_400_000));
+  const daysSinceActive = Math.max(0, Math.floor((now - lastActiveMs) / 86_400_000));
 
   // 高置信度记忆衰减更慢
   const confidenceMultiplier = (memory.confidence || DEFAULT_CONFIDENCE_FALLBACK) >= HIGH_CONFIDENCE_THRESHOLD ? HIGH_CONFIDENCE_DECAY_MULTIPLIER : 1;
   const staleThreshold = STALE_THRESHOLD_DAYS * confidenceMultiplier;
   const expiredThreshold = EXPIRED_THRESHOLD_DAYS * confidenceMultiplier;
 
-  if (daysSinceActive >= expiredThreshold) return 'expired';
+  // Explicit rules retain their authority until revoked or explicitly timed out.
+  if (daysSinceActive >= expiredThreshold && !(memory.level === 'hard_rule' && memory.evidenceStrength === 'explicit')) return 'expired';
   if (daysSinceActive >= staleThreshold) return 'stale';
   return 'fresh';
 }

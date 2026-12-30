@@ -35,6 +35,9 @@ export const IPC = {
   WORKSPACE_PICK: 'workspace:pick',
   WORKSPACE_GET: 'workspace:get',
   WORKSPACE_CHANGED: 'workspace:changed',
+  WEB_PREVIEW: 'workspace:web-preview',
+  WEB_PREVIEW_STATE: 'workspace:web-preview-state',
+  WEB_PREVIEW_OPEN: 'workspace:web-preview-open',
 
   // 数据目录
   DATA_DIRECTORY_GET: 'data-directory:get',
@@ -49,6 +52,7 @@ export const IPC = {
   WINDOW_MINIMIZE: 'window:minimize',
   WINDOW_TOGGLE_MAXIMIZE: 'window:toggle-maximize',
   WINDOW_CLOSE: 'window:close',
+  WINDOW_EDIT: 'window:edit',
   /** 渲染进程拉取当前是否最大化、是否聚焦。 */
   WINDOW_CHROME_STATE: 'window:chrome-state',
   WINDOW_MAXIMIZED_CHANGED: 'window:maximized-changed',

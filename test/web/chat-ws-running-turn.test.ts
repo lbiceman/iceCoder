@@ -22,6 +22,22 @@ afterEach(() => {
 });
 
 describe('chat-ws-running-turn', () => {
+  it('保留对应节点的动作，恢复时工具结果和验收失败不会显示旧动作', () => {
+    for (const [step, expected] of [
+      [{type:'execution_plan_init'}, 'planning'],
+      [{type:'execution_plan_update',patch:{stepPatches:[{status:'running'}]}}, 'executing'],
+      [{type:'tool_confirm'}, 'tool_confirm'],
+      [{type:'tool_call',toolName:'read_file'}, 'tool_calling'],
+      [{type:'tool_result',toolName:'read_file',toolSuccess:true}, 'running'],
+      [{type:'stream_delta',delta:'ok'}, 'streaming'],
+      [{type:'stream_retry_discard'}, 'recovering'],
+      [{type:'compaction'}, 'restoring'],
+      [{type:'final',stopReason:'model_done',completionStatus:'failed'}, 'error'],
+    ]) {
+      foldStepIntoRunningTurn('rt-plan',step);
+      expect(snapshotRunningTurn('rt-plan')?.petState).toBe(expected);
+    }
+  });
   it('fold stream_delta 累积文本并切 petState=streaming', () => {
     foldStepIntoRunningTurn('rt-stream', { type: 'stream_delta', delta: '你' });
     foldStepIntoRunningTurn('rt-stream', { type: 'stream_delta', delta: '好' });

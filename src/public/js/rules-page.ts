@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 知识库 ·「规则」页签：用户级全局规则（对所有工作区生效、每次对话都会携带的自定义提示词）。
@@ -203,7 +202,7 @@ export const RulesPage = (() => {
     if (typeof body.overheadTokens === 'number') overheadTokens = body.overheadTokens;
   }
 
-  function request(method, url, payload, successText, closeEditor) {
+  function request(method, url, payload, successText, closeEditor = false) {
     if (busy) return;
     busy = true;
     fetch(url, {
@@ -219,10 +218,10 @@ export const RulesPage = (() => {
           editingId = null;
           draft = '';
         }
-        if (successText && window.Notification) Notification.success(successText);
+        if (successText && window.Notification) window.Notification.success(successText);
       })
       .catch((err) => {
-        if (window.Notification) Notification.error(err.message || t('common.operationFailed'));
+        if (window.Notification) window.Notification.error(err.message || t('common.operationFailed'));
       })
       .finally(() => {
         busy = false;

@@ -436,10 +436,11 @@ Designed 5 end-to-end test scenarios.
       );
       expect(oldFileContent).toContain('prefers Java');
 
-      // Step 6: 新记忆作为候选写入
-      expect(result.writtenPaths.length).toBe(1);
-      const newFileContent = await fs.readFile(result.writtenPaths[0], 'utf-8');
-      expect(newFileContent).toContain('prefers Python');
+      // Step 6: 未确认的矛盾只返回候选，不进入任一正式召回目录。
+      expect(result.writtenPaths).toEqual([]);
+      for (const dir of [memoryDir, process.env.ICE_USER_MEMORY_DIR!]) {
+        expect(await fs.readdir(dir)).not.toContain('user_preferred_lang_new.md');
+      }
     });
   });
 

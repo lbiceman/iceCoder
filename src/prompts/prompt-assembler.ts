@@ -7,7 +7,7 @@
  * 2. 按优先级排序
  * 3. 过滤掉未启用的段落与 removeSection 禁用的默认段
  * 4. 拼接稳定 system（不含 environment、append、memories、preferences）
- * 5. 易变项经 harnessOverlay 与 userContext 进入首轮 `<system-context>`
+ * 5. 易变项经 harnessOverlay 与 userContext 进入本轮请求的 `<system-context>`
  */
 
 import type {
@@ -80,15 +80,27 @@ ${o.projectMarkdown.trim()}`;
 export function alignPromptWithAvailableTools(
   assembled: AssembledPrompt,
   toolNames: readonly string[],
+  limits?: import('./sections.js').PromptLimits,
 ): AssembledPrompt {
+  if (assembled.systemPromptSections.some(s => s.id === 'evaluation_mode')) return assembled;
+  if (!toolNames.length) {
+    const excluded = new Set(['work_style', 'doing_tasks', 'actions', 'tool_usage', 'shell_guide', 'sub_agents', 'tool_result_clearing', 'no_tools']);
+    const sections = assembled.systemPromptSections.filter(s => !excluded.has(s.id));
+    sections.push({
+      id: 'no_tools', title: 'Conversation', priority: 40, enabled: true, isStatic: false,
+      content: 'No tools are available this turn. Answer from the supplied material in the configured or user language. Do not claim to have read files, made changes, or saved data.',
+    });
+    return { ...assembled, systemPromptSections: sections, systemPrompt: sections.map(s => s.content).join('\n\n') };
+  }
   if (!assembled.systemPromptSections.some((section) => section.id === 'tool_usage')) {
     return assembled;
   }
 
-  const toolSection = createToolUsageSection(toolNames);
+  const toolSection = createToolUsageSection(toolNames, limits);
   const subAgentSections = toolNames.includes('task') ? [createSubAgentsSection()] : [];
   const sections = assembled.systemPromptSections
     .filter((section) => section.id !== 'tool_usage' && section.id !== 'sub_agents')
+    .filter((section) => section.id !== 'shell_guide' || toolNames.includes('run_command'))
     .concat(toolSection.enabled ? [toolSection] : [])
     .concat(subAgentSections)
     .sort((a, b) => a.priority - b.priority);
@@ -234,7 +246,7 @@ export class PromptAssembler {
   }
 
   /**
-   * 构建用户上下文（注入首轮 `<system-context>` # 小节，不写入静态 system）。
+   * 构建用户上下文（注入请求的 `<system-context>` 小节，不写入静态 system）。
    */
   private buildUserContext(config: PromptAssemblyConfig): UserContext {
     const context: UserContext = {};

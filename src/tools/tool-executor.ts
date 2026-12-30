@@ -6,6 +6,7 @@
  * ToolExecutor 只做"接到一个工具调用 → 执行 → 返回结果"。
  */
 
+import { isBrowserMutation } from './browser-actions.js';
 import type { ToolCall } from '../llm/types.js';
 import type { ToolResult, ToolExecutorConfig, ToolOutputCallback } from './types.js';
 import type { ToolRegistry } from './tool-registry.js';
@@ -14,6 +15,7 @@ import {
   buildSalvageTruncatedError,
   buildWrappedArgumentFormatHint,
   isSalvagedTruncatedArguments,
+  invalidMcpArguments,
   isUnexpandedStringWrapper,
   normalizeToolArguments,
 } from './tool-arguments-normalizer.js';
@@ -120,6 +122,10 @@ export class ToolExecutor {
       };
     }
 
+    if (toolCall.name.startsWith('mcp_') && invalidMcpArguments(normalizedCall.arguments, tool.definition.parameters ?? {})) {
+      return { success: false, output: '', error: 'Input validation failed: incomplete MCP arguments. Supply all required fields as a JSON object.' };
+    }
+
     // 执行前验证输入参数
     if (this.validator) {
       const validation = this.validator.validate(normalizedCall);
@@ -160,7 +166,8 @@ export class ToolExecutor {
         return result;
       } catch (error) {
         if (error instanceof ToolInterruptedError) {
-          return { success: false, output: '', error: error.message };
+          const uncertain = toolCall.name === 'browser' && isBrowserMutation(normalizedCall.arguments.action);
+          return { success: false, output: '', error: error.message, ...(uncertain ? {uncertain} : {}) };
         }
         lastError = error instanceof Error ? error.message : String(error);
 
@@ -174,6 +181,10 @@ export class ToolExecutor {
           lastError = `${lastError} — Likely parameter name mismatch. Tool "${toolCall.name}" accepts: [${expectedParams.join(', ')}]. Received: [${receivedParams.join(', ') || '(none)'}].`;
         }
 
+        // Never replay a side effect when the renderer may have received it.
+        if (toolCall.name === 'browser' && isBrowserMutation(normalizedCall.arguments.action)) {
+          return { success: false, output: '', uncertain: true, error: lastError };
+        }
         if (!isRetryableToolError(error) || attempt >= this.config.maxRetries) break;
         const delay = Math.min(
           this.config.retryBaseDelay * Math.pow(2, attempt),

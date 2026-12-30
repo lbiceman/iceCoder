@@ -13,8 +13,10 @@ import { ToolRegistry } from './tool-registry.js';
 import { ToolExecutor } from './tool-executor.js';
 import { ToolValidator, createDefaultValidationRules } from './tool-validator.js';
 import { createFileTools } from './builtin/file-tools.js';
+import { createBrowserTool } from './builtin/browser-tool.js';
 import { createUrlFetchTool } from './builtin/url-fetch-tool.js';
 import { createDocParseTools } from './builtin/doc-parse-tool.js';
+import { createCodeIntelligenceTool } from './builtin/code-intelligence.js';
 import { createSearchTools } from './builtin/search-tools.js';
 import { createShellTool } from './builtin/shell-tool.js';
 import { createPptxParseTool } from './builtin/pptx-parse-tool.js';
@@ -25,6 +27,7 @@ import { createFilesystemBrowserTools } from './builtin/filesystem-browser-tool.
 import { createDiffTool } from './builtin/diff-tool.js';
 import { createBatchEditTool } from './builtin/batch-edit-tool.js';
 import { createWebSearchTool } from './builtin/web-search-tool.js';
+import { createReviewChangesTool } from './builtin/review-changes.js';
 import { createGitTool } from './builtin/git-tool.js';
 import { createPatchTool } from './builtin/patch-tool.js';
 import { createImageReadTool } from './builtin/image-read-tool.js';
@@ -83,6 +86,9 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
 
   // 注册 URL 访问工具
   registry.register(createUrlFetchTool());
+  if (process.env.ICE_ELECTRON === '1' && process.connected && process.send) {
+    registry.register(createBrowserTool(sessionId, llmAdapter));
+  }
 
   // 注册文档解析工具
   for (const tool of createDocParseTools(fileParser, workDir)) {
@@ -90,6 +96,7 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
   }
 
   // 注册搜索工具
+  registry.register(createCodeIntelligenceTool(workDir));
   for (const tool of createSearchTools(workDir)) {
     registry.register(tool);
   }
@@ -126,6 +133,7 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
 
   // 注册 Git 操作工具
   registry.register(createGitTool(workDir));
+  registry.register(createReviewChangesTool(workDir));
 
   // 注册 Patch 应用工具
   registry.register(createPatchTool(workDir, sessionId));
@@ -142,7 +150,7 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
   registry.register(createEnvInfoTool());
 
   // 注册撤销编辑工具
-  registry.register(createUndoEditTool());
+  registry.register(createUndoEditTool(workDir));
 
   // Windows 键鼠与截屏。是否发给模型由 useWindows 开关决定，这里只负责能执行。
   for (const tool of createWindowsDesktopTools()) {

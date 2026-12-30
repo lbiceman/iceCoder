@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 二维码远程控制：复用 Modal.panel。
@@ -72,7 +71,7 @@ export const ChatQR = (() => {
           reject(new Error('copy failed'));
           return;
         }
-        resolve();
+        resolve(undefined);
       } catch (err) {
         reject(err);
       } finally {
@@ -143,7 +142,7 @@ export const ChatQR = (() => {
     fetch('/api/remote/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify({chatSessionId: window.ChatSessionStore?.getActiveSessionId?.() || undefined}),
     })
       .then((res) =>  res.json())
       .then((data) => {

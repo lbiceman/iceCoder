@@ -13,6 +13,7 @@
 @import url('./knowledge.css');
 @import url('./stats.css');
 @import url('./modal.css');
+@import url('./keyboard-shortcuts.css');
 @import url('./diff-viewer.css');
 @import url('./mobile-shell.css');
 @import url('./mobile-work.css');
@@ -21,3 +22,10 @@
 @import url('./chat-agent-cards.css');
 @import url('./enterprise.css');
 @import url('./window-chrome.css');
+@import url('./review.css');
+@import url('./review-repository.css');
+@import url('./preview.css');
+@import url('./workspace-dock.css');
+@import url('./workspace-summary.css');
+@import url('./workspace-content.css');
+@import url('./project-home.css');

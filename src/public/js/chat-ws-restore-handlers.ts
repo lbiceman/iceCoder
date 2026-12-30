@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * ChatPage 的 WS 恢复/确认事件处理（从 chat-page.js 拆分，2026-08-11）。
@@ -31,8 +30,8 @@ export const ChatWsRestoreHandlers = (() => {
     let activeConfirmResolved = false;
 
     function dismissActiveConfirmModal(approved) {
-      if (window.Modal && typeof Modal.dismissActive === 'function') {
-        Modal.dismissActive(approved);
+      if (window.Modal && typeof window.Modal.dismissActive === 'function') {
+        window.Modal.dismissActive(approved);
       }
     }
 
@@ -40,14 +39,6 @@ export const ChatWsRestoreHandlers = (() => {
       if (!data || !data.sessionId) return false;
       const active = Session.getActiveId ? Session.getActiveId() : '';
       return data.sessionId !== active;
-    }
-
-    function petBusyFace() {
-      const Pet = window.ChatPetBridge;
-      if (Pet && typeof Pet.resolveBusyPetState === 'function') {
-        return Pet.resolveBusyPetState(get('isStreaming'), WS.isProcessing());
-      }
-      return get('isStreaming') ? 'streaming' : (WS.isProcessing() ? 'running' : 'idle');
     }
 
     /** 同时到达的确认（多个子 Agent / 并行工具）按到达顺序逐个弹出 */
@@ -86,11 +77,7 @@ export const ChatWsRestoreHandlers = (() => {
     }
 
     function showConfirm(data) {
-      const sessionPet = ctx.getSessionPet();
-      if (sessionPet) {
-        sessionPet.setState('error');
-        sessionPet.setBubbleText(t('confirm.danger'));
-      }
+      window.ChatPetBridge?.confirmTool?.(true);
       activeConfirmId = data.confirmId || null;
       activeConfirmResolved = false;
 
@@ -98,7 +85,45 @@ export const ChatWsRestoreHandlers = (() => {
       const shellInfo = data.shellMandatory || null;
       let modalOpts;
 
-      if (isShellMandatory && shellInfo) {
+      if (data.toolName === 'browser_screenshot') {
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.captureTitle'),
+          message: t('confirm.captureHelp'),
+          type:'danger', dangerConfirm:true, defaultFocus:'cancel',
+          confirmText:t('confirm.sandboxOnce'), cancelText:t('confirm.deny'),
+        };
+      } else if (data.toolName === 'recovery_receipt' && Array.isArray(data.args?.operations)) {
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.receiptTitle'),
+          message: [t('confirm.receiptHelp'), '', ...data.args.operations.map((op:string) =>
+            /^browser(:|$)/.test(op) ? t('confirm.browserReview') + ' · ' + op.split(':').slice(0,2).join('/') : op)].join('\n'),
+          type:'danger', dangerConfirm:true, defaultFocus:'cancel',
+          confirmText:t('confirm.receiptAccept'), cancelText:t('confirm.receiptPause'),
+        };
+      } else if (data.toolName === 'mcp_input' && Array.isArray(data.args?.details)) {
+        const {server, tool, message, details, field} = data.args;
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.mcpInput'),
+          message: [server + ' · ' + tool, '', message, ...details, '', t('confirm.mcpSend', {field})].join('\n'),
+          type: 'danger', dangerConfirm: true, defaultFocus:'cancel',
+          confirmText:t('confirm.sandboxOnce'), cancelText:t('confirm.deny'),
+        };
+      } else if (data.toolName === 'sandbox_access' && Array.isArray(data.args?.paths)) {
+        const request = data.args;
+        const detail = request.mode === 'command' ? 'confirm.sandboxCommand'
+          : request.mode === 'read' ? 'confirm.sandboxRead' : 'confirm.sandboxWrite';
+        const lines = [
+          t('confirm.sandboxWorkspace') + ' · ' + request.workspace,
+          [request.tool,request.operation].filter(Boolean).join(' · '),
+          ...(request.command ? [request.command] : []),
+          '', t(detail), ...request.paths,
+        ];
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.sandbox'), message: lines.join('\n'),
+          type:'danger', dangerConfirm:true, defaultFocus:'cancel',
+          confirmText:t('confirm.sandboxOnce'), cancelText:t('confirm.deny'),
+        };
+      } else if (isShellMandatory && shellInfo) {
         const lines = [
           'Session: ' + (shellInfo.sessionId || ''),
           t('confirm.command') + (shellInfo.command || ''),
@@ -132,33 +157,28 @@ export const ChatWsRestoreHandlers = (() => {
       }
 
       const confirmId = activeConfirmId;
-      Modal.confirm(modalOpts).then((ok) => {
+      window.Modal.confirm(modalOpts).then((ok) => {
         if (activeConfirmResolved) {
           activeConfirmId = null;
           activeConfirmResolved = false;
-          if (sessionPet) {
-            sessionPet.setState(petBusyFace());
-            sessionPet.setBubbleText('');
-          }
+          if (!isForeignSessionEvent(data)) window.ChatPetBridge?.confirmTool?.(false);
           showNextConfirm();
           return;
         }
         WS.sendConfirmReply(ok, confirmId);
         activeConfirmId = null;
         const who = agentSourcePrefix(data) ? t('confirm.agentOf', { name: data.agentSource.description }) : '';
+        const tool = data.toolName === 'mcp_input' ? t('confirm.mcpInput') : data.toolName;
         const confirmMsg = {
           role: 'agent',
           content: ok
-            ? t('confirm.allowed', { who, tool: data.toolName })
-            : t('confirm.denied', { who, tool: data.toolName }),
+            ? t('confirm.allowed', { who, tool })
+            : t('confirm.denied', { who, tool }),
         };
         Session.appendMessage(confirmMsg);
         UI.appendMessageEl(confirmMsg, Session.stripStatusTag);
         Session.saveMessages();
-        if (sessionPet) {
-          sessionPet.setState(petBusyFace());
-          sessionPet.setBubbleText('');
-        }
+        window.ChatPetBridge?.confirmTool?.(false);
         showNextConfirm();
       });
     }
@@ -201,6 +221,7 @@ export const ChatWsRestoreHandlers = (() => {
       if (!data) return;
       if (isForeignSessionEvent(data)) return;
       ctx.applyHarnessRestoreUi(!!data.canRestore, data.checkpointMessageIds);
+      if (!get('userStopped') || data.state === 'idle') window.ChatPetBridge?.applyHarnessState?.(data.state);
       ctx.refreshSnapshotTimelinePanel();
     }
 
@@ -217,6 +238,7 @@ export const ChatWsRestoreHandlers = (() => {
     // ---- 恢复 / 删除域 ----
     function onRuntimeRestored(data) {
       if (isForeignSessionEvent(data)) return;
+      window.ChatPetBridge?.resetToIdle?.();
       set('runtimeRestoreInFlight', false);
       set('isStreaming', false);
       set('userStopped', false);
@@ -233,9 +255,11 @@ export const ChatWsRestoreHandlers = (() => {
     }
 
     function onRestoreFailed(data) {
+      if (isForeignSessionEvent(data)) return;
       set('runtimeRestoreInFlight', false);
       ctx.notifySnapshotRestoreAvailability();
       const msg = (data && data.error) ? data.error : t('confirm.rollbackFailed');
+      window.ChatPetBridge?.showError?.(msg);
       ctx.notifyUser(msg, 'error', { duration: 5000 });
       ctx.refreshSnapshotTimelinePanel();
     }

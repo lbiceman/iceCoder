@@ -6,7 +6,6 @@ const apiPort = Number(process.env.PORT) || 1024;
 const vitePort = Number(process.env.VITE_PORT) || 1025;
 const repoRoot = __dirname;
 const publicRoot = path.resolve(repoRoot, 'src/public');
-const distPublic = path.resolve(repoRoot, 'dist/public');
 
 function copyDirSync(src: string, dst: string) {
   fs.mkdirSync(dst, { recursive: true });
@@ -36,7 +35,10 @@ export default defineConfig({
     },
     {
       name: 'icecoder-copy-static-assets',
-      closeBundle() {
+      apply: 'build',
+      writeBundle(options) {
+        if (!options.dir) return;
+        const distPublic = options.dir;
         const iconsSrc = path.join(publicRoot, 'icons');
         if (fs.existsSync(iconsSrc)) {
           copyDirSync(iconsSrc, path.join(distPublic, 'icons'));
@@ -56,12 +58,31 @@ export default defineConfig({
   build: {
     outDir: path.resolve(__dirname, 'dist/public'),
     emptyOutDir: true,
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: 'locale', test: /[\\/]js[\\/]i18n\.ts$/, priority: 3 },
+            { name: 'chat-foundation', test: /[\\/]js[\\/](?:window-chrome|icon|notification|modal|menu|diff-viewer|etl-prefs|model-names|config-[\w-]+|session-pet|chat-(?:websocket|session|session-store|session-sidebar|markdown|ui|image-preview))\.[jt]s$/, priority: 2 },
+          ],
+        },
+      },
+    },
   },
   server: {
     host: true,
     port: vitePort,
     // 将 API 请求代理到 Express 后端（PORT / VITE_PORT 可覆盖，开发不锁死端口）
     proxy: {
+      '/api/config/data-directory': {
+        target: `http://localhost:${apiPort}`,
+        changeOrigin: false,
+      },
+      '/api/workspace/': {
+        target: `http://localhost:${apiPort}`,
+        changeOrigin: false,
+        ws: true,
+      },
       '/api': {
         target: `http://localhost:${apiPort}`,
         changeOrigin: true,

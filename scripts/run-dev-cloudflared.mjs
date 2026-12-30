@@ -19,7 +19,7 @@ const metricsHost = process.env.ICE_TUNNEL_METRICS_HOST?.trim() || '127.0.0.1';
 const child = spawn(
   bin,
   ['tunnel', '--url', `http://127.0.0.1:${apiPort}`, '--metrics', `${metricsHost}:${metricsPort}`],
-  { stdio: 'inherit', shell: process.platform === 'win32', windowsHide: true },
+  { stdio: 'inherit', windowsHide: true },
 );
 
 child.on('error', (err) => {

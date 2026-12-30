@@ -5,6 +5,8 @@
  */
 
 import type { ToolCall } from '../../llm/types.js';
+import { verificationExtension } from '../document-deliverable.js';
+import type { OperationOutcomeLedger } from '../operation-outcome.js';
 import type { RepoContext } from '../repo-context.js';
 import type { RunCommandResultClassification } from '../run-command-result.js';
 import type { TaskState } from '../task-state.js';
@@ -23,6 +25,10 @@ export interface AgentTaskOutcome {
   filesChanged: AgentFileChange[];
   /** 已按新鲜度过滤：命令之后没有任何子 Agent 再写工作区 */
   freshEvidence: AgentEvidenceRecord[];
+  /** An interrupted worker left changes in the shared workspace. */
+  requiresInspection?: boolean;
+  /** The previous parent process did not record this worker's delivery. */
+  recovered?: boolean;
 }
 
 function syntheticFileCall(parentToolCallId: string, index: number, change: AgentFileChange): ToolCall {
@@ -36,8 +42,30 @@ function syntheticFileCall(parentToolCallId: string, index: number, change: Agen
 export function mergeAgentFileChanges(
   parentToolCallId: string,
   outcome: AgentTaskOutcome,
-  target: { taskState: TaskState; repoContext: RepoContext },
+  target: { taskState: TaskState; repoContext: RepoContext; interruptedTargets?: string[]; interruptedEffects?: string[];
+    operationOutcomes?: OperationOutcomeLedger },
 ): void {
+  target.operationOutcomes?.settleWorker(outcome.agentId, !!outcome.requiresInspection);
+  // Directly edited data and documents fall outside project test detection.
+  // The parent must see the artifact before it accepts a worker's self-report.
+  const goal = outcome.filesChanged.some(change => change.viaCommand) ? target.taskState.snapshot().goal.replaceAll('\\', '/') : '';
+  const paths = outcome.filesChanged.filter(change => !change.deleted && (
+    outcome.requiresInspection || outcome.recovered ||
+    (!verificationExtension(change.path) && (!change.viaCommand || goal.includes(change.path)))
+  )).map(change => change.path);
+  if (paths.length) {
+    // Reuse the durable recovery gate. The caller applies this after ordinary
+    // read receipts, so a simultaneous parent read cannot clear a worker edit.
+    target.interruptedTargets = [...new Set([...(target.interruptedTargets ?? []), ...paths])];
+    target.taskState.noteVerificationPaths(paths);
+  }
+  if (outcome.requiresInspection) {
+    // Deleted files cannot be inspected with a read. Keep a distinct receipt
+    // for the worker instead of silently losing the deletion on restart.
+    if (outcome.filesChanged.some(change => change.deleted)) {
+      target.interruptedEffects = [...new Set([...(target.interruptedEffects ?? []), 'task:' + outcome.agentId])];
+    }
+  }
   outcome.filesChanged.forEach((change, index) => {
     const call = syntheticFileCall(parentToolCallId, index, change);
     const result = { success: true, output: `[sub-agent ${outcome.agentId}] ${change.path}` };
@@ -52,7 +80,7 @@ export function importAgentVerificationEvidence(
   verificationState: VerificationRuntimeState,
   plan: VerificationPlan | null,
 ): number {
-  if (!plan) return 0;
+  if (!plan || outcome.requiresInspection || outcome.recovered) return 0;
   let imported = 0;
   for (const evidence of outcome.freshEvidence) {
     const recorded = recordVerificationCommandResult(verificationState, {

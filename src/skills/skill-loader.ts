@@ -3,6 +3,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../runtime/data-write.js';
 import path from 'node:path';
 import { parseFrontmatter } from '../memory/file-memory/memory-scanner.js';
 import { extractBodyFromMarkdown } from '../memory/file-memory/memory-parser.js';
@@ -278,7 +279,7 @@ export async function updateSkillContent(
   }
   const normalized = content.replace(/\r\n/g, '\n');
   const withNewline = normalized.endsWith('\n') ? normalized : `${normalized}\n`;
-  await fs.writeFile(filePath, withNewline, 'utf-8');
+  await writeFileAtomic(filePath, withNewline);
   const stat = await fs.stat(filePath);
   return { filename, content: withNewline, meta: buildSkillMeta(filename, withNewline, stat.mtimeMs) };
 }

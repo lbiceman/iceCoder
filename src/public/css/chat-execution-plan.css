@@ -43,7 +43,8 @@ body.etl-panel-open .page-container {
   transition: padding-right var(--transition);
 }
 
-body.etl-pet-hidden-by-panel #agent-status-bar {
+/* Desktop panes reserve their own width. Only the mobile sheet covers chat. */
+html[data-shell="mobile"] body.etl-pet-hidden-by-panel #agent-status-bar {
   display: none;
 }
 
@@ -89,57 +90,12 @@ html[data-shell="mobile"] .etl-panel-resizer {
   display: none;
 }
 
-/* ── 头部 ── */
-.etl-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--border-color);
-  background: var(--surface-sidebar);
-  flex-shrink: 0;
-}
-
-.etl-title {
-  font-weight: 600;
-  font-size: 13px;
-  line-height: 1.3;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  flex: 1;
-}
-
-.etl-minimize {
-  flex-shrink: 0;
-  width: 24px;
-  height: 24px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: pointer;
-  transition: background var(--transition-fast), color var(--transition-fast);
-}
-
 .etl-min-icon {
   display: block;
   width: 12px;
   height: 1.5px;
   border-radius: 1px;
   background: currentColor;
-}
-
-.etl-minimize:hover,
-.etl-minimize:focus-visible {
-  background: var(--bg-hover);
-  color: var(--text-primary);
-  outline: none;
 }
 
 /* ── 可滚动主区（工作台 / 执行流） ── */
@@ -259,6 +215,11 @@ html[data-shell="mobile"] .etl-panel-resizer {
   background: var(--surface-raised);
 }
 
+.etl-wb-flow > .etl-wb-section-head {
+  padding: 0 8px;
+  border-bottom: 1px solid var(--border-color);
+}
+
 /* ── 检查点 / 执行流 可拖拽分隔线 ── */
 .etl-wb-splitter {
   flex: 0 0 auto;
@@ -329,16 +290,10 @@ body.etl-splitter-dragging * {
   white-space: nowrap;
 }
 
-.etl-wb-desc {
-  margin: 0;
-  color: var(--text-muted);
-  font-size: 11px;
-  line-height: 1.45;
-}
-
 .etl-wb-chapters .etl-chapter-list,
 .etl-wb-chapters .etl-chapter-empty {
   flex: 1;
+  margin-right: 2px;
   min-height: 0;
   overflow: auto;
 }
@@ -460,6 +415,290 @@ body.etl-splitter-dragging * {
   width: 24px;
 }
 
+.etl-chapter-scene-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-top: 1px;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.etl-chapter-scene-count {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.etl-chapter-scene-pill {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.55;
+}
+
+.etl-chapter-scene-pill.is-passed {
+  background: var(--success-light);
+  color: var(--success);
+}
+
+.etl-chapter-scene-pill.is-failed {
+  background: var(--danger-light);
+  color: var(--danger);
+}
+
+.etl-chapter-scene-pill.is-running {
+  background: var(--warning-light);
+  color: var(--warning);
+}
+
+.etl-flow-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: -1px;
+}
+
+.etl-flow-tab {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 8px 10px 6px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  background: none;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color var(--transition), border-color var(--transition);
+}
+
+.etl-flow-tab:hover {
+  color: var(--text-primary);
+}
+
+.etl-flow-tab.is-active {
+  background: none;
+  color: var(--text-primary);
+  border-bottom-color: var(--accent);
+  font-weight: 600;
+  box-shadow: none;
+  cursor: default;
+}
+
+.etl-flow-tab-count {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.etl-flow-tab-count:empty {
+  display: none;
+}
+
+.etl-flow-tab.is-active .etl-flow-tab-count {
+  color: var(--text-secondary);
+}
+
+.etl-wb-flow > .etl-flow-page {
+  display: none;
+  min-height: 0;
+}
+
+.etl-wb-flow.is-showing-scene > #etl-flow-page,
+.etl-wb-flow.is-showing-scene > #etl-round-timeline,
+.etl-wb-flow.is-showing-scene > #etl-task-overview,
+.etl-wb-flow.is-showing-scene > #etl-current-step,
+.etl-wb-flow.is-showing-scene > #exec-plan-list,
+.etl-wb-flow.is-showing-scene > .etl-plan-empty,
+.etl-wb-flow.is-showing-scene > #etl-llm-activity {
+  display: none !important;
+}
+
+.etl-wb-flow.is-showing-flow > #etl-chapter-scene {
+  display: none !important;
+}
+
+.etl-wb-flow > .etl-flow-page.is-active {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.etl-wb-flow > .etl-chapter-scene.etl-flow-page.is-active {
+  overflow: auto;
+  padding: 8px 12px 14px;
+  background: transparent;
+}
+
+.etl-chapter-scene-files {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.etl-chapter-scene-files .etl-snapshot-file {
+  margin-bottom: 0;
+  padding: 8px 10px;
+}
+
+.etl-chapter-scene-file.is-open {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.etl-chapter-scene-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.etl-chapter-scene-badge.is-add {
+  background: var(--success-light);
+  color: var(--success);
+}
+
+.etl-chapter-scene-badge.is-edit {
+  background: var(--surface-raised);
+  color: var(--text-muted);
+}
+
+.etl-chapter-scene-badge.is-command {
+  background: var(--accent-light);
+  color: var(--text-secondary);
+}
+
+.etl-chapter-scene-badge.is-del {
+  background: var(--danger-light);
+  color: var(--danger);
+}
+
+.etl-chapter-scene-file-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.etl-chapter-scene-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.etl-chapter-scene-file-row:hover .etl-chapter-scene-path {
+  color: var(--accent);
+}
+
+.etl-chapter-scene-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.etl-chapter-scene-stat-add {
+  color: var(--success);
+}
+
+.etl-chapter-scene-stat-del {
+  color: var(--danger);
+}
+
+.etl-chapter-scene-diff {
+  margin-top: 8px;
+  max-height: 240px;
+  overflow: auto;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-input);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.etl-chapter-scene-diff-body {
+  display: table;
+  min-width: 100%;
+  border-collapse: collapse;
+}
+
+.etl-chapter-scene-diff-line {
+  display: table-row;
+  color: var(--text-secondary);
+}
+
+.etl-chapter-scene-diff-line > span {
+  display: table-cell;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+.etl-chapter-scene-diff-line.is-add > span {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+
+.etl-chapter-scene-diff-line.is-del > span {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+
+.etl-chapter-scene-diff-line.is-hunk > span {
+  background: var(--diff-hunk-bg);
+  color: var(--diff-hunk-text);
+}
+
+.etl-chapter-scene-diff-note,
+.etl-chapter-scene-empty {
+  margin-top: 8px;
+  padding: 8px 2px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.etl-chapter-gap {
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 4px 0 4px 32px;
+}
+
 .etl-chapter-load-more {
   flex-shrink: 0;
   margin: 0;
@@ -487,6 +726,7 @@ body.etl-splitter-dragging * {
   min-width: 0;
   min-height: 0;
   flex: 1 1 auto;
+  margin-right: 2px;
   display: flex;
   flex-direction: column;
   gap: var(--space-2);
@@ -672,6 +912,13 @@ body.etl-splitter-dragging * {
 .etl-round-badge.status-failed {
   background: var(--danger-light);
   color: var(--danger);
+}
+
+.etl-round-badge.status-paused,
+.etl-round-badge.status-interrupted,
+.etl-round-badge.status-unverified {
+  color: var(--warning);
+  background: var(--warning-light);
 }
 
 .etl-round-badge.status-running {
@@ -1077,72 +1324,6 @@ body.etl-splitter-dragging * {
   cursor: default;
 }
 
-/* ── Footer ── */
-.etl-footer {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: nowrap;
-  min-width: 0;
-  padding: 6px 10px;
-  border-top: 1px solid var(--border-color);
-  background: var(--surface-sidebar);
-  font-size: 11px;
-  line-height: 1.3;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
-.etl-foot-item {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 4px;
-  flex: 0 0 auto;
-  white-space: nowrap;
-  font-variant-numeric: tabular-nums;
-}
-
-.etl-foot-token {
-  display: block;
-  flex: 1 1 0;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.etl-foot-item b {
-  font-weight: 600;
-  color: var(--text-secondary);
-}
-
-.etl-foot-toggle {
-  appearance: none;
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--text-primary);
-  font: inherit;
-  cursor: pointer;
-  flex: 0 0 auto;
-}
-
-.etl-foot-toggle b {
-  color: inherit;
-}
-
-.etl-foot-toggle:hover,
-.etl-foot-toggle:focus-visible {
-  color: var(--text-primary);
-  text-decoration: underline;
-  outline: none;
-}
-
-.etl-foot-toggle[aria-expanded="true"] {
-  color: var(--text-primary);
-}
-
 .etl-files-sheet {
   position: absolute;
   left: 0;
@@ -1258,7 +1439,7 @@ body.etl-splitter-dragging * {
 
 .etl-mbackdrop {
   position: fixed;
-  inset: 0;
+  inset: var(--window-caption-height) 0 0;
   z-index: 96;
   background: rgba(0, 0, 0, 0.42);
   opacity: 0;
@@ -1281,7 +1462,10 @@ body.etl-splitter-dragging * {
   flex-direction: column;
   width: 100%;
   max-width: 100vw;
-  max-height: 78vh;
+  /* Give nested flex panes a definite block size, including mobile keyboards. */
+  height: 78vh;
+  height: 78dvh;
+  max-height: calc(100% - var(--window-caption-height));
   background-color: var(--surface-panel);
   border-top: 1px solid var(--border-color);
   border-radius: var(--radius-lg) var(--radius-lg) 0 0;
@@ -1308,11 +1492,6 @@ body.etl-splitter-dragging * {
   margin: var(--space-2) auto 2px;
   border-radius: var(--radius-pill);
   background: var(--border-strong);
-}
-
-.etl-msheet .etl-header {
-  border-bottom: 1px solid var(--border-color);
-  background: transparent;
 }
 
 .etl-msheet .etl-main-scroll {
@@ -1499,6 +1678,16 @@ body.etl-splitter-dragging * {
   font-variant-numeric: tabular-nums;
 }
 
+.etl-snapshot-file-reveal {
+  flex: none;
+  background: none;
+  border: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.etl-snapshot-file-reveal:hover { color: var(--accent); }
+
 .etl-snapshot-file-name {
   appearance: none;
   display: block;
@@ -1535,4 +1724,14 @@ body.etl-splitter-dragging * {
 .etl-snapshot-file-name:disabled {
   cursor: wait;
   opacity: 0.7;
+}
+.etl-interrupted-review {
+  margin-inline-start: auto;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
 }

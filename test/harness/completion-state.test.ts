@@ -189,6 +189,16 @@ describe('evaluateCompletionHardState', () => {
     }))).toMatchObject({ reason: 'operation_write_failed' });
   });
 
+  it('keeps denials and remote failures across unrelated progress and same-target inspections',()=>{
+    for (const disposition of ['user_denied','policy_block','execution_fail'] as const) {
+      const failed = outcome({toolCallId:'w',scope:'target:a',effect:'external_change',status:'failed',disposition});
+      const observed = outcome({toolCallId:'r',scope:'target:a',effect:'observe',at:2});
+      const other = outcome({toolCallId:'b',scope:'target:b',effect:'local_change',at:3});
+      expect(decide(failed,observed,other)?.outcome.toolCallId).toBe('w');
+      expect(decide(failed,observed,other,outcome({toolCallId:'fix',scope:'target:a',effect:'external_change',at:4}))).toBeNull();
+    }
+  });
+
   it('ignores stop-verification synthetic calls; the verification path owns their result', () => {
     expect(decide(outcome({
       toolCallId: `${STOP_VERIFICATION_TOOL_CALL_PREFIX}plan:0:run:1`,

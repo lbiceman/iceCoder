@@ -399,6 +399,11 @@
   transition: transform var(--transition);
 }
 
+.config-default-switch input:focus-visible + .config-default-switch-track {
+  outline: 2px solid var(--primary-color, currentColor);
+  outline-offset: 3px;
+}
+
 .config-default-switch input:checked + .config-default-switch-track {
   background: var(--accent);
 }
@@ -477,6 +482,44 @@
 
 .mcp-error-text {
   color: var(--danger);
+}
+
+.mcp-search {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 8px;
+  margin: 0 0 12px;
+}
+
+.mcp-search input {
+  min-width: 0;
+  padding: 8px 10px;
+  color: var(--text-primary);
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius);
+  font-size: 13px;
+}
+
+.mcp-search input:focus-visible {
+  border-color: var(--accent-border);
+  box-shadow: var(--focus-ring);
+}
+
+.mcp-search p,
+.mcp-search ol {
+  grid-column: 1 / -1;
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.mcp-search ol {
+  padding: 6px 0 6px 26px;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+  line-height: 1.8;
 }
 
 .mcp-tools-table-wrap {
@@ -921,6 +964,30 @@ body.setup-required .chat-sidebar-settings-btn {
 .settings-data-directory-controls .btn {
   flex-shrink: 0;
 }
+.settings-data-directory-controls .btn[hidden] {
+  display: none;
+}
+#setup-data-repair {
+  margin-inline-start: 8px;
+  padding: 0;
+  background: transparent;
+  border: none;
+  font: inherit;
+  color: var(--accent);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+#settings-repair-result:not(:empty) {
+  margin-top: 9px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+#settings-repair-result[data-error="true"] {
+  color: var(--danger, #cf5151);
+}
 
 .settings-data-directory-note {
   margin: 11px 0 0;
@@ -939,71 +1006,9 @@ body.setup-required .chat-sidebar-settings-btn {
   letter-spacing: 0.02em;
 }
 
-.settings-blacklist-card {
-  padding-bottom: 13px;
-}
-
-.settings-shell-rules-panel {
-  margin: 11px 0 9px;
-  padding: 11px 13px;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md, 10px);
-  background: color-mix(in srgb, var(--bg-card) 88%, var(--bg-secondary));
-}
-
-.settings-shell-rules-list {
-  margin: 0;
-  padding-left: 1.15em;
-  font-size: 12px;
-  line-height: 1.55;
-  color: var(--text-muted);
-}
-
-.settings-shell-rules-list li + li {
-  margin-top: 4px;
-}
-
-.settings-shell-rules-list strong {
-  color: var(--text-secondary);
-  font-weight: 600;
-}
-
 .settings-card-desc--footnote {
   margin-top: 2px;
   font-size: 11.5px;
-}
-
-.settings-blacklist-editor {
-  position: relative;
-  border-radius: var(--radius);
-  overflow: hidden;
-  border: 1px solid color-mix(in srgb, var(--border-color) 80%, var(--accent) 20%);
-  background: color-mix(in srgb, var(--bg-input) 92%, transparent);
-}
-
-.settings-blacklist-textarea {
-  display: block;
-  width: 100%;
-  min-height: 220px;
-  max-height: 360px;
-  padding: 14px 16px;
-  border: none;
-  resize: vertical;
-  font-family: ui-monospace, 'Cascadia Code', 'SF Mono', Consolas, monospace;
-  font-size: 12.5px;
-  line-height: 1.65;
-  color: var(--text-primary);
-  background: transparent;
-  box-sizing: border-box;
-}
-
-.settings-blacklist-textarea:focus {
-  outline: none;
-}
-
-.settings-blacklist-editor:focus-within {
-  border-color: var(--accent-border);
-  box-shadow: var(--focus-ring);
 }
 
 .settings-card-footer {

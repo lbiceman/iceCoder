@@ -791,16 +791,17 @@ tags: tool:vitest, testing
 describe('时间范围集成', () => {
   it('关键词回退路径 — 时间范围内的记忆排序更高', async () => {
     const oldPath = path.join(tempDir, 'old_pref.md');
+    // “最近”是七天。对照组应在窗口之外，但仍在有效期内。
+    const oldDate = new Date(Date.now() - 14 * 86_400_000);
     const oldContent = `---
 name: old_preference
 description: 用户的编程偏好
 type: user
-createdAt: 2026-01-01T00:00:00.000Z
+createdAt: ${oldDate.toISOString()}
 ---
 
 用户偏好 Python`;
     await fs.writeFile(oldPath, oldContent, 'utf-8');
-    const oldDate = new Date('2026-01-01T00:00:00.000Z');
     await fs.utimes(oldPath, oldDate, oldDate);
 
     const newContent = `---
@@ -817,5 +818,6 @@ createdAt: ${new Date().toISOString()}
 
     expect(result.memories.length).toBe(2);
     expect(result.memories[0].filename).toBe('new_pref.md');
+    expect(result.memories[1].filename).toBe('old_pref.md');
   });
 });

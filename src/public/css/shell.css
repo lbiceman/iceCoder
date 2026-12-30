@@ -86,7 +86,45 @@
   }
 }
 
-/* ===== Responsive ===== */
+/* The desktop route can also be resized after launch. Keep the mounted chat alive. */
+.narrow-session-toggle { display: none; }
+@media (max-width: 768px) {
+  html[data-shell="desktop"] .app-shell { flex-direction: column; }
+  html[data-shell="desktop"] .narrow-session-toggle {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex: 0 0 40px;
+    padding: 0 14px;
+    background: var(--surface-sidebar);
+    color: var(--text-primary);
+    font: 500 14px var(--font);
+    cursor: pointer;
+    border: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .narrow-session-toggle::before {
+    content: "";
+    width: 16px;
+    height: 2px;
+    background: currentColor;
+    box-shadow: 0 5px currentColor, 0 -5px currentColor;
+  }
+  .narrow-session-toggle[aria-expanded=true] { color: var(--accent); }
+  html[data-shell="desktop"] .app-shell > .chat-session-sidebar {
+    display: none;
+    position: fixed;
+    inset: calc(40px + var(--window-caption-height, 0px)) auto 0 0;
+    width: min(300px, 88vw);
+    height: auto;
+    z-index: 105;
+    box-shadow: var(--shadow-md);
+  }
+  html[data-shell="desktop"] .app-shell > .chat-session-sidebar.is-narrow-open { display: flex; }
+  html.ice-window-chrome[data-shell="desktop"] .narrow-session-toggle { display: none; }
+  html.ice-window-chrome[data-shell="desktop"] .app-shell > .chat-session-sidebar { top: var(--window-caption-height); }
+  .chat-session-sidebar .chat-sidebar-resizer { display: none; }
+}
 @media (max-width: 640px) {
   .config-page { padding: 0 12px; margin: 16px auto; }
   .form-grid { grid-template-columns: 1fr; }

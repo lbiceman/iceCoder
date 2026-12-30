@@ -10,9 +10,48 @@ function occupyPort(port: number): Promise<net.Server> {
   });
 }
 
+const release = (server: net.Server) => new Promise<void>(resolve => server.close(() => resolve()));
+
+// Reserve the actual range before testing it. Retry only fixture setup,
+// never a failed assertion, and close partial reservations on collisions.
+async function reserveRange(count: number) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const servers = [await occupyPort(0)];
+    const { port } = servers[0].address() as net.AddressInfo;
+    try {
+      if (port + count <= 65536) {
+        while (servers.length < count) servers.push(await occupyPort(port + servers.length));
+        return {port, servers};
+      }
+    } catch (err) {
+      if (!['EADDRINUSE','EACCES'].includes((err as NodeJS.ErrnoException).code ?? '')) {
+        await Promise.all(servers.map(release));
+        throw err;
+      }
+    }
+    await Promise.all(servers.map(release));
+  }
+  throw new Error('Unable to reserve consecutive loopback ports');
+}
+
 describe('port-utils', () => {
+  it('避开已经运行的桌面后台使用的通配监听端口', async () => {
+    const server = net.createServer();
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(0, resolve);
+    });
+    try {
+      const { port } = server.address() as net.AddressInfo;
+      expect(await isPortFree(port)).toBe(false);
+    } finally {
+      server.close();
+    }
+  });
+
   it('isPortFree 对空闲端口返回 true', async () => {
-    const port = 20_000 + Math.floor(Math.random() * 40_000);
+    const {port, servers} = await reserveRange(1);
+    await release(servers[0]);
     expect(await isPortFree(port)).toBe(true);
   });
 
@@ -27,9 +66,9 @@ describe('port-utils', () => {
   });
 
   it('getAvailablePort 跳过被占端口、返回首个空闲端口', async () => {
-    const occupied = await occupyPort(0);
-    const { port } = occupied.address() as net.AddressInfo;
+    const {port, servers: [occupied, next]} = await reserveRange(2);
     try {
+      await release(next);
       const found = await getAvailablePort(port, 3);
       expect(found).toBe(port + 1);
       expect(await isPortFree(found)).toBe(true);
@@ -39,16 +78,11 @@ describe('port-utils', () => {
   });
 
   it('getAvailablePort 全部被占时抛错', async () => {
-    const servers: net.Server[] = [];
-    const start = 22_000 + Math.floor(Math.random() * 20_000);
-    for (let i = 0; i < 3; i++) {
-      const server = await occupyPort(start + i);
-      servers.push(server);
-    }
+    const {port:start, servers} = await reserveRange(3);
     try {
       await expect(getAvailablePort(start, 3)).rejects.toThrow(/No free port/);
     } finally {
-      servers.forEach((s) => s.close());
+      await Promise.all(servers.map(release));
     }
   });
 });

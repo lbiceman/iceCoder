@@ -1,0 +1,151 @@
+.shortcut-dialog .modal-panel-box {
+  width: 760px;
+  height: min(650px, 100%);
+}
+
+.shortcut-dialog .modal-panel-toolbar {
+  padding: 12px 18px 14px;
+  border-bottom: 1px solid var(--border-color);
+}
+
+.shortcut-filter {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 10px;
+  background: var(--surface-panel);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+}
+
+.shortcut-filter:focus-within { border-color: var(--accent); }
+.shortcut-filter svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+}
+
+.shortcut-filter input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: 13px var(--font);
+}
+
+/* Show one focus outline around the full search control, including its icon and count. */
+.shortcut-filter input:focus-visible { outline: none; }
+.shortcut-count { font-size: 12px; font-variant-numeric: tabular-nums; }
+.shortcut-dialog .modal-panel-body {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  flex: 1;
+  padding: 0;
+  overflow: hidden;
+}
+
+.shortcut-categories, .shortcut-list {
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+
+.shortcut-categories {
+  padding: 12px 10px;
+  border-right: 1px solid var(--border-color);
+  background: var(--surface-panel);
+}
+
+.shortcut-categories button {
+  display: block;
+  width: 100%;
+  min-width: 132px;
+  padding: 8px 12px;
+  margin-bottom: 2px;
+  text-align: left;
+  white-space: nowrap;
+  font: 13px var(--font);
+  color: var(--text-secondary);
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+
+.shortcut-categories button:disabled { opacity: .45; cursor: default; }
+.shortcut-categories button:enabled:hover { background: var(--bg-hover); }
+.shortcut-categories button[aria-pressed="true"] {
+  color: var(--text-primary);
+  background: var(--bg-active);
+  font-weight: 600;
+}
+
+.shortcut-categories button:focus-visible, .shortcut-list:focus-visible {
+  outline: 2px solid var(--focus-ring-color);
+  outline-offset: -2px;
+}
+
+.shortcut-list { padding: 0 20px 16px; }
+.shortcut-list h4 {
+  position: sticky;
+  top: 0;
+  padding: 14px 0 6px;
+  font-size: 13px;
+  color: var(--accent);
+  background: var(--bg-card);
+}
+
+.shortcut-row:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 38px;
+  padding: 6px 0;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--text-primary);
+}
+.shortcut-row:last-child { border-bottom: 0; }
+.shortcut-keys, .shortcut-chord {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.shortcut-keys { flex-wrap: wrap; justify-content: flex-end; }
+.shortcut-chord { white-space: nowrap; }
+.shortcut-chord kbd {
+  min-width: 23px;
+  padding: 1px 6px;
+  border: 1px solid var(--border-color);
+  border-bottom-width: 2px;
+  border-radius: 5px;
+  background: var(--surface-panel);
+  text-align: center;
+  color: var(--text-secondary);
+  font: 12px/18px var(--font-mono);
+}
+
+.shortcut-empty { margin: 54px auto; text-align: center; }
+
+@media (max-width: 680px) {
+  .shortcut-dialog .modal-panel-body {
+    grid-template-columns: min(32%, 152px) minmax(0, 1fr);
+  }
+  .shortcut-categories { padding: 8px 6px; }
+  .shortcut-categories button { min-width: 0; padding: 7px 8px; white-space: normal; overflow-wrap: anywhere; }
+  .shortcut-list { padding-inline: 12px; }
+  .shortcut-row:not([hidden]) { flex-wrap: wrap; gap: 6px; }
+  .shortcut-row > :first-child { flex: 1 1 120px; }
+  .shortcut-keys { margin-left: auto; }
+}

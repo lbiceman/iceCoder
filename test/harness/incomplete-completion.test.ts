@@ -9,6 +9,25 @@ import {
 import type { ProjectCheckpointV3 } from '../../src/types/runtime-checkpoint.js';
 
 describe('hasPendingWork', () => {
+  it.each([
+    ['先查明原因。请修改 `src/clock.ts` 的单位，只回复差值。', true],
+    ['检查线上差异，调整 src/clock.ts 后仅回复数量。', true],
+    ['Only update ./src/clock.ts. Return just the result.', true],
+    ['Read the config, then fix src/clock.ts and report the reason.', true],
+    ['解释如何修改 src/clock.ts，只回复要点。', false],
+    ['只读，修改 src/clock.ts 会导致什么问题？', false],
+    ['不要改动文件，更新 src/clock.ts 是否合理？', false],
+    ['How would you edit src/clock.ts?', false],
+    ['Read only. Update src/clock.ts in your example.', false],
+    ['Fix src/clock.tsx', false],
+    ['Check src/clock.ts. Then fix the deployment.', false],
+  ] as const)('distinguishes edits of an observed file from analysis: %s', (goal, expected) => {
+    const task = {goal, intent:'debug' as const, phase:'context' as const, filesRead:['src/clock.ts'],
+      filesChanged:[] as string[], commandsRun:[]};
+    expect(hasPendingWork(task)).toBe(expected);
+    expect(hasPendingWork({...task,filesChanged:['other.txt']})).toBe(expected);
+    expect(hasPendingWork({...task,filesChanged:['src/clock.ts']})).toBe(false);
+  });
   it('is false when engineering test failed (no hard block)', () => {
     expect(hasPendingWork({
       goal: 'x', intent: 'edit', phase: 'verification',

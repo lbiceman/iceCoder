@@ -1,7 +1,8 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import { TaskState } from '../../src/harness/task-state.js';
 
 import {
   buildVerificationPlan,
@@ -321,6 +322,81 @@ describe('resolveVerificationPlan', () => {
     });
   });
 
+  it.each([
+    ['go.mod', 'module example.org/app', 'go test ./...'],
+    ['Cargo.toml', '[package]', 'cargo test'],
+    ['pom.xml', '<project/>', 'mvn test'],
+    ['build.gradle.kts', '', 'gradle test'],
+    ['App.sln', '', 'dotnet test'],
+    ['Package.swift', '', 'swift test'],
+    ['pyproject.toml', '[tool.pytest.ini_options]', (process.platform === 'win32' ? 'python' : 'python3') + ' -m pytest -q'],
+  ])('discovers a test command from %s', async (name, contents, command) => {
+    const root = temporaryWorkspace();
+    writeFileSync(join(root, name), contents);
+    expect(await resolveVerificationPlan({ workspaceRoot: root, goal: '修复排序' })).toMatchObject({
+      kind: 'resolved', plan: { commands: [{ command, required: true }] },
+    });
+  });
+
+  it('selects the changed language in a mixed repository and respects explicit commands', async () => {
+    const root = temporaryWorkspace();
+    writeFileSync(join(root, 'go.mod'), 'module example.org/app');
+    writeJson(root, 'package.json', { scripts: { test: 'vitest' } });
+    const opts = { workspaceRoot: root, changedFiles: ['service/main.go'], goal: '修复排序' };
+    expect(await resolveVerificationPlan(opts)).toMatchObject({ plan: { commands: [{ command: 'go test ./...' }] } });
+    expect(await resolveVerificationPlan({ ...opts, goal: '验收命令：`npm test`' })).toMatchObject({
+      plan: { source: 'user', commands: [{ command: 'npm test' }] },
+    });
+  });
+
+  it('scopes mixed monorepo tests to the closest runner and does not count partial coverage', async () => {
+    const root = temporaryWorkspace();
+    writeJson(root, 'package.json', { scripts: { test: 'vitest' } });
+    for (const name of ['packages/lib', 'packages/app ui', 'api', 'bad&path']) mkdirSync(join(root, name), { recursive: true });
+    writeJson(root, 'packages/lib/package.json', { scripts: { test: 'vitest' } });
+    writeJson(root, 'packages/app ui/package.json', { scripts: { test: 'node test' } });
+    writeFileSync(join(root, 'api/go.mod'), 'module example.org/api');
+    writeFileSync(join(root, 'bad&path/go.mod'), 'module example.org/invalid');
+    const changedFiles = ['api/server.go', 'packages/lib/index.ts', 'packages/lib/test.ts', join(root, 'packages/app ui/main.js')];
+    const plan = await resolveVerificationPlan({ workspaceRoot: root, changedFiles, goal: 'fix bugs' });
+    expect(plan).toMatchObject({ plan: { commands: [
+      { command: 'cd "api" && go test ./...' }, { command: 'cd "packages/app ui" && npm test' },
+      { command: 'cd "packages/lib" && npm test' },
+    ] } });
+    for (const extra of ['unknown.py', 'bad&path/extra.go', '../outside.ts']) {
+      expect(await resolveVerificationPlan({ workspaceRoot: root, changedFiles: [...changedFiles, extra], goal: '' }))
+        .toEqual({ kind: 'unavailable' });
+    }
+  });
+
+  it('covers more than 96 directories and 16 packages without accepting a partial plan', async () => {
+    const root = temporaryWorkspace();
+    const changedFiles: string[] = [];
+    for (let i = 0; i < 20; i++) {
+      const dir = 'pkg-' + i;
+      mkdirSync(join(root, dir));
+      writeJson(root, dir + '/package.json', { scripts: { test: 'vitest' } });
+      for (let j = 0; j < 6; j++) changedFiles.push(dir + '/src-' + j + '/mod.ts');
+    }
+    const resolve = () => resolveVerificationPlan({workspaceRoot: root, changedFiles, goal:''});
+    const result = await resolve();
+    expect(result.kind === 'resolved' && result.plan.commands).toHaveLength(20);
+    changedFiles.reverse();
+    expect(await resolve()).toEqual(result);
+    changedFiles.push('other/missing.py');
+    expect(await resolve()).toEqual({kind:'unavailable'});
+  });
+
+  it('uses unittest for standard library test projects without metadata', async () => {
+    const root = temporaryWorkspace();
+    mkdirSync(join(root, 'tests'));
+    writeFileSync(join(root, 'tests/test_add.py'), 'import unittest\nclass Add(unittest.TestCase): pass');
+    const plan = await resolveVerificationPlan({ workspaceRoot: root, goal: '', changedFiles: ['tests/test_add.py', 'sum.py'] });
+    expect(plan).toMatchObject({ plan: { commands: [
+      { command: (process.platform === 'win32' ? 'python' : 'python3') + ' -m unittest discover -s tests' },
+    ] } });
+  });
+
   it('falls back to npm without a lockfile', async () => {
     const root = temporaryWorkspace();
     writeJson(root, 'package.json', { scripts: { test: 'node test.js' } });
@@ -335,6 +411,35 @@ describe('resolveVerificationPlan', () => {
         commands: [{ command: 'npm test', required: true }],
       },
     });
+  });
+
+  it('restores affected packages for shell edits and deleted sources without inventing deliverables', async () => {
+    const root = temporaryWorkspace();
+    for (const dir of ['ui', 'api']) mkdirSync(join(root, dir));
+    writeJson(root, 'ui/package.json', { packageManager: 'pnpm@9.3.0', scripts: { test: 'vitest' } });
+    writeFileSync(join(root, 'api/go.mod'), 'module example.org/api');
+    const task = new TaskState('update dependencies');
+    task.recordCommandWorkspaceMutation(['ui/package.json', 'ui/pnpm-lock.yaml', 'notes.md']);
+    task.recordToolResult({ id: 'd', name: 'fs_operation', arguments: { operation: 'delete', path: 'api/old.go' } },
+      { success: true, output: '' });
+    const restored = new TaskState('');
+    restored.applySnapshot(task.snapshot());
+    expect(restored.snapshot().filesChanged).toEqual([]);
+    const options = { workspaceRoot: root, goal: '', changedFiles: restored.verificationTargets() };
+    expect(await resolveVerificationPlan(options)).toMatchObject({ plan: { commands: [
+      { command: 'cd "api" && go test ./...' }, { command: 'cd "ui" && pnpm test' },
+    ] } });
+    options.changedFiles.push('unknown/Cargo.lock');
+    expect(await resolveVerificationPlan(options)).toEqual({ kind: 'unavailable' });
+  });
+
+  it('ignores unconfigured npm tests and never executes raw package manager metadata', async () => {
+    const workspaceRoot = temporaryWorkspace();
+    const options = { workspaceRoot, goal: '', changedFiles: ['package.json'] };
+    writeJson(workspaceRoot, 'package.json', { scripts: { test: 'echo "Error: no test specified" && exit 1' } });
+    expect(await resolveVerificationPlan(options)).toEqual({ kind: 'unavailable' });
+    writeJson(workspaceRoot, 'package.json', { packageManager: 'bun@1 && echo unsafe', scripts: { test: 'vitest' } });
+    expect(await resolveVerificationPlan(options)).toMatchObject({ plan: { commands: [{ command: 'npm test' }] } });
   });
 
   it('never selects non-test package scripts as the runtime default', async () => {

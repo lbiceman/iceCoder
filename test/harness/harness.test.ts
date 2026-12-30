@@ -442,6 +442,33 @@ describe('Harness - max_rounds 停止', () => {
 // 3b. token_budget 停止
 // ═══════════════════════════════════════════════════════════════
 describe('Harness - token_budget 停止', () => {
+  it('does not send or summarize when input alone exceeds the remaining run budget', async () => {
+    const tools = [makeTool('read_file')];
+    const harness = new Harness(minConfig({context:{systemPrompt:'test',tools},
+      loop:{maxRounds:10,tokenBudget:200}}),createToolExecutor(tools));
+    const chat = createChatFn([]);
+    const result = await harness.run('输入'.repeat(350),chat);
+    expect(chat).not.toHaveBeenCalled();
+    expect(result.loopState.stopReason).toBe('token_budget');
+    expect(result.completionStatus).not.toBe('completed');
+  });
+
+  it('caps the requested output and skips an unaffordable summary at the round limit', async () => {
+    const tools = [makeTool('read_file')];
+    const harness = new Harness(minConfig({context:{systemPrompt:'test',tools},
+      loop:{maxRounds:1,tokenBudget:800}}),createToolExecutor(tools));
+    const response = toolCallResponse([{id:'read',name:'read_file'}]);
+    response.usage = makeUsage(720,75);
+    const chat = vi.fn(async (_messages:unknown, options?:{maxTokens?:number})=>{
+      expect(options?.maxTokens).toBeGreaterThan(0);
+      expect(options?.maxTokens).toBeLessThan(800);
+      return response;
+    });
+    const result = await harness.run('Read file',chat);
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(result.completionStatus).not.toBe('completed');
+  });
+
   it('预算耗尽时直接返回暂停说明，不再请求最终总结', async () => {
     const tools = [makeTool('read_file')];
     const executor = createToolExecutor(tools);
@@ -488,7 +515,7 @@ describe('Harness - max-output-tokens 恢复', () => {
     const executor = createToolExecutor(tools);
     const harness = new Harness(minConfig({ context: { systemPrompt: 'test', tools } }), executor);
 
-    // 连续 4 次 length（超过 MAX_OUTPUT_TOKENS_RECOVERY_LIMIT=3）
+    // 有正文：1 次续写 + 2 次小批量，第 4 次仍顶满才停
     const chatFn = createChatFn([
       lengthResponse('Part 1'),
       lengthResponse('Part 2'),
@@ -501,6 +528,36 @@ describe('Harness - max-output-tokens 恢复', () => {
     expect(result.loopState.stopReason).toBe('max_output_tokens');
     expect(result.completionStatus).toBe('interrupted');
     expect(result.completionReason).toBe('max_output_tokens');
+  });
+
+  it('没有可执行结果时丢掉半截，两次小批量后停下', async () => {
+    const tools = [makeTool('read_file')];
+    const executor = createToolExecutor(tools);
+    const harness = new Harness(minConfig({ context: { systemPrompt: 'test', tools } }), executor);
+
+    const truncated = '{"name":"solid.batch","arguments":{"commands":[';
+    const chatFn = createChatFn([
+      lengthResponse(truncated),
+      lengthResponse(''),
+      lengthResponse(truncated),
+    ]);
+
+    const result = await harness.run('Build the engine', chatFn);
+
+    expect(chatFn).toHaveBeenCalledTimes(3);
+    expect(result.loopState.stopReason).toBe('max_output_tokens');
+    expect(result.content).not.toContain('solid.batch');
+    const notes = result.messages.filter(message =>
+      message.role === 'user'
+      && typeof message.content === 'string'
+      && message.content.includes('ONE small batch'),
+    );
+    expect(notes).toHaveLength(2);
+    expect(result.messages.some(message =>
+      message.role === 'assistant'
+      && typeof message.content === 'string'
+      && message.content.includes('solid.batch'),
+    )).toBe(false);
   });
 });
 

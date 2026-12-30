@@ -14,6 +14,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { appendDataLog } from '../../runtime/data-write.js';
 import { writeFileAtomic } from './atomic-write.js';
 import path from 'node:path';
 import type { MemoryHeader } from './types.js';
@@ -432,7 +433,7 @@ async function appendEvictionLog(
       evictedDetails,
       count: evictedDetails.length,
     }) + '\n';
-    await fs.appendFile(logPath, entry, 'utf-8');
+    await appendDataLog(logPath, entry);
   } catch {
     // 日志写入失败不阻塞
   }

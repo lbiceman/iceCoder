@@ -6,6 +6,7 @@
  */
 
 import { promises as fs } from 'node:fs';
+import { writeFileAtomic } from '../runtime/data-write.js';
 import path from 'node:path';
 
 export interface ShellCollabState {
@@ -93,14 +94,7 @@ export async function persist(sessionId: string, sessionsDir?: string): Promise<
   }
 
   await fs.mkdir(path.dirname(file), { recursive: true });
-  const tempFile = `${file}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    await fs.writeFile(tempFile, JSON.stringify(state, null, 2), 'utf-8');
-    await fs.rename(tempFile, file);
-  } catch (error) {
-    await fs.unlink(tempFile).catch(() => {});
-    throw error;
-  }
+  await writeFileAtomic(file, JSON.stringify(state, null, 2));
 }
 
 /**

@@ -20,6 +20,17 @@ export function redactToolArguments(
   toolName: string,
   args: Record<string, any>,
 ): Record<string, any> {
+  if (toolName === 'browser') {
+    const safe = { ...args };
+    if ('text' in safe) safe.text = REDACTED_TOOL_ARGUMENT;
+    if (typeof safe.url === 'string') {
+      try {
+        const url = new URL(safe.url);
+        safe.url = url.origin + url.pathname;
+      } catch { safe.url = REDACTED_TOOL_ARGUMENT; }
+    }
+    return safe;
+  }
   if (!isSensitiveInteractiveShellWrite(toolName, args)) return args;
   return {
     ...args,

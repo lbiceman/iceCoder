@@ -37,6 +37,7 @@ function main() {
   };
 
   const child = spawn(process.execPath, [distEntry], {
+    windowsHide: true,
     cwd: bundleDir,
     env,
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -52,12 +53,17 @@ function main() {
   // 全量测试并行时冷启动可能超过 15s；外层测试 30s 才强杀。
   const timeoutMs = 25_000;
   const start = Date.now();
+  let stopping = false;
+  child.once('error',err=>{ process.stderr.write('[smoke] '+err.message+'\n'); cleanup(4); });
+  child.once('exit',()=>{ if(!stopping)cleanup(4); });
 
   function probe() {
-    const req = http.get({ host: '127.0.0.1', port, path: '/' }, (res) => {
+    if(stopping)return;
+    const req = http.get({ host: '127.0.0.1', port, path: '/',timeout:2000 }, (res) => {
       res.resume();
-      cleanup(0);
+      cleanup(res.statusCode>=200 && res.statusCode<400?0:5);
     });
+    req.on('timeout',()=>req.destroy(new Error('health probe timeout')));
     req.on('error', () => {
       if (Date.now() - start > timeoutMs) {
         process.stderr.write('[smoke] TIMEOUT waiting for server\n');
@@ -69,6 +75,8 @@ function main() {
   }
 
   function cleanup(code) {
+    if(stopping)return;
+    stopping=true;
     if (!child.killed) {
       try { child.kill('SIGTERM'); } catch (_) {}
     }

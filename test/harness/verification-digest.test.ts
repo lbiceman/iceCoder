@@ -11,9 +11,20 @@ import {
   parseVitestFailureDigest,
   parseVitestSuccessSummary,
   resolveVerificationSuccessSummary,
+  stableFailureOutput,
 } from '../../src/harness/verification-digest.js';
 
 describe('verification-digest', () => {
+  it('ignores test report times without dropping differences that matter for repairs', () => {
+    const key = (elapsed:number, actual:number) => stableFailureOutput([
+      'src/catalog.ts:12:8', 'expected: 12', 'actual: ' + actual, '  duration_ms: ' + elapsed,
+      '# duration_ms ' + elapsed, 'Duration  ' + elapsed + 'ms (tests 30ms)', '1 failed in ' + elapsed + 's',
+    ].join('\n'));
+    expect(key(4,1)).toBe(key(19,1));
+    expect(key(4,1)).not.toBe(key(4,2));
+    expect(stableFailureOutput('Timeout after 100ms')).not.toBe(stableFailureOutput('Timeout after 200ms'));
+  });
+
   it('builds a generic digest for any failed command including opaque scripts', () => {
     const digest = buildVerificationDigest('./scripts/ci.sh', 'FAIL ./scripts/ci.sh\nboom');
     expect(digest).toContain('./scripts/ci.sh');

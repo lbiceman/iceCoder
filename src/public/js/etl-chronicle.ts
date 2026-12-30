@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 执行流编年史 — 纯装配。
@@ -28,12 +27,16 @@ export const EtlChronicle = (() => {
   };
   const SEARCH_TOOLS = { glob: true, grep: true };
 
+  /** 与 src/harness/chapter-scene.ts 的 TEST_COMMAND_RE 同步。 */
+  const TEST_COMMAND_RE = /(?:^|[;&|\n])\s*(?:\w+=\S+\s+)*(?:(?:npx|bunx|pnpm\s+exec|uv\s+run)\s+)?(?:[^\s;&|]*[\\/])?(?:(?:npm|pnpm|yarn|bun)(?:\s+run)?\s+test\b|(?:vitest|jest|pytest|phpunit|rspec|ctest)\b|(?:go|cargo|gradlew?(?:\.bat)?|dotnet|swift)\s+test\b|(?:bundle\s+exec\s+rspec|php\s+\S*phpunit)\b|mvnw?(?:\.cmd)?\s+(?:test|verify)\b|(?:python(?:3(?:\.\d+)?)?(?:\.exe)?|py)\s+-m\s+(?:pytest|unittest)\b|node\s+(?:--test\b|(?:\S*[\\/])?(?:test|[\w.-]+\.(?:test|spec))\.[cm]?js\b))/i;
+
   const STATUS_LABELS = {
     get running() { return t('etl.status.running'); },
     get done() { return t('etl.status.done'); },
     get failed() { return t('etl.status.failed'); },
     get paused() { return t('etl.status.paused'); },
     get stopped() { return t('etl.status.stopped'); },
+    get interrupted() { return t('etl.status.interrupted'); },
   };
 
   const MARKER_LABELS = {
@@ -105,7 +108,8 @@ export const EtlChronicle = (() => {
   }
 
   function previewFromUser(msg) {
-    const text = stripSkillWall(extractText(msg && msg.content));
+    const body = extractText(msg && msg.content).split(/(?:^|\r?\n)(?:【引用内容】|\[References\])\r?\n/, 1)[0];
+    const text = stripSkillWall(body);
     if (!text) return t('etl.noPreview');
     return clamp(text, PREVIEW_MAX);
   }
@@ -173,12 +177,13 @@ export const EtlChronicle = (() => {
   }
 
   function toolStatus(raw) {
+    if (raw === 'interrupted') return 'interrupted';
     if (raw === 'failed' || raw === 'error') return 'failed';
     if (raw === 'running' || raw === 'pending') return 'running';
     return 'done';
   }
 
-  function makeTool(tc, extras) {
+  function makeTool(tc, extras = null) {
     extras = extras || {};
     const name = tc && (tc.name || tc.toolName) ? String(tc.name || tc.toolName) : '';
     const args = tc && (tc.arguments || tc.toolArgs || tc.args);
@@ -194,7 +199,7 @@ export const EtlChronicle = (() => {
       status: toolStatus(extras.status || (tc && tc.status)),
     };
     const iteration = normalizeIter(extras.iteration != null ? extras.iteration : (tc && tc.iteration));
-    if (iteration) tool.iteration = iteration;
+    if (iteration) return { ...tool, iteration };
     return tool;
   }
 
@@ -205,6 +210,26 @@ export const EtlChronicle = (() => {
       return n > 0 ? n : 0;
     }
     return 0;
+  }
+
+  function isTestCommand(command) {
+    return TEST_COMMAND_RE.test(String(command || '').trim());
+  }
+
+  function testVerdictFromTools(tools) {
+    const results = new Map();
+    if (!Array.isArray(tools)) return 'none';
+    for (let i = 0; i < tools.length; i++) {
+      const tool = tools[i];
+      if (!tool || tool.toolName !== 'run_command') continue;
+      const command = String(tool.target || tool.preview || '').trim();
+      if (!isTestCommand(command)) continue;
+      results.set(command, tool.status);
+    }
+    const current = new Set(results.values());
+    if (current.has('failed') || current.has('error') || current.has('warn')) return 'failed';
+    if (current.has('running') || current.has('pending')) return 'running';
+    return current.size ? 'passed' : 'none';
   }
 
   function collectWritePaths(tools) {
@@ -325,6 +350,7 @@ export const EtlChronicle = (() => {
       status: chapterStatusFromRounds(rounds, opts.status, opts.isLastIncomplete),
       roundCount: rounds.length,
       filesChangedCount: writePaths.length,
+      testVerdict: testVerdictFromTools(allTools),
       durationMs: sumDuration(rounds, opts.startTs, opts.endTs),
       markers: uniqueMarkers(opts.markers),
       toolCount: allTools.length,
@@ -433,8 +459,7 @@ export const EtlChronicle = (() => {
         toolCallId: m.toolCallId || '',
       };
       const iter = normalizeIter(m.iteration);
-      if (iter) row.iteration = iter;
-      traces[pid].push(row);
+      traces[pid].push(iter ? { ...row, iteration: iter } : row);
     }
     return traces;
   }
@@ -787,18 +812,19 @@ export const EtlChronicle = (() => {
   }
 
   function hasCompletedReply(uiSlice, structSlice, rounds) {
-    if (rounds && rounds.length) return true;
+    if (rounds && rounds.length && rounds[rounds.length - 1].isFinal) return true;
     let i;
     if (Array.isArray(uiSlice)) {
       for (i = 0; i < uiSlice.length; i++) {
         const m = uiSlice[i];
-        if (!isAgentMsg(m) || m._streaming) continue;
+        if (!isAgentMsg(m) || m._streaming || assistantToolCalls(m).length) continue;
         if (msgHasText(m)) return true;
       }
     }
     if (Array.isArray(structSlice)) {
       for (i = 0; i < structSlice.length; i++) {
-        if (structSlice[i] && structSlice[i].role === 'assistant') return true;
+        const msg = structSlice[i];
+        if (msg?.role === 'assistant' && !assistantToolCalls(msg).length && msgHasText(msg)) return true;
       }
     }
     return false;
@@ -859,18 +885,33 @@ export const EtlChronicle = (() => {
     return stripSkillWall(extractText(msg && msg.content)).replace(/\s+/g, ' ').trim();
   }
 
-  function findStructuredUserIndex(structured, uiUser, used) {
-    const needle = normalizeForMatch(uiUser);
-    let fallback = -1;
+  function alignStructuredUsers(structured, uiUsers) {
+    // 中断时用户消息可能已落盘，但结构化记录缺少这一轮。先匹配原文，
+    // 仅在相邻匹配点之间轮数相等时按位置补齐，防止借用下一轮回复。
+    const rows = [];
     for (let i = 0; i < structured.length; i++) {
-      if (used[i] || !isRealStructuredUser(structured[i])) continue;
-      if (fallback < 0) fallback = i;
-      if (!needle) continue;
-      const hay = normalizeForMatch(structured[i]);
-      if (!hay) continue;
-      if (hay === needle || hay.includes(needle) || needle.includes(hay)) return i;
+      if (isRealStructuredUser(structured[i])) rows.push({ index: i, text: normalizeForMatch(structured[i]) });
     }
-    return fallback;
+    const result = uiUsers.map(() => -1);
+    const texts = uiUsers.map(normalizeForMatch);
+    let start = 0;
+    let next = 0;
+    for (let n = 0; n <= texts.length; n++) {
+      let match = next;
+      if (n === texts.length) match = rows.length;
+      else {
+        if (!texts[n]) continue;
+        while (match < rows.length && rows[match].text !== texts[n]) match++;
+        if (match === rows.length) continue;
+        result[n] = rows[match].index;
+      }
+      if (match - next === n - start) {
+        for (let k = start; k < n; k++) result[k] = rows[next + k - start].index;
+      }
+      next = match + 1;
+      start = n + 1;
+    }
+    return result;
   }
 
   function sliceStructuredBetween(structured, startIdx, nextIdx) {
@@ -878,6 +919,9 @@ export const EtlChronicle = (() => {
     const start = startIdx + 1;
     const end = nextIdx >= 0 ? nextIdx : structured.length;
     if (end < start) return [];
+    for (let i = start; i < end; i++) {
+      if (isRealStructuredUser(structured[i])) return structured.slice(start, i);
+    }
     return structured.slice(start, end);
   }
 
@@ -910,6 +954,7 @@ export const EtlChronicle = (() => {
    * @param {object} [input.toolTraces]  parentId → [{ toolName, detail, status, toolCallId }]
    * @param {Array} [input.checkpointEntries]
    * @param {object} [input.currentPlan] 只填当前（最后）章
+   * @param {boolean} [input.activeTurn] 当前会话是否仍有任务在运行
    * @param {object} [input.markersByMessageId]
    */
   function assemble(input) {
@@ -924,29 +969,39 @@ export const EtlChronicle = (() => {
       return { chapters };
     }
 
-    const usedStruct = Object.create(null);
-    const structIndexes = [];
-    for (let s = 0; s < uiUsers.length; s++) {
-      const found = findStructuredUserIndex(structured, uiUsers[s], usedStruct);
-      structIndexes.push(found);
-      if (found >= 0) usedStruct[found] = true;
-    }
+    const structIndexes = alignStructuredUsers(structured, uiUsers);
 
     for (let n = 0; n < uiUsers.length; n++) {
       const ui = uiUsers[n];
       const structIdx = structIndexes[n];
       const nextStructIdx = n + 1 < structIndexes.length ? structIndexes[n + 1] : -1;
       const structUser = structIdx >= 0 ? structured[structIdx] : null;
-      const structSlice = sliceStructuredBetween(structured, structIdx, nextStructIdx);
       const uiSlice = uiSliceAfterUser(uiMessages, ui);
+      const isLast = n === uiUsers.length - 1;
+      const gap = !isLast && uiMessages.includes(ui) && !uiSlice.some(isWorkMsg)
+        && !toolTraces[ui.id]?.length && uiMessages.some(isAgentMsg);
+      const structSlice = gap ? [] : sliceStructuredBetween(structured, structIdx, nextStructIdx);
       const rounds = pickRicherRounds(
         roundsFromAssistants(structSlice),
         roundsFromUiSlice(ui, uiSlice, toolTraces),
       );
-      const isLast = n === uiUsers.length - 1;
-      const complete = hasCompletedReply(uiSlice, structSlice, rounds);
-      const isLastIncomplete = isLast && !complete;
+      // A saved progress message can contain assistant text while its last tool
+      // has no result. Such text alone does not establish completion on reconnect.
+      const unfinished = (!isLast || input.activeTurn === false) &&
+        rounds.some(r => r.tools?.some(tool => tool.status === 'running'));
+      const complete = !unfinished && hasCompletedReply(uiSlice, structSlice, rounds);
+      const isLastIncomplete = isLast && !complete && input.activeTurn !== false;
+      const interrupted = unfinished || !complete && !isLastIncomplete
+        && !['failed', 'paused', 'stopped'].includes(chapterStatusFromRounds(rounds, undefined, false));
       const messageId = (ui && ui.id) ? String(ui.id) : '';
+      if (interrupted) {
+        for (const r of rounds) {
+          if (!r.tools?.some(tool => tool.status === 'running')) continue;
+          r.status = 'interrupted';
+          r.isFinal = false;
+          for (const tool of r.tools) if (tool.status === 'running') tool.status = 'interrupted';
+        }
+      }
       const cp = checkpointByMessageId(input.checkpointEntries, messageId);
       let startTs = msgTs(ui);
       if (startTs == null && cp && typeof cp.userMessageTime === 'number') startTs = cp.userMessageTime;
@@ -963,7 +1018,7 @@ export const EtlChronicle = (() => {
         isLastIncomplete,
         startTs,
         endTs,
-        status: isLastIncomplete ? 'running' : undefined,
+        status: interrupted ? 'interrupted' : isLastIncomplete ? 'running' : undefined,
       }));
     }
     return { chapters };
@@ -987,7 +1042,7 @@ export const EtlChronicle = (() => {
       status: toolStatus(rec.status),
     };
     const iteration = normalizeIter(rec.iteration);
-    if (iteration) tool.iteration = iteration;
+    if (iteration) return { ...tool, iteration };
     return tool;
   }
 

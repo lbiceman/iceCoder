@@ -3,7 +3,7 @@
  */
 import { writeConsole } from './console-output';
 import { ensureWinConsoleUtf8 } from './win-console-utf8';
-import { app, BrowserWindow, dialog, ipcMain, shell, Menu, Tray, nativeImage, Notification } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, shell, Menu, nativeImage, Notification } from 'electron';
 
 ensureWinConsoleUtf8();
 import path from 'node:path';
@@ -18,17 +18,21 @@ import {
   resolveServerCwd,
   isServerBundleReady,
 } from './paths';
-import { buildTray } from './tray';
+import { bindCloseToTray, buildTray, restoreMainWindow } from './tray';
 import { resolveTaskDoneNotification } from './task-done-notify';
 import { configureWindowsNotificationIdentity } from './win-notification-shortcut';
 import { createScreenPingController, type ScreenPingController } from './ping/controller';
 import { readScreenPingSettings, writeScreenPingSettings } from './ping/settings';
-import { applyWindowCommand, mainWindowChromeFields, startupDocumentHtml, WINDOW_CAPTION_HEIGHT } from './window-chrome';
+import { applyEditCommand, applyWindowCommand, loadStartupDocument, mainWindowChromeFields, WINDOW_CAPTION_HEIGHT } from './window-chrome';
+import { installThinWindowResizeBorder } from './win32-resize-border';
+import { bindWebPreviews } from './web-preview';
 
 let mainWindow: BrowserWindow | null = null;
 let screenPing: ScreenPingController | null = null;
 let serverHandle: ServerProcessHandle | null = null;
-let tray: Tray | null = null;
+let serverStartup: Promise<ServerProcessHandle> | undefined;
+const startupAbort = new AbortController();
+let trayController: ReturnType<typeof buildTray> | null = null;
 let isQuitting = false;
 const startupStartedAt = performance.now();
 
@@ -114,12 +118,21 @@ function registerWindowChromeIpc(): void {
     const win = windowFromSender(e.sender);
     if (win) applyWindowCommand(win, 'close');
   });
-  ipcMain.handle(IPC.WINDOW_CHROME_STATE, (e) => {
+  ipcMain.on(IPC.WINDOW_EDIT, (e, command: unknown) => {
+    if (!mainWindow || mainWindow.isDestroyed() || !mainWindow.isFocused() ||
+        e.sender !== mainWindow.webContents || e.senderFrame !== e.sender.mainFrame) return;
+    applyEditCommand(e.sender, command);
+  });
+  ipcMain.handle(IPC.WINDOW_CHROME_STATE, (e, locale?: string) => {
     const win = windowFromSender(e.sender);
     if (!win) return { maximized: false, focused: false };
+    if (locale && win === mainWindow && e.senderFrame === e.sender.mainFrame) trayController?.setEnglish(locale === 'en');
     return {
       maximized: win.isMaximized() || win.isFullScreen(),
       focused: win.isFocused(),
+      version: app.getVersion(),
+      electron: process.versions.electron,
+      chrome: process.versions.chrome,
     };
   });
   ipcMain.on(IPC.WINDOW_SET_TITLEBAR_OVERLAY, (e, payload: unknown) => {
@@ -161,19 +174,16 @@ function createWindow(show: boolean): BrowserWindow {
       sandbox: false,
     },
   });
-  bindMainWindowCloseHandler(win);
+  bindCloseToTray(win, () => isQuitting, () => !!trayController && !trayController.tray.isDestroyed());
   bindWindowChromeState(win);
+  installThinWindowResizeBorder(win);
   return win;
 }
 
 async function createStartupWindow(): Promise<BrowserWindow> {
   const win = createWindow(false);
-  win.once('ready-to-show', () => {
-    void win.show();
-  });
-  await win.loadURL(
-    `data:text/html;charset=UTF-8,${encodeURIComponent(startupDocumentHtml(APP_NAME))}`,
-  );
+  await loadStartupDocument(win, APP_NAME);
+  if (!win.isDestroyed() && !isQuitting) win.show();
   logStartupTiming('startup-window-visible');
   return win;
 }
@@ -183,27 +193,20 @@ async function createMainWindow(url: string): Promise<BrowserWindow> {
   win.once('ready-to-show', () => {
     void win.show();
   });
+  bindWebPreviews(win, url, serverHandle?.child);
   await win.loadURL(url);
   return win;
 }
 
-function bindMainWindowCloseHandler(win: BrowserWindow): void {
-  win.on('close', (e) => {
-    if (isQuitting) return;
-    e.preventDefault();
-    void gracefulShutdown();
-  });
-}
-
-async function pickWorkspaceInteractive(): Promise<string | null> {
+async function pickWorkspaceInteractive(persist = true, locale = 'zh'): Promise<string | null> {
   if (!mainWindow) return null;
   const result = await dialog.showOpenDialog(mainWindow, {
-    title: '选择工作区文件夹',
+    title: locale === 'en' ? 'Choose a project folder' : '选择工作区文件夹',
     properties: ['openDirectory', 'createDirectory'],
   });
   if (result.canceled || result.filePaths.length === 0) return null;
   const ws = result.filePaths[0];
-  writeWorkspace(ws);
+  if (persist) writeWorkspace(ws);
   return ws;
 }
 
@@ -251,7 +254,8 @@ function registerIpcHandlers(): void {
     };
   });
 
-  ipcMain.handle(IPC.WORKSPACE_PICK, async () => {
+  ipcMain.handle(IPC.WORKSPACE_PICK, async (_event, scope?: string, locale?: string) => {
+    if (scope === 'session') return pickWorkspaceInteractive(false, locale);
     const ws = await pickWorkspaceInteractive();
     broadcastWorkspace(ws);
     return ws;
@@ -312,10 +316,7 @@ function registerIpcHandlers(): void {
 }
 
 function showAndFocusMain(): void {
-  if (!mainWindow) return;
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  if (!mainWindow.isVisible()) mainWindow.show();
-  mainWindow.focus();
+  if (!isQuitting && mainWindow) restoreMainWindow(mainWindow);
 }
 
 /** 把主窗口拉到前台。浮层仍在上面，但是点击穿透，键盘会进到输入框。 */
@@ -329,16 +330,17 @@ function focusMainForPaste(): void {
   mainWindow.webContents.focus();
 }
 
-async function gracefulShutdown(): Promise<void> {
+async function gracefulShutdown(exitCode = 0): Promise<void> {
   if (isQuitting) return;
   isQuitting = true;
+  startupAbort.abort();
 
   try { screenPing?.stop(); } catch { /* ignore */ }
   screenPing = null;
 
-  if (tray && !tray.isDestroyed()) {
-    try { tray.destroy(); } catch { /* ignore */ }
-    tray = null;
+  if (trayController) {
+    try { trayController.tray.destroy(); } catch { /* ignore */ }
+    trayController = null;
   }
 
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -347,12 +349,14 @@ async function gracefulShutdown(): Promise<void> {
     mainWindow = null;
   }
 
+  // The tray is available before the server's first successful health probe.
+  if (serverStartup) await serverStartup.catch(() => undefined);
   if (serverHandle) {
     try { await serverHandle.stop(); } catch { /* ignore */ }
     serverHandle = null;
   }
 
-  app.exit(0);
+  app.exit(exitCode);
 }
 
 async function bootstrap(): Promise<void> {
@@ -362,6 +366,12 @@ async function bootstrap(): Promise<void> {
     );
   }
   registerWindowChromeIpc();
+  // The loading window can already be closed while the server is starting.
+  try {
+    trayController = buildTray({ showMain: showAndFocusMain, quit: () => { void gracefulShutdown(); } });
+  } catch (error) {
+    writeConsole(process.stderr, `[main] 托盘不可用，关闭时将最小化到任务栏: ${String(error)}\n`);
+  }
   mainWindow = await createStartupWindow();
   logStartupTiming('server-bootstrap-start');
 
@@ -372,7 +382,8 @@ async function bootstrap(): Promise<void> {
   const dataDir = resolveDataDirectory();
   const serverCwd = resolveServerCwd();
   const defaultWorkDir = readWorkspace() ?? serverCwd;
-  serverHandle = await startServerProcess({
+  serverStartup = startServerProcess({
+    signal: startupAbort.signal,
     port,
     cwd: serverCwd,
     env: {
@@ -382,12 +393,10 @@ async function bootstrap(): Promise<void> {
       ICE_DEFAULT_WORK_DIR: defaultWorkDir,
     },
   });
+  try { serverHandle = await serverStartup; }
+  finally { serverStartup = undefined; }
+  if (isQuitting) return;
   logStartupTiming('server-ready');
-  if (isQuitting) {
-    await serverHandle.stop();
-    serverHandle = null;
-    return;
-  }
   const url = `http://127.0.0.1:${port}`;
   screenPing = createScreenPingController({
     serverBaseUrl: url,
@@ -403,14 +412,10 @@ async function bootstrap(): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindow = await createMainWindow(url);
   } else {
+    bindWebPreviews(mainWindow, url, serverHandle.child);
     await mainWindow.loadURL(url);
   }
   logStartupTiming('main-window-loaded');
-
-  tray = buildTray(mainWindow, {
-    showMain: () => showAndFocusMain(),
-    quit: () => { void gracefulShutdown(); },
-  });
 }
 
 app.on('window-all-closed', () => {
@@ -436,7 +441,15 @@ app.on('activate', () => {
   }
 });
 
-app.whenReady().then(() => {
+// Launching the installed app again should bring back its hidden workspace.
+if (app.isPackaged && !app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', showAndFocusMain);
+  void app.whenReady().then(startDesktop);
+}
+
+function startDesktop() {
   logStartupTiming('electron-ready');
   configureWindowsNotificationIdentity(
     resolveDesktopAssetsDir(),
@@ -449,8 +462,9 @@ app.whenReady().then(() => {
     app.dock.setIcon(appIcon);
   }
   bootstrap().catch((err) => {
+    if (isQuitting) return;
     writeConsole(process.stderr, `[main] bootstrap failed: ${err && err.stack || err}\n`);
     void dialog.showErrorBox('iceCoder 启动失败', String(err?.message || err));
-    app.exit(1);
+    void gracefulShutdown(1);
   });
-});
+}

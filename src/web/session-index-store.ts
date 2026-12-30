@@ -11,6 +11,7 @@ import { promises as fs } from 'node:fs';
 import path from 'path';
 import '../cli/paths.js';
 import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
+import { withStoreClaim } from '../core/process-claims.js';
 import { isSafeSessionId } from './session-id-guard.js';
 import { deriveSessionTitleFromPrompt } from './session-title-text.js';
 
@@ -51,7 +52,8 @@ export function withSessionIndexLock<T>(fn: () => Promise<T>): Promise<T> {
   indexLock = new Promise<void>((resolve) => {
     release = resolve;
   });
-  return prev.then(fn, fn).finally(() => {
+  const transaction = () => withStoreClaim(indexFile(), fn);
+  return prev.then(transaction, transaction).finally(() => {
     release();
   });
 }
@@ -125,27 +127,46 @@ async function metaFromSessionFile(sessionId: string): Promise<SessionMeta | nul
   };
 }
 
-export async function readSessionIndex(): Promise<SessionMeta[]> {
+async function indexSnapshot(file: string): Promise<SessionMeta[] | undefined> {
+  let data: string;
   try {
-    const data = await fs.readFile(indexFile(), 'utf-8');
-    if (!data.trim()) return [];
-    const parsed = JSON.parse(data) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter((row): row is SessionMeta =>
-      !!row && typeof row === 'object' && typeof (row as SessionMeta).id === 'string',
-    );
-  } catch {
-    return [];
+    data = await fs.readFile(file, 'utf-8');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return;
+    throw err;
   }
+  try {
+    const parsed = JSON.parse(data) as unknown;
+    if (Array.isArray(parsed) && parsed.every(row => row && typeof row.id === 'string')) return parsed;
+  } catch { /* preserve the damaged file for recovery below */ }
+  if (file === indexFile()) {
+    await fs.copyFile(file, file + '.corrupt');
+    console.warn('[sessions] 会话索引损坏，已保留原文件，尝试备份和磁盘对账');
+  }
+}
+
+export async function readSessionIndex(): Promise<SessionMeta[]> {
+  const current = await indexSnapshot(indexFile());
+  if (current) return current;
+  const backup = await indexSnapshot(indexFile() + '.previous');
+  if (!backup) return [];
+  await writeFileAtomic(indexFile(), JSON.stringify(backup, null, 2) + '\n');
+  return backup;
 }
 
 export async function writeSessionIndex(index: SessionMeta[]): Promise<void> {
   await fs.mkdir(sessionsDir(), { recursive: true });
-  await writeFileAtomic(indexFile(), `${JSON.stringify(index, null, 2)}\n`);
+  const bytes = JSON.stringify(index, null, 2) + '\n';
+  await writeFileAtomic(indexFile(), bytes);
+  await writeFileAtomic(indexFile() + '.previous', bytes).catch(err =>
+    console.warn('[sessions] 无法更新索引备份', (err as NodeJS.ErrnoException).code));
 }
 
 async function listSessionIdsOnDisk(): Promise<string[]> {
-  const names = await fs.readdir(sessionsDir()).catch((): string[] => []);
+  const names = await fs.readdir(sessionsDir()).catch((err: NodeJS.ErrnoException): string[] => {
+    if (err.code === 'ENOENT') return [];
+    throw err;
+  });
   const ids: string[] = [];
   for (const name of names) {
     const id = sessionIdFromMessageFileName(name);

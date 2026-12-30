@@ -35,6 +35,11 @@ export function startMcpBackgroundInit(
     try {
       await mcpManager.initialize();
       const count = registerMcpToolsOnRegistry(registry, mcpManager);
+      // Only the application registry lives across turns. Per-run registries remain snapshots.
+      mcpManager.onToolCatalogChanged?.(() => {
+        registry.unregisterByPrefix('mcp_');
+        registerMcpToolsOnRegistry(registry, mcpManager);
+      });
       if (count > 0) {
         console.log(`已注册 ${count} 个 MCP 工具到工具系统`);
       }

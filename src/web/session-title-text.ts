@@ -18,7 +18,7 @@ export const PLACEHOLDER_SESSION_TITLES = new Set([
 ]);
 
 export function normalizeSessionTitleSource(prompt: string): string {
-  return String(prompt || '').replace(/\s+/g, ' ').trim();
+  return String(prompt || '').split(/(?:^|\r?\n)(?:【引用内容】|\[References\])\r?\n/, 1)[0].replace(/\s+/g, ' ').trim();
 }
 
 /** 将用户文字截成侧栏标题。超出长度时末尾用省略号。 */

@@ -123,22 +123,22 @@ const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 `,
       'utf-8',
     );
-    mgr.spawn('node burst.cjs', 30_000, 'burst-task');
+    const { taskId, error } = mgr.spawn('node burst.cjs', 30_000, 'burst-task');
+    expect(error).toBeUndefined();
     broadcasts.length = 0;
 
-    // 等到 node 启动 + 至少一行输出已 flush
-    await new Promise((r) => setTimeout(r, 1_500));
+    // 等最后一行真正到达，避免负载较高时子进程尚未启动。
+    await vi.waitFor(() => expect(mgr.getOutput(taskId)).toContain('burst 4'), { timeout: 10_000 });
     pusher.tick();
     expect(broadcasts.length).toBe(1);
     const t1 = broadcasts[0].body.tasks[0];
     expect(t1.newLines).toBeGreaterThan(0);
 
-    await new Promise((r) => setTimeout(r, 600));
     pusher.tick();
     expect(broadcasts.length).toBe(2);
     const t2 = broadcasts[1].body.tasks[0];
-    // 第二次 tick 只统计上次 mark 之后的新增
-    expect(t2.newLines).toBeGreaterThanOrEqual(0);
+    // 没有新输出时，连续推送不能把同一批行重复计数。
+    expect(t2.newLines).toBe(0);
   }, 15_000);
 });
 

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 技能选择（# 触发）：选中技能显示在输入框上方 chip 栏，下方 textarea 仅输入提示词。
@@ -16,8 +15,13 @@ export const ChatSkills = (() => {
   let skillFiltered = [];
   let skillActivePrefix = '';
   let allSkills = [];
-  let skillsLoading = false;
+  let loadingSession = '';
+  let activeQuery = '';
   let skillsLoaded = false;
+  let skillsSession = '';
+  let lastLoaded = 0;
+  let fetchVersion = 0;
+  const activeSession = () => window.ChatSession?.getActiveId?.() || 'default';
   let applyTargetFn = null;
   let activeInputEl = null;
   let anchorEl = null;
@@ -45,7 +49,7 @@ export const ChatSkills = (() => {
 
   function skillToDropdownItem(skill) {
     return {
-      name: skill.name || skill.filename,
+      name: (skill.source === 'project' ? '⌂ ' : '') + (skill.name || skill.filename),
       key: skill.filename,
       prefix: '',
     };
@@ -104,9 +108,16 @@ export const ChatSkills = (() => {
     }
     skillActivePrefix = prefix;
     activeInputEl = inputEl || activeInputEl;
-    const query = (filter || '').toLowerCase();
+    activeQuery = (filter || '').toLowerCase();
+    const session = activeSession();
+    if (skillsSession !== session) {
+      allSkills = [];
+      skillFiltered = [];
+      skillsLoaded = false;
+    }
 
     function renderFiltered() {
+      const query = activeQuery;
       skillFiltered = allSkills
         .filter((sk) => {
           const fn = (sk.filename || '').toLowerCase();
@@ -119,16 +130,17 @@ export const ChatSkills = (() => {
       openDropdown();
     }
 
-    if (skillsLoaded) {
+    if (skillsLoaded && skillsSession === activeSession() && Date.now() - lastLoaded < 15000) {
       renderFiltered();
       return;
     }
     skillSelectedIndex = 0;
     openDropdown();
-    if (skillsLoading) return;
-    skillsLoading = true;
+    if (loadingSession === session) return;
+    loadingSession = session;
     fetchSkills(() => {
-      skillsLoading = false;
+      if (loadingSession === session) loadingSession = '';
+      if (session !== activeSession() || session !== skillsSession) return;
       if (skillActivePrefix === '#') renderFiltered();
     });
   }
@@ -291,7 +303,7 @@ export const ChatSkills = (() => {
     clearInput(inputEl);
   }
 
-  function applySelection(index, inputEl) {
+  function applySelection(index, inputEl = null) {
     if (index < 0 || index >= skillFiltered.length) return null;
     const item = skillFiltered[index];
     const skill = allSkills.find((s) =>  s.filename === item.key);
@@ -417,11 +429,19 @@ export const ChatSkills = (() => {
     }
   }
 
-  function fetchSkills(cb) {
-    fetch('/api/skills')
+  function fetchSkills(cb = null) {
+    const session = activeSession();
+    const version = ++fetchVersion;
+    fetch('/api/skills?sessionId=' + encodeURIComponent(session))
       .then((res) =>  res.json())
       .then((body) => {
+        if (version !== fetchVersion || session !== activeSession()) {
+          if (typeof cb === 'function') cb([]);
+          return;
+        }
         if (body && body.success && Array.isArray(body.skills)) {
+          skillsSession = session;
+          lastLoaded = Date.now();
           allSkills = body.skills;
           skillsLoaded = true;
         }
@@ -430,12 +450,12 @@ export const ChatSkills = (() => {
       .catch(() => { if (typeof cb === 'function') cb([]); });
   }
 
-  function refreshSkills(cb) {
+  function refreshSkills(cb = null) {
     skillsLoaded = false;
     fetchSkills(cb);
   }
 
-  function getSkills() { return allSkills.slice(); }
+  function getSkills() { return skillsSession === activeSession() ? allSkills.slice() : []; }
 
   function initSkillComposer(inputEl, barEl) {
     activeInputEl = inputEl || activeInputEl;

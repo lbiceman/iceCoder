@@ -103,6 +103,8 @@ export function collectByCase(records: HistoryRecord[], suite?: string): Map<str
   for (const record of records) {
     if (suite && record.suite && record.suite !== suite) continue;
     for (const result of record.results) {
+      // Older mock reports manufactured successes without running any tools.
+      if (record.mode === 'mock' && !result.stats && result.passed) continue;
       const list = byCase.get(result.id) ?? [];
       list.push(result);
       byCase.set(result.id, list);
@@ -129,14 +131,21 @@ export function formatComparison(input: {
   baseLabel?: string;
   newLabel?: string;
 }): string {
+  const modes = new Set([...input.base, ...input.next].map(r => r.mode === 'mock' ? 'local' : r.mode));
+  if (modes.size > 1) throw new Error('Cannot compare model runs with scripted runs');
+  if (input.suite && !Object.hasOwn(AGENT_EVAL_SUITES, input.suite)) throw new Error('Unknown eval suite');
   const baseLabel = input.baseLabel ?? 'base';
   const newLabel = input.newLabel ?? 'new';
   const baseByCase = collectByCase(input.base, input.suite);
   const newByCase = collectByCase(input.next, input.suite);
+  if (!baseByCase.size || !newByCase.size) throw new Error('No executed cases for comparison');
   const groups = input.suite && AGENT_EVAL_SUITES[input.suite]
     ? AGENT_EVAL_SUITES[input.suite]!
     : [{ group: 'all', cases: [...new Set([...baseByCase.keys(), ...newByCase.keys()])] }];
 
+  const covered = groups.flatMap(group=>group.cases);
+  const paired = covered.filter(id=>baseByCase.has(id) && newByCase.has(id));
+  if (!paired.length) throw new Error('No shared executed cases for comparison');
   const baseModels = describeModels(input.base);
   const newModels = describeModels(input.next);
   const lines: string[] = [
@@ -146,6 +155,11 @@ export function formatComparison(input: {
     `| 运行次数（历史记录条数） | ${input.base.length} | ${input.next.length} |`,
     '',
   ];
+  if (paired.length < covered.length) {
+    lines.push('> 两边均执行的用例 ' + paired.length + '/' + covered.length + '。总计只比较共同用例，缺测不按零成本计算。', '');
+  }
+  const windows = new Set([...input.base, ...input.next].map(r => r.contextWindow ?? 'default'));
+  if (windows.size > 1) lines.push('> 上下文窗口不同，成本对比仅供参考。', '');
   if (baseModels !== newModels) {
     lines.push('> 警告：两边模型不一致，token 与通过率不可直接比较。', '');
   }
@@ -164,6 +178,11 @@ export function formatComparison(input: {
     for (const id of group.cases) {
       const b = summarizeCase(baseByCase.get(id) ?? []);
       const n = summarizeCase(newByCase.get(id) ?? []);
+      if (!b.runs || !n.runs) {
+        lines.push('| ' + group.group + ' | ' + id + ' | ' + (b.runs ? b.passes + '/' + b.runs : '未执行') +
+          ' | ' + (n.runs ? n.passes + '/' + n.runs : '未执行') + ' | — | — | | | | | | | | | |');
+        continue;
+      }
       for (const acc of [totals, sub]) {
         acc.base += b.medianTokens;
         acc.next += n.medianTokens;

@@ -16,6 +16,7 @@ import {
 import { writeConsole } from './console-output';
 
 export interface ServerProcessOptions {
+  signal?: AbortSignal;
   port: number;
   cwd: string;
   env?: NodeJS.ProcessEnv;
@@ -43,16 +44,14 @@ function logStartupTiming(phase: string, startedAt: number): void {
  * Electron 主进程（用户双击启动）继承完整用户 PATH，因此能找到装在
  * 非标准位置（如 D:\tools\node16）的 Node，再转发给 server 子进程。
  */
-function locateNodeDir(basePath: string | undefined): string | null {
+function locateNodeDir(dirs: string[]): string | null {
   const candidates = process.platform === 'win32'
     ? ['node.exe', 'npx.cmd', 'npx.exe']
     : ['node', 'npx'];
-  for (const dir of (basePath ?? '').split(PATH_SEP)) {
-    const trimmed = dir.trim();
-    if (!trimmed) continue;
+  for (const dir of dirs) {
     for (const name of candidates) {
       try {
-        if (fs.existsSync(path.join(trimmed, name))) return trimmed;
+        if (fs.existsSync(path.join(dir, name))) return dir;
       } catch {
         /* ignore */
       }
@@ -61,10 +60,18 @@ function locateNodeDir(basePath: string | undefined): string | null {
   return null;
 }
 
-function buildEnv(opts: ServerProcessOptions, base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function buildServerEnv(opts: ServerProcessOptions): NodeJS.ProcessEnv {
+  const base = { ...(opts.env ?? process.env) };
   const useElectronNode = opts.electronRunAsNode !== false;
   const pathExtras: string[] = [];
   if (process.platform === 'win32') {
+    // 展开 process.env 后普通对象不再忽略大小写。只传一个 PATH，
+    // 否则 Node 在生成 Windows 环境块时可能丢掉原来的 Path。
+    for (const key of Object.keys(base)) {
+      if (key === 'PATH' || key.toUpperCase() !== 'PATH') continue;
+      base.PATH ??= base[key];
+      delete base[key];
+    }
     const systemRoot = (base.SystemRoot || base.windir || 'C:\\Windows').trim();
     const localAppData = base.LOCALAPPDATA ?? path.join(os.homedir(), 'AppData', 'Local');
     const appData = base.APPDATA ?? path.join(os.homedir(), 'AppData', 'Roaming');
@@ -80,14 +87,16 @@ function buildEnv(opts: ServerProcessOptions, base: NodeJS.ProcessEnv): NodeJS.P
     );
   }
   // 定位真实 node 目录（含非标准安装位置），置顶并显式转发给 MCP 子进程使用。
-  const nodeDir = locateNodeDir(base.PATH);
+  const inherited = (base.PATH ?? '').split(PATH_SEP).map(dir => {
+    const value = dir.trim();
+    return process.platform === 'win32' ? value.replace(/^"(.*)"$/, '$1') : value;
+  }).filter(Boolean);
+  const nodeDir = locateNodeDir(inherited);
   const mergedPath = [
     ...(nodeDir ? [nodeDir] : []),
     ...pathExtras,
-    ...(base.PATH ?? '').split(PATH_SEP),
-  ]
-    .map((p) => p.trim())
-    .filter(Boolean);
+    ...inherited,
+  ];
   const uniquePath = [...new Set(mergedPath)].join(PATH_SEP);
 
   return {
@@ -120,10 +129,10 @@ function httpProbe(host: string, port: number, timeoutMs: number): Promise<boole
   });
 }
 
-async function waitForServer(port: number, host = '127.0.0.1'): Promise<boolean> {
+async function waitForServer(port: number, exited:()=>boolean, host = '127.0.0.1'): Promise<boolean> {
   const start = Date.now();
-  while (Date.now() - start < HEALTHCHECK_MAX_WAIT_MS) {
-    if (await httpProbe(host, port, HEALTHCHECK_TIMEOUT_MS)) return true;
+  while (!exited() && Date.now() - start < HEALTHCHECK_MAX_WAIT_MS) {
+    if (await httpProbe(host, port, HEALTHCHECK_TIMEOUT_MS)) return !exited();
     await new Promise((r) => setTimeout(r, 250));
   }
   return false;
@@ -132,17 +141,18 @@ async function waitForServer(port: number, host = '127.0.0.1'): Promise<boolean>
 export async function startServerProcess(
   opts: ServerProcessOptions,
 ): Promise<ServerProcessHandle> {
+  opts.signal?.throwIfAborted();
   const startedAt = Date.now();
   const serverRoot = getServerRoot();
   const entry = path.join(serverRoot, 'dist', 'index.js');
   const useElectronNode = opts.electronRunAsNode !== false;
   const bin = useElectronNode ? process.execPath : (opts.nodeBin || 'node');
-  const env = buildEnv(opts, opts.env || process.env);
+  const env = buildServerEnv(opts);
 
   const child = spawn(bin, [entry], {
     cwd: opts.cwd,
     env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
     shell: false,
   });
@@ -166,9 +176,13 @@ export async function startServerProcess(
     writeConsole(process.stderr, `[server] exit code=${code} signal=${signal}\n`);
   });
 
-  const ready = await waitForServer(opts.port);
-  if (!ready) {
-    try { child.kill('SIGTERM'); } catch (_) { /* ignore */ }
+  let launchError:Error|undefined;
+  child.on('error',err=>{ launchError=err; });
+  const ready = await waitForServer(opts.port,()=>!!launchError || !!opts.signal?.aborted || child.exitCode!==null || child.signalCode!==null);
+  if (!ready || opts.signal?.aborted) {
+    if(child.pid) await stopServer(child);
+    opts.signal?.throwIfAborted();
+    if(launchError)throw launchError;
     const hint = stderrLines.length
       ? `\n最近 server stderr:\n${stderrLines.map((l) => `  ${l}`).join('\n')}`
       : '';
@@ -197,9 +211,11 @@ function stopServer(child: ChildProcess): Promise<void> {
     }
 
     let settled = false;
+    let forceTimer:NodeJS.Timeout|undefined;
     const done = () => {
       if (settled) return;
       settled = true;
+      clearTimeout(forceTimer);
       resolve();
     };
 
@@ -208,7 +224,7 @@ function stopServer(child: ChildProcess): Promise<void> {
     // 先 SIGTERM，让 server 有机会终止后台 shell / MCP
     try { child.kill('SIGTERM'); } catch { /* ignore */ }
 
-    const forceTimer = setTimeout(() => {
+    forceTimer = setTimeout(() => {
       // child.killed only means a signal was sent, not that the process exited.
       // Wait for exit/signalCode; otherwise force-kill the whole server tree.
       if (child.exitCode !== null || child.signalCode !== null) {
@@ -220,7 +236,7 @@ function stopServer(child: ChildProcess): Promise<void> {
           const { spawn: sp } = require('node:child_process') as typeof import('node:child_process');
           const systemRoot = (process.env.SystemRoot || process.env.windir || 'C:\\Windows').trim();
           const taskkill = path.join(systemRoot, 'System32', 'taskkill.exe');
-          sp(taskkill, ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' })
+          sp(taskkill, ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide:true })
             .on('exit', done)
             .on('error', done);
         } catch {

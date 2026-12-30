@@ -6,6 +6,7 @@ import type { WebSocket } from 'ws';
 import { formatFriendlyError } from '../cli/friendly-errors.js';
 import type { Orchestrator } from '../core/orchestrator.js';
 import type { MCPManager } from '../mcp/mcp-manager.js';
+import { phaseAfterTaskStop } from '../harness/task-stop-notice.js';
 import type { StopReason } from '../harness/types.js';
 import { parseReasoningEffort, type ReasoningEffort } from '../llm/reasoning-effort.js';
 import {
@@ -42,7 +43,7 @@ import {
   type SessionRunPhase,
 } from './chat-ws-runtime.js';
 import { handleChatMessage } from './chat-ws-turn.js';
-import { setSessionUnattended } from './chat-ws-confirm.js';
+import { setSessionUnattended, lastUnattendedDenial } from './chat-ws-confirm.js';
 
 /** 后台子 Agent 完成后的唤醒轮询间隔。 */
 const BACKGROUND_WAKE_INTERVAL_MS = 3_000;
@@ -70,6 +71,7 @@ export interface PendingChatMessage {
   skipUserMessageAppend?: boolean;
   reasoningEffort?: ReasoningEffort;
   scheduledTaskId?: string;
+  autoApprove?: boolean;
   continuation?: boolean;
   ws: WebSocket;
 }
@@ -87,22 +89,29 @@ export function queuedTaskToPending(task: QueuedTask, ws: WebSocket): PendingCha
     ws,
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(task.scheduledTaskId ? { scheduledTaskId: task.scheduledTaskId } : {}),
+    ...(task.scheduledTaskId && task.autoApprove === true ? { autoApprove: true } : {}),
     ...(task.continuation ? { continuation: true } : {}),
   };
 }
 
 /**
- * 定时任务触发的轮次进入无人值守（确认自动通过）；用户亲自发的消息退出无人值守。
+ * 定时任务触发的轮次进入无人值守（按任务授权处理确认）；用户亲自发的消息退出无人值守。
  * 后台子 Agent 的续跑沿用上一轮的状态，让定时任务派生的子 Agent 也不被确认卡住。
  */
 function applyUnattendedMode(runSid: string, pending: PendingChatMessage): void {
-  if (pending.scheduledTaskId) setSessionUnattended(runSid, true);
+  if (pending.scheduledTaskId) setSessionUnattended(runSid, true, pending.autoApprove === true);
   else if (!pending.continuation) setSessionUnattended(runSid, false);
 }
 
 export async function publishTaskQueueState(sessionId: string): Promise<void> {
-  const items = await getTaskQueueManager(SESSIONS_DIR).list(sessionId);
-  broadcastToSession(sessionId, { type: 'task_queue_updated', sessionId, items });
+  // A refresh failure after dequeue must not strand a claimed task.
+  try {
+    const items = await getTaskQueueManager(SESSIONS_DIR).list(sessionId);
+    broadcastToSession(sessionId, { type: 'task_queue_updated', sessionId, items });
+  } catch (err) {
+    console.warn('[chat-ws] Failed to refresh task queue', sessionId, err);
+    broadcastToSession(sessionId, { type: 'error', sessionId, message: '任务队列刷新失败，请核对队列文件。' });
+  }
 }
 
 export async function notifyTaskQueueUpdated(sessionId: string): Promise<void> {
@@ -176,13 +185,16 @@ function publishRunState(
   sessionId: string,
   phase: SessionRunPhase,
   stopReason?: StopReason,
+  completion?: { completionStatus?: string; completionReason?: string },
 ): void {
-  setSessionRunPhase(sessionId, phase, stopReason);
+  setSessionRunPhase(sessionId, phase, stopReason, completion);
   broadcastSessionRunState({
     type: 'session_run_state',
     sessionId,
     phase,
     ...(stopReason ? { stopReason } : {}),
+    ...(completion?.completionStatus ? { completionStatus: completion.completionStatus } : {}),
+    ...(completion?.completionReason ? { completionReason: completion.completionReason } : {}),
   });
 }
 
@@ -302,6 +314,7 @@ export async function runSessionMessageLoop(
   applyUnattendedMode(runSid, first);
   let terminalPhase: SessionRunPhase | null = null;
   let terminalReason: StopReason | undefined;
+  let terminalCompletion: { completionStatus?: string; completionReason?: string } | undefined;
   let terminalError: string | undefined;
   let finalContent: string | undefined;
   try {
@@ -326,8 +339,13 @@ export async function runSessionMessageLoop(
         skipUserMessageAppend: first.skipUserMessageAppend,
         source: first.source,
         reasoningEffort: first.reasoningEffort,
+        onStopped: (info) => {
+          terminalCompletion = {
+            ...(info.completionStatus ? { completionStatus: info.completionStatus } : {}),
+            ...(info.completionReason ? { completionReason: info.completionReason } : {}),
+          };
+        },
         ...(first.scheduledTaskId ? {
-          skipCompletionGate: true,
           onFinalContent: (content: string) => { finalContent = content; },
         } : {}),
       });
@@ -357,26 +375,49 @@ export async function runSessionMessageLoop(
   } finally {
     sessionProcessing.delete(runSid);
     // user_checkpoint 的会话仍是 running（等人接管），但定时任务这一次已经结束，同样要回写。
-    // 成败只看模型返回的正文，不用收尾门禁。
+    // 被拒绝的确认优先于模型的成功声明。
     if (first.scheduledTaskId && terminalPhase) {
-      const success = scheduledTaskLlmSucceeded(terminalReason, finalContent);
+      const denied = lastUnattendedDenial(runSid);
+      const success = !denied && scheduledTaskLlmSucceeded(terminalReason, finalContent, terminalCompletion?.completionStatus);
+      const unverified = terminalReason === 'model_done' && terminalCompletion?.completionStatus
+        && terminalCompletion.completionStatus !== 'completed';
+      const failure = unverified
+        ? '未通过验收：' + (terminalCompletion?.completionReason || terminalCompletion?.completionStatus)
+        : describeScheduledTaskStop(terminalReason, terminalError);
       await notifyScheduledTaskResult({
         taskId: first.scheduledTaskId,
         success,
-        error: success ? null : describeScheduledTaskStop(terminalReason, terminalError),
+        error: denied ? `工具需要确认，已拒绝：${denied}` : success ? null : failure,
       });
     }
+    const stopInput = {
+      stopReason: terminalReason,
+      completionStatus: terminalCompletion?.completionStatus,
+      completionReason: terminalCompletion?.completionReason,
+    };
+    if (terminalPhase) {
+      terminalPhase = phaseAfterTaskStop(terminalPhase, stopInput) as SessionRunPhase;
+    }
     // 只在循环结束后扫一次：漏网项和队列里的下一条走同一条 kickoff。
+    // 验收命令失败的停因仍是 model_done，队列会继续。先把失败态发出去，
+    // 否则人在别的会话里只能等到下一条结束，看不到这次命令失败。
     let relayed = false;
     if (shouldRelayQueuedTask(terminalReason)) {
-      const next = await claimNextQueuedTask(runSid, ws, true);
+      const next = await claimNextQueuedTask(runSid, ws, true).catch(err => {
+        console.warn('[chat-ws] Failed to relay task', runSid, err);
+        broadcastToSession(runSid, { type: 'error', sessionId: runSid, message: '读取下一条任务失败，已暂停队列。请先核对任务记录。' });
+        return null;
+      });
       if (next) {
+        if (terminalPhase === 'error') {
+          publishRunState(runSid, terminalPhase, terminalReason, terminalCompletion);
+        }
         relayed = true;
         await runSessionMessageLoop(deps, runSid, next.ws, next);
       }
     }
     if (!relayed && terminalPhase && terminalPhase !== 'running') {
-      publishRunState(runSid, terminalPhase, terminalReason);
+      publishRunState(runSid, terminalPhase, terminalReason, terminalCompletion);
     }
     // 有后台子 Agent 在跑或结果待注入：空闲后自动续跑。
     scheduleBackgroundWake(deps, runSid, ws);

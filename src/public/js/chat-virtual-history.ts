@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * 聊天历史区虚拟滚动（translateY + 前缀偏移 + 二分可见区 + 逐条 ResizeObserver）。
  * 尾部最近 1 轮用户对话由 chat-ui 真实 DOM 负责。
@@ -99,6 +98,9 @@ export const ChatVirtualHistory = (() => {
     let renderUnitFn = null;
     let onAfterVisibleRender = null;
     let units = [];
+    const byKey = new Map();
+    const byMessage = new Map();
+    const userRows = [];
     let heightCache = {};
     /** offsets[i] = 第 i 个单元顶部距列表起点；offsets[n] = 总高度 */
     let offsets = [];
@@ -131,10 +133,7 @@ export const ChatVirtualHistory = (() => {
     }
 
     function indexOfKey(key) {
-      for (let i = 0; i < units.length; i++) {
-        if (units[i].key === key) return i;
-      }
-      return -1;
+      return byKey.get(key) ?? -1;
     }
 
     function rebuildOffsets(fromIndex) {
@@ -268,7 +267,7 @@ export const ChatVirtualHistory = (() => {
     /**
      * 更新偏移/总高前后用 DOM 锚点保持视口稳定（避免 F5 后首次遇到长消息时 scrollHeight 跳变）。
      */
-    function applyHeightDirty(dirtyFrom, opts) {
+    function applyHeightDirty(dirtyFrom, opts = null) {
       if (dirtyFrom < 0 || !units.length) return;
       opts = opts || {};
       const coords = getViewCoords();
@@ -770,6 +769,21 @@ export const ChatVirtualHistory = (() => {
     function resetScrollerState() {
       layoutGen += 1;
       teardownAllSlots();
+      if (rafPending) cancelAnimationFrame(rafPending);
+      if (scrollIdleTimer) clearTimeout(scrollIdleTimer);
+      if (scrollDebounceTimer) clearTimeout(scrollDebounceTimer);
+      rafPending = scrollIdleTimer = scrollDebounceTimer = 0;
+      pendingRender = restoringScroll = false;
+      byKey.clear();
+      byMessage.clear();
+      userRows.length = 0;
+      for (let i = 0; i < units.length; i++) {
+        const unit = units[i];
+        if (!byKey.has(unit.key)) byKey.set(unit.key,i);
+        if (unit.type !== 'message') continue;
+        byMessage.set(unit.msgIndex,i);
+        if (unit.msg?.role === 'user') userRows.push(i);
+      }
       isScrolling = false;
       setLayerScrollingClass(false);
       heightCache = {};
@@ -858,14 +872,8 @@ export const ChatVirtualHistory = (() => {
       scrollToMessageIndex(msgIndex) {
         if (!scrollRoot || !outerEl || !units.length) return false;
         if (typeof msgIndex !== 'number' || msgIndex < 0) return false;
-        let targetIdx = -1;
-        for (let ui = 0; ui < units.length; ui++) {
-          if (units[ui].type === 'message' && units[ui].msgIndex === msgIndex) {
-            targetIdx = ui;
-            break;
-          }
-        }
-        if (targetIdx < 0) return false;
+        const targetIdx = byMessage.get(msgIndex);
+        if (targetIdx === undefined) return false;
         restoringScroll = true;
         const contentViewTop = offsets[targetIdx];
         scrollRoot.scrollTop = outerEl.offsetTop + contentViewTop;
@@ -882,13 +890,13 @@ export const ChatVirtualHistory = (() => {
         if (!units.length) return -1;
         const anchor = (typeof contentViewTop === 'number' ? contentViewTop : 0)
           + (typeof anchorPx === 'number' ? anchorPx : 80);
-        let active = -1;
-        for (let ri = 0; ri < units.length; ri++) {
-          const unit = units[ri];
-          if (unit.type !== 'message' || !unit.msg || unit.msg.role !== 'user') continue;
-          if (offsets[ri] <= anchor) active = unit.msgIndex;
+        let lo = 0, hi = userRows.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          if (offsets[userRows[mid]] <= anchor) lo = mid + 1;
+          else hi = mid;
         }
-        return active;
+        return lo ? units[userRows[lo - 1]].msgIndex : -1;
       },
     };
   }

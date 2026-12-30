@@ -1,7 +1,7 @@
 /**
  * 定时任务执行器：把任务提示词（含技能引用、图片、文件引用路径）投递到任务专属会话的消息队列。
  * 无浏览器连接时用一个已关闭的占位 WS 跑 Harness，进度仍经 broadcastToSession 推给后续订阅者。
- * 定时任务轮次无人值守：确认一律自动通过（见 chat-ws-confirm 的 setSessionUnattended）。
+ * 定时任务轮次无人值守：按每个任务的配置处理确认（见 chat-ws-confirm 的 setSessionUnattended）。
  *
  * 专属会话只在执行时创建：新建任务时没有会话（sessionId 为空），首次执行前才新建；
  * 用户删除专属会话后任务不受影响、照常调度，下次执行时再新建。
@@ -210,6 +210,7 @@ export function buildScheduledTaskInput(
     ...(filePaths.length > 0 ? { referencePaths: filePaths } : {}),
     ...(imageUrls.length > 0 ? { images: imageUrls.slice() } : {}),
     scheduledTaskId: task.id,
+    ...(task.autoApprove === true ? { autoApprove: true } : {}),
   };
 }
 

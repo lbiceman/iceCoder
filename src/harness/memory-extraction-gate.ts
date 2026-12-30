@@ -7,8 +7,10 @@
 
 import type { TaskIntent } from '../types/runtime-snapshot.js';
 import type { CasualExtractionConfig, ExtractionRemoteConfig } from '../memory/file-memory/memory-config.js';
-import { EXTRACTION_SIGNAL_WORDS } from '../memory/file-memory/memory-config.js';
-import { hasExplicitRememberWriteRequest } from '../memory/file-memory/memory-write-pipeline.js';
+import { autoExtractionLimit, EXTRACTION_SIGNAL_WORDS } from '../memory/file-memory/memory-config.js';
+import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
+import { isPreferenceStatement } from '../memory/file-memory/memory-topic.js';
+import { declinesMemoryWrite, hasExplicitRememberWriteRequest } from '../memory/file-memory/memory-write-pipeline.js';
 import { evaluateCasualMemoryExtraction, shouldApplyCasualHarness } from './casual-mode.js';
 
 /** 用户纠正 / 反馈类表述（可升格为 feedback 记忆；突破 ops 门控） */
@@ -53,6 +55,16 @@ export function hasExtractionSignalWord(message: string): boolean {
   return EXTRACTION_SIGNAL_WORDS.some(w => lower.includes(w.toLowerCase()));
 }
 
+/** A modal verb in a knowledge question does not state a preference. Preserve
+ * mixed requests that also include a user fact, instruction or correction. */
+export function ordinaryKnowledgeQuestion(message: string): boolean {
+  if (!/[?？]|怎么|如何|是否|哪个|什么|为什么|哪种|多少|\b(how|what|why|which|when|where|should I|can I)\b/i.test(message)) return false;
+  if (hasImmediateExtractSignal(message) ||
+      /(?:我|我们|本人)(?:的|现在|一直|平时|更|通常|比较|个人|一般|以后|只|都|常)?(?:喜欢|习惯|偏好|用|是|在|负责|希望|要求)|今后|以后|下次|一律|每次|务必|禁止|不要|别用|总是|\b(?:I|we) (?:prefer|use|like|work|always|usually|want|need|am)|\b(?:my|our|always|never|every time|from now on)\b/i.test(message)) return false;
+  // A statement followed by a separate question may itself be durable.
+  return !/[。；;！!\n].{2,}/.test(message.trim());
+}
+
 export function isUserFeedbackSignal(message: string): boolean {
   const trimmed = message.trim();
   if (!trimmed) return false;
@@ -66,7 +78,7 @@ export function isUserFeedbackSignal(message: string): boolean {
  */
 export function hasImmediateExtractSignal(message: string): boolean {
   const trimmed = message.trim();
-  if (!trimmed) return false;
+  if (!trimmed || declinesMemoryWrite(trimmed) || isMemoryLookupOnly(trimmed)) return false;
   return hasExplicitRememberWriteRequest(trimmed) || isUserFeedbackSignal(trimmed);
 }
 
@@ -144,6 +156,9 @@ export interface MemoryExtractionGateInput {
   commandsRun?: string[];
   extractionConfig: ExtractionRemoteConfig;
   casualConfig: CasualExtractionConfig;
+  /** Permit revision of a locally matched topic only. Never authorizes a new file. */
+  hasUpdateTarget?: boolean;
+  repeatedStatement?: boolean;
 }
 
 export interface MemoryExtractionGateResult {
@@ -161,7 +176,9 @@ export function evaluateMemoryExtractionGate(input: MemoryExtractionGateInput): 
     return { allow: false, reason: 'empty_message' };
   }
 
-  if (input.sessionSuccessfulExtractCount >= 1 || (input.sessionLongTermWriteCount ?? 0) >= 1) {
+  const limit = autoExtractionLimit();
+  if (!limit || (input.sessionSuccessfulExtractCount >= limit && !input.hasUpdateTarget) ||
+      (input.sessionLongTermWriteCount ?? 0) >= 1) {
     return { allow: false, reason: 'session_extract_cap' };
   }
 
@@ -173,6 +190,14 @@ export function evaluateMemoryExtractionGate(input: MemoryExtractionGateInput): 
     return { allow: false, reason: 'ops_task' };
   }
 
+  if (declinesMemoryWrite(msg)) return { allow: false, reason: 'user_declined' };
+
+  // Never promote the assistant's own answer to a durable fact, even if the
+  // question contains preference keywords or has enough history for the depth gate.
+  if (isMemoryLookupOnly(msg)) return { allow: false, reason: 'recall_only' };
+
+  if (ordinaryKnowledgeQuestion(msg)) return { allow: false, reason: 'knowledge_question' };
+
   if (hasImmediate) {
     return {
       allow: true,
@@ -180,7 +205,8 @@ export function evaluateMemoryExtractionGate(input: MemoryExtractionGateInput): 
     };
   }
 
-  if (hasBroadSignal) {
+  if (input.repeatedStatement) return { allow: true, reason: 'repeated_statement' };
+  if (hasBroadSignal || isPreferenceStatement(msg)) {
     return { allow: true, reason: 'signal_word' };
   }
 

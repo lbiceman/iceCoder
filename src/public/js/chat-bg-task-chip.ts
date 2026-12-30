@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 后台任务 ephemeral chip 渲染（Phase 4b UI 通路）。

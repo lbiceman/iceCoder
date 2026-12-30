@@ -1,3 +1,4 @@
+import { MAX_RECOVERY_FILES } from './interrupted-writes.js';
 import type { UnifiedMessage } from '../llm/types.js';
 import type { CheckpointSaveTrigger } from '../types/runtime-checkpoint.js';
 import type { TaskCheckpointManager, TaskCheckpointStatus, TaskCheckpointUpdate } from './checkpoint.js';
@@ -28,6 +29,9 @@ export interface CheckpointDeps {
 }
 
 export interface CheckpointRuntimeState {
+  interruptedEffects?: string[];
+  interruptedTargets?: string[];
+  inspectedVersions?: Map<string, string>;
   taskState: TaskState;
   repoContext: RepoContext;
   failedToolCallSignatures: Map<string, number>;
@@ -48,10 +52,12 @@ export async function saveTaskCheckpoint(
   runtimeState: CheckpointRuntimeState | undefined,
   stopReason?: StopReason,
   resilienceTrigger?: CheckpointSaveTrigger,
-): Promise<void> {
-  if (!deps.checkpointManager || !runtimeState) return;
+  pendingEffects?: string[],
+  pendingTargets?: string[],
+): Promise<'saved' | 'disabled' | 'failed'> {
+  if (!deps.checkpointManager || !runtimeState) return 'disabled';
 
-  await deps.enqueueCheckpointPersist(async () => {
+  return deps.enqueueCheckpointPersist(async () => {
     try {
       const resilienceInput = resilienceOverlayInput(deps, runtimeState, stopReason, resilienceTrigger);
       const failedToolCalls = [...runtimeState.failedToolCallSignatures.entries()]
@@ -60,6 +66,14 @@ export async function saveTaskCheckpoint(
 
       const checkpointSave: TaskCheckpointUpdate = {
         status,
+        pendingTargets: status === 'completed' ? [] : [
+          ...(pendingTargets ?? []), ...(runtimeState.interruptedTargets ?? []),
+          // A new process must not inherit the old process's observations.
+          ...(runtimeState.inspectedVersions?.keys() ?? []),
+        ],
+        pendingEffects: status === 'completed' ? [] : [...new Set([
+          ...(pendingEffects ?? []), ...(runtimeState.interruptedEffects ?? []),
+        ])],
         userGoal,
         taskState: runtimeState.taskState.snapshot(),
         repoContext: runtimeState.repoContext.snapshot(),
@@ -88,16 +102,24 @@ export async function saveTaskCheckpoint(
           failedToolCallSignatures: Object.fromEntries(runtimeState.failedToolCallSignatures),
         },
       };
+      // Refuse before dispatch rather than silently dropping the last page.
+      if ((checkpointSave.pendingEffects?.length ?? 0) > MAX_RECOVERY_FILES ||
+          new Set(checkpointSave.pendingTargets).size > MAX_RECOVERY_FILES) {
+        throw new Error('Too many unresolved effects for a safe checkpoint');
+      }
       await deps.checkpointManager!.save(
         checkpointSave,
         resilienceInput
           ? (project) => deps.checkpointEngine!.overlayOnto(project, resilienceInput)
           : undefined,
       );
+      return 'saved' as const;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.warn('[harness] checkpoint save failed:', message);
-      await deps.runtimeTelemetry?.recordFailure({ source: 'checkpoint_save', message });
+      // Telemetry often shares the failed disk. Preserve the original failure.
+      await deps.runtimeTelemetry?.recordFailure({ source: 'checkpoint_save', message }).catch(() => {});
+      return 'failed' as const;
     }
   });
 }

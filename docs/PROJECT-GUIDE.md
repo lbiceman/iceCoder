@@ -483,7 +483,7 @@ npm test -- test/eval/agent-eval-sandbox.test.ts   # scripted eval cases, offlin
 
 ```bash
 npm run eval:agent                              # default real — configured LLM required
-npm run eval:agent -- --mode=mock               # no-API smoke; scripted local cases still run for real
+npm run eval:agent -- --mode=mock               # offline alias for local, lists skipped cases
 npm run eval:agent -- --mode=local              # scriptedTurns only: isolated workspace + real tools
 npm run eval:agent -- --case=single-file-edit   # comma-separated ids allowed
 npm run eval:agent -- --category=model-led      # one category only
@@ -494,7 +494,11 @@ npm run eval:agent -- --format=markdown --keep-workspaces
 - `model-led`: scripted `model-led-same-file-five-edits`, `model-led-rerun-failing-command`, `model-led-long-read-only-exploration` (also run offline in `test/eval/agent-eval-sandbox.test.ts`), plus real-model `model-led-real-incremental-functions` and `model-led-real-read-chain`.
 - Every case additionally fails on any supervision text (`[BranchBudget`, `[ToolGate]`, `[TaskGraph]`, `[Runtime Self-Review]`, `Rebuild Escalation`, `Diagnostic Gate`, `Current branch exhausted`, `reading/analyzing for`) or any `execution_mode_*` / `task_graph_*` event. Each report includes a behavior table (rounds, LLM calls, tool calls, failures, blocks, writes, max writes to one file, `run_command` count, tokens, duration, stop reason).
 - Runner: `scripts/agent-eval-runner.ts` — `mkdtemp` sandbox, `initializeToolSystem`, `Harness.run`, file/command judges. Cases with `scriptedTurns` must not be fake-passed by mock metrics.
-- History: `data/eval/agent-eval-history.jsonl`.
+- History is stored in `data/eval/agent-eval-history.jsonl`. Compare only shared executed cases with the same evidence type. Scripted tasks exercise real tools without measuring model decisions.
+
+Each terminal tab opens a separate interactive shell in the current project. Local terminals prefer Bash. On Windows, the terminal uses the same Git installation as code review, then searches PATH for a native Bash and falls back to the system shell. With the Windows sandbox on, the terminal runs CMD inside AppContainer. Reopen terminals after changing the sandbox setting. Ctrl+C copies a selection or interrupts the foreground process when nothing is selected.
+
+On Windows, with staged Node 22.8 or later in the 22.x line, AppContainer runs plain `node --test` and matching `npm test` scripts with `--experimental-test-isolation=none` to avoid a child pipe hang. Test files share a Node process within the OS sandbox. Commands with extra arguments and custom scripts keep their original behavior.
 - Non-zero exit when any case fails or P0 metrics regress.
 - Stop-time verification design: [`harness/收尾策略-模型停手与验收门控-finish.md`](./harness/收尾策略-模型停手与验收门控-finish.md).
 

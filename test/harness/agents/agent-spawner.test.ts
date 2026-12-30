@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+import { createAgentWorktree, mergeAgentWorktree, removeAgentWorktree } from '../../../src/harness/agents/agent-worktree.js';
 import path from 'node:path';
 
 import { Harness } from '../../../src/harness/harness.js';
@@ -22,7 +24,7 @@ import {
 } from '../../../src/harness/agents/agent-spawner.js';
 import { WriteLeaseRegistry } from '../../../src/harness/agents/write-lease.js';
 import { AgentBackgroundHub } from '../../../src/harness/agents/agent-background-hub.js';
-import { deleteAgentRecordsForMessages, loadAgentMeta, loadAgentMessages } from '../../../src/harness/agents/agent-store.js';
+import { deleteAgentRecordsForMessages, loadAgentMeta, loadAgentMessages, saveAgentMeta } from '../../../src/harness/agents/agent-store.js';
 import { hasFileBeenRead, markFileRead } from '../../../src/tools/read-before-edit.js';
 
 // ─── helpers ───
@@ -162,6 +164,115 @@ afterEach(async () => {
 // ─── 启用范围 ───
 
 describe('task 工具暴露', () => {
+  it('reviews every completed batch and late background result before accepting the final reply',async()=>{
+    const hub=new AgentBackgroundHub();
+    const spawner=new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      persist:false,backgroundHub:hub,harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final('unused')})});
+    for(let i=0;i<7;i++) {
+      hub.register({sessionId:'parent-session',agentId:String(i),toolCallId:'task-'+i,startedAt:1,type:'explore',description:'query'});
+    }
+    const harness=new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+    const sent:string[]=[];
+    const result=await harness.run('Review the results',async msgs=>{
+      sent.push(JSON.stringify(msgs));
+      if (sent.length===1) for(let i=0;i<7;i++) hub.finish(String(i),'completed','result-'+i);
+      return final(sent.length<3?'premature':'reviewed');
+    });
+    expect(sent).toHaveLength(3);
+    expect(sent[1]).toContain('result-0');
+    expect(sent[1]).not.toContain('result-6');
+    for(let i=0;i<7;i++) expect(sent[2]).toContain('result-'+i);
+    expect(result.content).toBe('reviewed');
+    expect(spawner.pendingBackgroundResults()).toEqual([]);
+  });
+
+  it('runs only complete siblings and omits a truncated argument prefix from subsequent requests',async()=>{
+    const spawner=new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      persist:false,backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final('valid report')})});
+    const harness=new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true,
+      loop:{maxRounds:4,maxOutputTokens:480}}),makeWorkspaceExecutor(root));
+    const sent:string[]=[];
+    await harness.run('Inspect independently',async messages=>{
+      sent.push(JSON.stringify(messages));
+      return sent.length===1 ? calls([taskCall('first','Check',{subagent_type:'explore'}),
+        {id:'partial',name:'task',args:{raw:'{"prompt":"incomplete-fragment'}}]) : final('reviewed');
+    });
+    expect(spawner.listViews()).toHaveLength(1);
+    expect(sent[0]).toContain('Output cap for the whole batch: 480 tokens');
+    expect(sent[1]).not.toContain('Output cap for the whole batch');
+    expect(sent[1]).toContain('valid report');
+    expect(sent[1]).toContain('Incomplete JSON');
+    expect(sent[1]).not.toContain('incomplete-fragment');
+  });
+
+  it('coalesces retransmissions and isolates conflicting worker ids before dispatch', async () => {
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      persist:false,maxPerRun:4,harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final(REPORT)})});
+    const harness = new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),
+      makeWorkspaceExecutor(root));
+    let turn = 0;
+    const result = await harness.run('Review independent areas', async () => ++turn === 1
+      ? calls([taskCall('same','first'),taskCall('same','first'),taskCall('bad','different'),
+        taskCall('bad','conflict'),taskCall('other','second')]) : final('Checked'));
+    expect(spawner.listViews()).toHaveLength(2);
+    expect(spawner.remainingDelegations).toBe(2);
+    expect(toolMessage(result.messages,'bad')).toContain('Conflicting calls');
+    expect(result.messages.filter(m=>m.role === 'tool' && m.toolCallId === 'same')).toHaveLength(1);
+    spawner.dispose();
+  });
+
+  it('renews the completion prompt only after a smaller set of unfinished jobs',async()=>{
+    const spawner=new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      persist:false,backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final('unused')})});
+    const harness=new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+    let turn=0;
+    const act=(action:string,job:string)=>calls([{id:String(turn),name:'agent_team',args:{action,job,text:'review'}}]);
+    const result=await harness.run('Coordinate two reviews',async()=>{
+      switch(++turn){
+        case 1:return act('post','left');
+        case 2:return act('post','right');
+        case 4:return act('claim','left');
+        case 5:return act('finish','left');
+        case 7:return act('claim','right');
+        case 8:return act('finish','right');
+        default:return final('reviewed');
+      }
+    });
+    expect(turn).toBe(9);
+    expect(spawner.teamFor(root).unfinished()).toEqual([]);
+    expect(result.completionStatus).toBe('completed');
+  });
+  it('charges delegated model usage to its originating turn without double charging the parent',async()=>{
+    let childCalls = 0, turns = 0;
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'meter',
+      harnessFactory:realHarnessFactory(),persist:false,
+      createLlm:()=>({chat:async()=>{childCalls++; return {...final(REPORT),usage:usage(900,100)};}})});
+    const config = parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true,
+      loop:{maxRounds:4,tokenBudget:50000,maxContextTokens:32000}});
+    const harness = new Harness(config,makeWorkspaceExecutor(root));
+    const result = await harness.run('Inspect source',async()=>++turns===1
+      ? calls([taskCall('inspect','Trace the project',{subagent_type:'explore'})]) : final('done'));
+    expect(childCalls).toBe(1);
+    expect(turns).toBe(2);
+    expect(result.loopState).toMatchObject({totalInputTokens:1100,totalOutputTokens:200,lastInputTokens:100});
+    const fresh = await harness.run('thanks',async()=>final('ok'));
+    expect(fresh.loopState.totalInputTokens).toBe(100);
+  });
+  it('persists the parent job board in the V3 checkpoint and offers it to a new spawner',async()=>{
+    const make=()=>new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final('done')})});
+    const harness=(agentSpawner:AgentSpawner)=>new Harness(parentConfig(root,sessionsDir,{agentSpawner}),makeWorkspaceExecutor(root));
+    let turn=0;
+    const incomplete = await harness(make()).run('更新接口并检查兼容性',async()=>++turn===1
+      ?calls([{id:'post',name:'agent_team',args:{action:'post',job:'check-api',text:'verify interfaces'}}]):final('saved'));
+    expect(incomplete.completionStatus).toBe('paused');
+    expect(incomplete.content).toContain('check-api');
+    const saved=JSON.parse(await fs.readFile(path.join(sessionsDir,'parent-session.checkpoint.json'),'utf8'));
+    expect(saved.extensions.teamBoard.jobs[0].id).toBe('check-api');
+    const resumed=make();
+    await harness(resumed).run('继续',async()=>final('received'));
+    expect(resumed.teamFor(root).unfinished()).toEqual(['check-api']);
+  });
   it('有 agentSpawner 时主 Agent 工具列表包含 task；否则去掉 task', async () => {
     const spawner = new AgentSpawner({
       parentSessionId: 'p',
@@ -371,6 +482,98 @@ describe('AgentSpawner 与真实子 Harness', () => {
     expect(byId('g3')?.toolSuccess).toBe(true);
   });
 
+  it('does not accept a failed worker without edits even when a sibling succeeds', async () => {
+    const { createLlm } = scriptedChildLlm({
+      OFFLINE: [async () => { throw new Error('connection lost'); }],
+      REVIEW: [final('checked')],
+    });
+    const spawner = new AgentSpawner({ parentSessionId:'parent-session', sessionsDir, messageId:'m',
+      createLlm, harnessFactory:realHarnessFactory(), persist:false });
+    try {
+      const h = new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+      let turn = 0;
+      const result = await h.run('Delegate both jobs', async () => ++turn === 1
+        ? calls([taskCall('t1','OFFLINE'), taskCall('t2','REVIEW')]) : final('Both done'));
+      expect(result.completionStatus).toBe('failed');
+      expect(result.content).not.toContain('Both done');
+    } finally { spawner.dispose(); }
+  });
+
+  it('treats successful report text as data even when it quotes a denied or running operation', async () => {
+    const { createLlm } = scriptedChildLlm({ EXPLAIN:[final('The sample says "User denied" and "running in the background".')] });
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      createLlm,harnessFactory:realHarnessFactory(), persist:false});
+    try {
+      const h = new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+      let turn = 0;
+      const result = await h.run('Delegate report review',async () => ++turn === 1
+        ? calls([taskCall('job','EXPLAIN')]) : final('Reviewed'));
+      expect(result.completionStatus).toBe('completed');
+    } finally { spawner.dispose(); }
+  });
+
+  it('withholds completion after a failed worker writes a partial file until the parent reads it',async()=>{
+    const {createLlm}=scriptedChildLlm({PARTIAL:[
+      calls([{id:'write',name:'write_file',args:{path:'partial.ts',content:'export {}'}}]),
+      async()=>{throw new Error('worker offline');},
+    ]});
+    const spawner=new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m1',createLlm,
+      harnessFactory:realHarnessFactory(),leaseRegistry:new WriteLeaseRegistry(),persist:false});
+    const harness=new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+    let turn=0;
+    const result=await harness.run('Delegate the change',async()=>++turn===1
+      ?calls([taskCall('part','PARTIAL')]):final('All done'));
+    expect(await fs.readFile(path.join(root,'partial.ts'),'utf8')).toBe('export {}');
+    expect(result.completionStatus).toBe('paused');
+    expect(result.content).toContain('partial.ts');
+    const saved=JSON.parse(await fs.readFile(path.join(sessionsDir,'parent-session.checkpoint.json'),'utf8'));
+    expect(saved.extensions.continuity.targets).toContain('partial.ts');
+  });
+
+  it('withholds a worker verification receipt after an unverified final verdict', async () => {
+    const {createLlm} = scriptedChildLlm({'unverified':[
+      calls([{id:'save',name:'write_file',args:{path:'pending.js',content:'export {}'}}]),
+      calls([{id:'verify',name:'run_command',args:{command:'npm test'}}]), final(REPORT),
+    ]});
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m1',
+      createLlm,persist:false,harnessFactory:(config,executor)=>{
+        const child = new Harness(config,executor);
+        return {getStopHookManager:()=>child.getStopHookManager(),
+          run:async (...args)=>({...await child.run(...args),completionStatus:'completed_unverified' as const,
+            completionReason:'verification_failed' as const})};
+      }});
+    await spawner.runTask({id:'job',name:'task',arguments:{description:'review',prompt:'unverified'}},
+      {config:parentConfig(root,sessionsDir),toolExecutor:makeWorkspaceExecutor(root),workspaceRoot:root});
+    const outcome = spawner.takeOutcome('job');
+    expect(outcome?.filesChanged.map(f=>f.path)).toContain('pending.js');
+    expect(outcome?.requiresInspection).toBe(true);
+    expect(outcome?.freshEvidence).toEqual([]);
+    spawner.dispose();
+  });
+
+  it('keeps edits but discards prior green checks when a worker is interrupted', async () => {
+    const { createLlm } = scriptedChildLlm({
+      'INTERRUPT': [
+        calls([{id:'write',name:'write_file',args:{path:'partial.ts',content:'export {}'}}]),
+        calls([{id:'check',name:'run_command',args:{command:'npm test'}}]),
+      ],
+    });
+    const spawner = new AgentSpawner({
+      parentSessionId:'parent-session', sessionsDir, messageId:'m1', createLlm,
+      harnessFactory:realHarnessFactory(), leaseRegistry:new WriteLeaseRegistry(), persist:false,
+    });
+    const config = parentConfig(root, sessionsDir);
+    config.loop.maxRounds = 3;
+    const result = await spawner.runTask({id:'part',name:'task',arguments:{description:'partial',prompt:'INTERRUPT'}},
+      {config, toolExecutor:makeWorkspaceExecutor(root), workspaceRoot:root});
+    expect(result.output).toContain('status=max_rounds');
+    expect(result.output).toContain('npm test → exit 0');
+    const outcome = spawner.takeOutcome('part');
+    expect(outcome?.filesChanged.map(c=>c.path)).toContain('partial.ts');
+    expect(outcome?.requiresInspection).toBe(true);
+    expect(outcome?.freshEvidence).toEqual([]);
+  });
+
   it('命令之后没有再写入时导入验证证据；写入发生在命令之后则不导入', async () => {
     const { createLlm } = scriptedChildLlm({
       'FRESH': [
@@ -458,6 +661,54 @@ describe('AgentSpawner 并发与生命周期', () => {
     workspaceRoot: root,
   });
 
+  it('shares simultaneous identical explorations only, without spending another slot or replaying a stale report', async () => {
+    const control: StubControl = { started: [], active: 0, maxActive: 0 };
+    const ctx = parentCtx();
+    const spawner = new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId: 'm', persist: false, maxPerRun: 2,
+      createLlm: () => ({ chat: async () => final('x') }),
+      harnessFactory: stubFactory(control, async () => ({content:'unique result'})),
+    });
+    const run = (id:string, prompt = 'Trace calculate') => spawner.runTask({
+      id, name:'task', arguments:{prompt, subagent_type:'explore', description:id},
+    },ctx);
+    const [first, duplicate, other] = await Promise.all([run('a'), run('b'), run('c','Trace save')]);
+    expect(first.output).toContain('unique result');
+    expect(duplicate.output).toContain('task a');
+    expect(duplicate.output).not.toContain('unique result');
+    expect(other.success).toBe(true);
+    expect(control.started).toHaveLength(2);
+    spawner.beginParentRun();
+    expect((await run('d')).output).toContain('unique result');
+    expect(control.started).toHaveLength(3);
+    spawner.beginParentRun();
+    const sharedCall = {name:'task',id:'scoped',arguments:{description:'scoped',prompt:'Trace calculate',subagent_type:'explore'}};
+    await Promise.all([run('e'),spawner.runTask(sharedCall,{...ctx,config:{...ctx.config}})]);
+    expect(control.started).toHaveLength(5);
+  });
+
+  it('expires a queued foreground agent without launching a model or leaking the slot',async()=>{
+    const control: StubControl = {started:[],active:0,maxActive:0};
+    let release!:()=>void;
+    const block = new Promise<void>(resolve=>{release=resolve;});
+    const spawner = new AgentSpawner({
+      parentSessionId:'p',sessionsDir,messageId:'m',persist:false,maxConcurrent:1,
+      createLlm:()=>({chat:async()=>final('x')}),
+      harnessFactory:stubFactory(control,async prompt=>{if(prompt==='holder') await block; return {};}),
+    });
+    const start = (id:string,deadline?:number)=> spawner.runTask({id,name:'task',arguments:{description:id,prompt:id}},
+      {...parentCtx(),deadline});
+    const active = start('holder');
+    try {
+      const expired = await start('queued',Date.now()+35);
+      expect(expired.output).toContain('status=timeout');
+      expect(control.started).toHaveLength(1);
+    } finally {release();}
+    await active;
+    await start('next');
+    expect(control.started).toHaveLength(2);
+  });
+
   it('同时派出 6 个时最多 4 个并行，其余排队', async () => {
     const control: StubControl = { started: [], active: 0, maxActive: 0 };
     const spawner = new AgentSpawner({
@@ -471,6 +722,29 @@ describe('AgentSpawner 并发与生命周期', () => {
       spawner.runTask({ id: `t${i}`, name: 'task', arguments: { description: `d${i}`, prompt: `p${i}` } }, ctx)));
     expect(control.maxActive).toBe(4);
     expect(results.every(r => r.success && r.output.includes('status=completed'))).toBe(true);
+  });
+
+  it('hides only new delegations after the turn limit and restores them for the next request', async () => {
+    const spawner = new AgentSpawner({
+      parentSessionId: 'parent-session', sessionsDir, messageId: 'turn', persist: false, maxPerRun: 1,
+      harnessFactory: realHarnessFactory(), createLlm: () => ({chat: async () => final(REPORT)}),
+    });
+    const harness = new Harness(parentConfig(root, sessionsDir, {agentSpawner: spawner, memoryDisabled: true}),
+      makeWorkspaceExecutor(root));
+    const offered: string[][] = [];
+    await harness.run('Delegate a review', async (_, options) => {
+      offered.push(options?.tools?.map(t => t.name) ?? []);
+      return offered.length === 1 ? calls([taskCall('review', 'Review changes')]) : final('Reviewed');
+    });
+    expect(offered[0]).toContain('task');
+    expect(offered[1]).not.toContain('task');
+    expect(offered[1]).toContain('check_agent');
+    await harness.run('Delegate the next review', async (_, options) => {
+      offered.push(options?.tools?.map(t => t.name) ?? []);
+      return final('Ready');
+    });
+    expect(offered.at(-1)).toContain('task');
+    spawner.dispose();
   });
 
   it('一次 run 派出超过上限时返回错误', async () => {
@@ -677,6 +951,117 @@ describe('AgentSpawner 并发与生命周期', () => {
   });
 });
 
+describe('Git worktree agents', () => {
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: root, encoding: 'utf8', windowsHide: true });
+  beforeEach(async () => {
+    git('init', '-q');
+    await fs.writeFile(path.join(root, 'a.txt'), 'base\n');
+    git('add', 'a.txt');
+    git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'base');
+  });
+
+  it('applies two independent patches without changing the parent index, preserves a third conflicting copy', async () => {
+    const trees = await Promise.all(['a.txt', 'b 文件.txt', 'a.txt'].map(file => createAgentWorktree(root, [file])));
+    try {
+      for (const [i, tree] of trees.entries()) await fs.writeFile(path.join(tree.root, tree.paths[0]), 'child-' + i);
+      const outcomes = await Promise.all(trees.slice(0, 2).map(tree => mergeAgentWorktree(tree, async () => {})));
+      expect(outcomes.flat().map(f => f.path)).toEqual(['a.txt', 'b 文件.txt']);
+      await expect(mergeAgentWorktree(trees[2], async () => {})).rejects.toThrow(/Concurrent/);
+      expect(await fs.readFile(path.join(root, 'a.txt'), 'utf8')).toBe('child-0');
+      expect(await fs.readFile(path.join(trees[2].root, 'a.txt'), 'utf8')).toBe('child-2');
+      expect(git('diff', '--cached')).toBe('');
+    } finally {
+      await Promise.all(trees.map(removeAgentWorktree));
+    }
+  });
+
+  it('combines independent same-file edits, avoids double counting, and leaves staging alone',async()=>{
+    const lines = Array.from({length:20}, (_,i) => 'line '+i+'\n');
+    const file = path.join(root,'a.txt');
+    await fs.writeFile(file,lines.join(''));
+    git('add','a.txt');
+    git('-c','user.name=Fixture','-c','user.email=fixture@example.invalid','commit','-qm','lines');
+    const tree = await createAgentWorktree(root,['a.txt']);
+    try {
+      const local = [...lines], child = [...lines];
+      local[3] = 'parent\n';
+      child[6] = 'worker\n';
+      await fs.writeFile(file,local.join(''));
+      await fs.writeFile(path.join(tree.root,'a.txt'),child.join(''));
+      git('add','a.txt');
+      await expect(mergeAgentWorktree(tree,async()=>{})).rejects.toMatchObject({
+        message:expect.stringMatching(/staged.*a\.txt/), files:['a.txt'],
+      });
+      expect(git('show',':a.txt')).toContain('parent');
+      git('reset','-q','HEAD','--','a.txt');
+      expect(await mergeAgentWorktree(tree,async()=>{})).toMatchObject([{path:'a.txt',additions:1,deletions:1}]);
+      expect(await mergeAgentWorktree(tree,async()=>{})).toEqual([]);
+      local[6] = child[6];
+      expect((await fs.readFile(file,'utf8')).replaceAll('\r\n','\n')).toBe(local.join(''));
+      expect(git('diff','--cached')).toBe('');
+    } finally { await removeAgentWorktree(tree); }
+  },30000);
+
+  it('imports selected uncommitted context, preserves the index and rejects dependency drift',async()=>{
+    await fs.writeFile(path.join(root,'a.txt'),'staged\n');
+    git('add','a.txt');
+    await fs.writeFile(path.join(root,'a.txt'),'local\n');
+    const tree=await createAgentWorktree(root,['out.txt'],['a.txt']);
+    try{
+      expect(await fs.readFile(path.join(tree.root,'a.txt'),'utf8')).toContain('local');
+      await fs.writeFile(path.join(tree.root,'out.txt'),'result\n');
+      await fs.writeFile(path.join(root,'a.txt'),'changed\n');
+      await expect(mergeAgentWorktree(tree,async()=>{})).rejects.toThrow('context changed');
+      await fs.writeFile(path.join(root,'a.txt'),'local\n');
+      expect((await mergeAgentWorktree(tree,async()=>{})).map(f=>f.path)).toEqual(['out.txt']);
+      expect(git('show',':a.txt')).toContain('staged');
+      expect(await fs.readFile(path.join(root,'a.txt'),'utf8')).toContain('local');
+    } finally { await removeAgentWorktree(tree); }
+  },30000);
+
+  it('rejects undeclared changes, new parent content and aborted merges', async () => {
+    const tree = await createAgentWorktree(root, ['a.txt']);
+    try {
+      await fs.writeFile(path.join(tree.root, 'extra.txt'), 'unexpected');
+      await expect(mergeAgentWorktree(tree, async () => {})).rejects.toThrow(/write_paths/);
+      await fs.unlink(path.join(tree.root, 'extra.txt'));
+      await fs.writeFile(path.join(tree.root, 'a.txt'), 'child');
+      await expect(mergeAgentWorktree(tree, async () => {}, AbortSignal.abort())).rejects.toThrow();
+      await fs.writeFile(path.join(root, 'a.txt'), 'manual');
+      await expect(mergeAgentWorktree(tree, async () => {})).rejects.toThrow(/Concurrent/);
+      expect(await fs.readFile(path.join(root, 'a.txt'), 'utf8')).toBe('manual');
+    } finally {
+      await removeAgentWorktree(tree);
+    }
+  });
+
+  it('routes real file tools to an isolated checkout and rechecks evidence in the parent', async () => {
+    const spawner = new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId: 'm',
+      createLlm: () => ({ chat: async () => final('x') }),
+      harnessFactory: (config, executor) => ({
+        getStopHookManager: () => new StopHookManager(),
+        run: async () => {
+          expect(config.workspaceRoot).not.toBe(root);
+          const result = await executor.executeTool({ id: 'w', name: 'write_file', arguments: { path: 'added.txt', content: 'added' } });
+          expect(result.success).toBe(true);
+          await expect(fs.stat(path.join(root, 'added.txt'))).rejects.toThrow();
+          return { completionStatus: 'completed', messages: [], content: 'ok', loopState: {
+            currentRound: 1, totalToolCalls: 1, totalInputTokens: 1, totalOutputTokens: 1, stopReason: 'model_done',
+          }} as HarnessResult;
+        },
+      }),
+    });
+    const result = await spawner.runTask({
+      id: 'iso', name: 'task', arguments: { prompt: 'add', isolation: 'worktree', write_paths: ['added.txt'] },
+    }, { config: parentConfig(root, sessionsDir, { skipPermissionChecks: true }), toolExecutor: makeWorkspaceExecutor(root), workspaceRoot: root });
+    expect(result.output).toContain('Applied 1 worktree changes');
+    expect(await fs.readFile(path.join(root, 'added.txt'), 'utf8')).toBe('added');
+    expect(spawner.takeOutcome('iso')).toMatchObject({ filesChanged: [{ path: 'added.txt' }], freshEvidence: [] });
+    expect(git('worktree', 'list', '--porcelain').match(/^worktree /gm)).toHaveLength(1);
+  });
+});
+
 // ─── 后台子 Agent（run_in_background） ───
 
 describe('后台子 Agent', () => {
@@ -693,6 +1078,297 @@ describe('后台子 Agent', () => {
       harnessFactory: factory,
     });
   }
+
+  it('delivers a late update before finalizing, and a child can send its own report', async () => {
+    let unblock!:()=>void;
+    const wait = new Promise<void>(resolve=>{unblock=resolve;});
+    const seen:string[]=[];
+    const spawner = new AgentSpawner({
+      parentSessionId:'p',sessionsDir,messageId:'m',backgroundHub:new AgentBackgroundHub(),
+      harnessFactory:realHarnessFactory(),
+      createLlm:()=>({chat:async messages=>{
+        seen.push(JSON.stringify(messages));
+        if(seen.length===1){await wait;return final('stale');}
+        if(seen.length===2)return calls([{id:'note',name:'agent_team',args:{action:'send',target:'parent',text:'received'}}]);
+        return final('rechecked');
+      }}),
+    });
+    await spawner.runTask({id:'late',name:'task',arguments:{prompt:'Read current context',run_in_background:true}},bgCtx());
+    await vi.waitFor(()=>expect(seen.length).toBe(1));
+    const agentId=spawner.listViews()[0].agentId;
+    const send={id:'correction',name:'agent_team',arguments:{action:'send',target:agentId,text:'review the new API'}};
+    expect((await spawner.coordinate(tmp,'parent',send)).success).toBe(false);
+    expect((await spawner.coordinate(root,'parent',send)).success).toBe(true);
+    expect((await loadAgentMeta(sessionsDir,'p',agentId))?.undelivered).toHaveLength(1);
+    unblock();
+    const report=await spawner.runCheckAgent({id:'wait',name:'check_agent',arguments:{agentId,waitMs:5000}});
+    expect(report.output).toContain('rechecked');
+    expect(seen[1]).toContain('review the new API');
+    expect(spawner.teamFor(root).unread('parent')[0]?.text).toBe('received');
+    expect((await loadAgentMeta(sessionsDir,'p',agentId))?.undelivered).toEqual([]);
+  });
+
+  it('carries stopped task context into a fresh agent only for the same workspace and role', async()=>{
+    const prompts:string[]=[];
+    const spawner=new AgentSpawner({parentSessionId:'p',sessionsDir,messageId:'m',
+      createLlm:()=>({chat:async()=>final('ok')}),
+      harnessFactory:stubFactory({started:[],active:0,maxActive:0},async prompt=>{
+        prompts.push(prompt); return {content:'prior result'};
+      })});
+    await spawner.runTask({id:'first',name:'task',arguments:{prompt:'original goal'}},bgCtx());
+    const resume={id:'resume',name:'task',arguments:{prompt:'new scope',resume_agent_id:spawner.listViews()[0].agentId}};
+    expect((await spawner.runTask(resume,{...bgCtx(),workspaceRoot:tmp})).success).toBe(false);
+    expect((await spawner.runTask(resume,bgCtx())).success).toBe(true);
+    expect(prompts[1]).toContain('prior result');
+    expect(prompts[1]).toContain('new scope');
+  });
+
+  it('cancels an outstanding join promptly while leaving the background job alive', async () => {
+    const hub = new AgentBackgroundHub();
+    const spawner = withHub(hub, stubFactory({ started: [], active: 0, maxActive: 0 }, async (_, config) => {
+      await waitForAbort(config.loop.signal);
+      return { content: 'stopped' };
+    }));
+    await spawner.runTask({ id: 'start', name: 'task', arguments: { prompt: 'wait', run_in_background: true } }, bgCtx());
+    const agentId = spawner.listViews()[0].agentId;
+    const token = new AbortController();
+    const waiting = spawner.runCheckAgent({ id: 'wait', name: 'check_agent', arguments: { agentId, waitMs: 60000 } }, token.signal);
+    token.abort();
+    expect((await waiting).success).toBe(false);
+    expect(spawner.hasLiveBackgrounds()).toBe(true);
+    spawner.stop(agentId);
+    await vi.waitFor(() => expect(spawner.hasLiveBackgrounds()).toBe(false));
+  });
+
+  it('keeps inactive workspace reports even when draining or acknowledging a stale batch', async () => {
+    const hub = new AgentBackgroundHub();
+    const spawner = withHub(hub, realHarnessFactory());
+    for (const [agentId, workspaceRoot] of [['one', root], ['two', tmp]]) {
+      hub.register({ sessionId: 'p', agentId, workspaceRoot, toolCallId: 'same', startedAt: 1, type: 'general', description: 'test' });
+      hub.finish(agentId, 'completed', 'report');
+    }
+    await spawner.restoreBackgroundResults(root);
+    const stale = spawner.nextBackgroundBatch();
+    await spawner.restoreBackgroundResults(tmp);
+    await spawner.acknowledgeBackgroundResults(stale);
+    expect(spawner.drainBackgroundResults().map(item => item.agentId)).toEqual(['two']);
+    await spawner.restoreBackgroundResults(root);
+    expect(spawner.drainBackgroundResults().map(item => item.agentId)).toEqual(['one']);
+  });
+
+  it('bounds background batches without losing reports or acknowledging later ones', async () => {
+    const hub = new AgentBackgroundHub();
+    const spawner = withHub(hub, realHarnessFactory());
+    for (let i = 0; i < 9; i++) {
+      hub.register({ sessionId: 'p', agentId: String(i), toolCallId: 'shared-id', startedAt: i, type: 'general', description: 'test' });
+      hub.finish(String(i), 'completed', 'x'.repeat(10000));
+    }
+    const batch = spawner.nextBackgroundBatch();
+    expect(batch.map(r => r.agentId)).toEqual(['0', '1']);
+    expect(spawner.nextBackgroundBatch(new Set(['0','1'])).map(r=>r.agentId)).toEqual(['2','3']);
+    expect(spawner.pendingBackgroundResults()).toHaveLength(9);
+    await spawner.acknowledgeBackgroundResults(batch);
+    expect(spawner.pendingBackgroundResults()).toHaveLength(7);
+    expect(spawner.nextBackgroundBatch().map(r => r.agentId)).toEqual(['2', '3']);
+  });
+
+  it('pins the old child to its message and model while rebinding the next turn', async () => {
+    const hub = new AgentBackgroundHub();
+    const options = (id: string) => ({
+      parentSessionId: 'rebinding', sessionsDir, messageId: id, backgroundHub: hub,
+      createLlm: () => ({ chat: async () => final('report-' + id) }), harnessFactory: realHarnessFactory(), maxConcurrent: 1,
+    });
+    const spawner = new AgentSpawner(options('m1'));
+    const launch = (id: string) => spawner.runTask({ id, name: 'task', arguments: {
+      prompt: 'Inspect only', subagent_type: 'review', run_in_background: true,
+    } }, bgCtx());
+    await launch('one');
+    spawner.rebind(options('m2'));
+    await launch('two');
+    await vi.waitFor(() => expect(spawner.hasLiveBackgrounds()).toBe(false), { timeout: 5000 });
+    for (const view of spawner.listViews()) {
+      expect(view.reportPreview).toContain('report-' + view.messageId);
+      expect(view.messageId).toBe(view.parentToolCallId === 'one' ? 'm1' : 'm2');
+    }
+    await spawner.restoreBackgroundResults(tmp);
+    expect(spawner.listViews()).toEqual([]);
+    expect(spawner.pendingBackgroundResults()).toEqual([]);
+    expect(spawner.drainBackgroundResults()).toEqual([]);
+    expect(hub.pendingOutputs('rebinding')).toHaveLength(2);
+    await spawner.restoreBackgroundResults(root);
+    expect(spawner.listViews()).toHaveLength(2);
+  });
+
+  it('blocks parent writes to an active child lease and releases the parent lease on exceptions', async () => {
+    const registry = new WriteLeaseRegistry();
+    const spawner = new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId: 'm1', leaseRegistry: registry, persist: false,
+      createLlm: () => ({ chat: async () => final('ok') }), harnessFactory: realHarnessFactory(),
+    });
+    registry.acquire(root, 'busy.ts', { agentId: 'child', description: 'work' });
+    const write = { id: 'p', name: 'write_file', arguments: { path: './busy.ts' } };
+    const execute = vi.fn(async () => ({ success: true, output: 'done' }));
+    expect((await spawner.runParentTool(root, write, execute)).success).toBe(false);
+    expect(execute).not.toHaveBeenCalled();
+    registry.releaseAgent('child');
+    await expect(spawner.runParentTool(root, write, async () => { throw new Error('io'); })).rejects.toThrow('io');
+    expect(registry.size()).toBe(0);
+    expect((await spawner.runParentTool(root, write, execute)).success).toBe(true);
+  });
+
+  it('correlates each pre-dispatch checkpoint with a separate durable report across parent restarts',async()=>{
+    const checkpoint=path.join(sessionsDir,'parent-session.checkpoint.json');
+    const make=()=>new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),
+      createLlm:()=>({chat:async()=>{snapshot ??= await fs.readFile(checkpoint,'utf8'); return final(REPORT);}})});
+    let snapshot:string|undefined;
+    const start=(agentSpawner:AgentSpawner)=>new Harness(parentConfig(root,sessionsDir,{agentSpawner,memoryDisabled:true}),
+      makeWorkspaceExecutor(root));
+    const original=make();
+    let round=0;
+    await start(original).run('Inspect two independent areas',async()=>round++ ? final('Done') :
+      calls([taskCall('one','Review one'),taskCall('two','Review two')]));
+    const ids=original.listViews().map(v=>v.agentId);
+    expect(ids).toHaveLength(2);
+    expect(JSON.parse(snapshot!).extensions.continuity.pending.sort()).toEqual(ids.map(id=>'task:'+id).sort());
+    original.dispose();
+    // Simulate loss of the parent response, leaving both worker reports on disk.
+    await fs.writeFile(checkpoint,snapshot!);
+    for (const [i,id] of ids.entries()) {
+      const spawner=make();
+      let n=0;
+      const result=await start(spawner).run('继续', async()=>n++ ? final('All done') :
+        calls([{id:'verify',name:'check_agent',args:{agentId:id}}]));
+      const saved=JSON.parse(await fs.readFile(checkpoint,'utf8'));
+      expect(saved.extensions.continuity.pending).toEqual(ids.slice(i+1).map(next=>'task:'+next));
+      expect(result.completionStatus).toBe(i===0?'paused':'completed');
+      spawner.dispose();
+    }
+  });
+
+  it('restores only matching foreground file receipts once, without stale evidence or retained worktrees', async () => {
+    const make = () => new AgentSpawner({parentSessionId:'p', sessionsDir, messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(), harnessFactory:realHarnessFactory(),
+      createLlm:()=>({chat:async()=>final('Reviewed')})});
+    const first = make();
+    await first.runTask({id:'job',name:'task',arguments:{prompt:'inspect'}}, bgCtx());
+    const saved = (await loadAgentMeta(sessionsDir,'p',first.listViews()[0].agentId))!;
+    first.dispose();
+    const file = {path:'receipt.txt',additions:1,deletions:0};
+    const detailed = {...file,viaCommand:true,created:true};
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'last',filesChanged:[file],fileChangeDetails:[detailed]});
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'old',filesChanged:[file],fileChangeDetails:undefined});
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'held',filesChanged:[file],worktreeState:'retained'});
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'invalid',fileChangeDetails:[{...file,path:'../other.txt'}]});
+    const spawner = make();
+    const check = async (agentId:string, pending:string[]) => {
+      await spawner.runCheckAgent({id:'lookup',name:'check_agent',arguments:{agentId}});
+      return spawner.takeCheckedOutcomes('lookup',pending);
+    };
+    await spawner.restoreBackgroundResults(root,true);
+    expect(await check('last',['task:old','task'])).toMatchObject([{filesChanged:[]}]);
+    expect(await check('held',['task:held'])).toMatchObject([{filesChanged:[],requiresInspection:true}]);
+    expect(await check('invalid',['task:invalid'])).toMatchObject([{filesChanged:[],requiresInspection:true}]);
+    expect(await check('last',['task:last'])).toMatchObject([{filesChanged:[detailed],freshEvidence:[],recovered:true}]);
+    expect(await check('last',['task:last'])).toMatchObject([{filesChanged:[]}]);
+    await spawner.restoreBackgroundResults(tmp,true);
+    expect(await check('old',['task:old'])).toEqual([]);
+    await spawner.restoreBackgroundResults(root,true);
+    expect(await check('old',['task:old'])).toMatchObject([{filesChanged:[file],freshEvidence:[],recovered:true}]);
+    spawner.dispose();
+  });
+
+  it('requires a read after recovering a worker report saved before the parent checkpoint', async () => {
+    const checkpoint = path.join(sessionsDir,'parent-session.checkpoint.json');
+    let snapshot = '';
+    const file = 'summary.txt';
+    const make = () => new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>{
+        if (snapshot) return final('Saved.');
+        snapshot = await fs.readFile(checkpoint,'utf8');
+        return calls([{id:'write',name:'write_file',args:{path:file,content:'record'}}]);
+      }})});
+    const start = (agentSpawner:AgentSpawner) => new Harness(
+      parentConfig(root,sessionsDir,{agentSpawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+    const original = make();
+    let n = 0;
+    await start(original).run('Delegate the summary',async()=>n++ ? final('Done') : calls([taskCall('job','Save summary')]));
+    const [{agentId}] = original.listViews();
+    original.dispose();
+    await fs.writeFile(checkpoint,snapshot);
+    const resumed = make();
+    n = 0;
+    const result = await start(resumed).run('继续',async()=>n++ ? final('Done') :
+      calls([{id:'check',name:'check_agent',args:{agentId}}]));
+    expect(result.completionStatus).toBe('paused');
+    const saved = JSON.parse(await fs.readFile(checkpoint,'utf8'));
+    expect(saved.extensions.continuity.pending).toEqual([]);
+    expect(saved.extensions.continuity.targets).toContain(file);
+    resumed.dispose();
+
+    const verified = make();
+    n = 0;
+    const completed = await start(verified).run('继续',async()=>n++ ? final('Verified') :
+      calls([{id:'verify',name:'read_file',args:{path:file}}]));
+    expect(toolMessage(completed.messages,'verify')).toContain('record');
+    expect(completed.completionStatus).toBe('completed');
+    verified.dispose();
+  });
+
+  it('makes a saved foreground report inspectable after an interrupted dispatch without replaying its effects',async()=>{
+    const make = () => new AgentSpawner({parentSessionId:'p',sessionsDir,messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),
+      createLlm:()=>({chat:async()=>final('Recovered note')})});
+    const first=make();
+    await first.runTask({id:'foreground',name:'task',arguments:{prompt:'inspect'}},bgCtx());
+    const agentId=first.listViews()[0].agentId;
+    const next=make();
+    await next.restoreBackgroundResults(root);
+    expect(next.listViews()).toEqual([]);
+    await next.restoreBackgroundResults(tmp,true);
+    expect(next.listViews()).toEqual([]);
+    await next.restoreBackgroundResults(root,true);
+    expect(next.pendingBackgroundResults()).toEqual([]);
+    const list=await next.runCheckAgent({id:'list',name:'check_agent',arguments:{}});
+    expect(list.output).toContain(agentId);
+    expect(next.takeCheckedOutcomes('list')).toEqual([]);
+    const receipt=await next.runCheckAgent({id:'check',name:'check_agent',arguments:{agentId}});
+    expect(receipt.output).toContain('Recovered note');
+    expect(next.takeCheckedOutcomes('check')).toEqual([{agentId,filesChanged:[],freshEvidence:[]}]);
+    await next.restoreBackgroundResults(tmp,true);
+    expect((await next.runCheckAgent({id:'away',name:'check_agent',arguments:{agentId}})).success).toBe(false);
+  });
+
+  it('recovers reports on disk, scoped to the workspace, and acknowledges a join only once', async () => {
+    const make = (messageId: string) => new AgentSpawner({
+      parentSessionId: 'p', sessionsDir, messageId, backgroundHub: new AgentBackgroundHub(),
+      createLlm: () => ({ chat: async () => final('x') }),
+      harnessFactory: stubFactory({ started: [], active: 0, maxActive: 0 }, async prompt => ({ content: prompt })),
+    });
+    const first = make('m1');
+    await Promise.all(['one', 'two'].map(prompt => first.runTask({
+      id: prompt, name: 'task', arguments: { prompt, run_in_background: true },
+    }, bgCtx())));
+    await vi.waitFor(() => expect(first.hasLiveBackgrounds()).toBe(false));
+    const resumed = make('m2');
+    await resumed.restoreBackgroundResults(tmp);
+    expect(resumed.pendingBackgroundResults()).toHaveLength(0);
+    await resumed.restoreBackgroundResults(root);
+    await resumed.restoreBackgroundResults(root);
+    const items = resumed.pendingBackgroundResults();
+    expect(items).toHaveLength(2);
+    const ack = make('m3');
+    await ack.restoreBackgroundResults(root);
+    const result = await ack.runCheckAgent({
+      id: 'join', name: 'check_agent', arguments: { agentIds: items.map(item => item.agentId), waitMs: 1000 },
+    });
+    for (const item of items) expect(result.output).toContain(item.output);
+    expect(ack.takeCheckedOutcomes('join').every(item => !item.freshEvidence.length)).toBe(true);
+    const last = make('m4');
+    await last.restoreBackgroundResults(root);
+    expect(last.pendingBackgroundResults()).toEqual([]);
+    expect(last.listBackgroundViews().every(v => v.messageId === 'm1')).toBe(true);
+  });
 
   it('立即返回 agentId 不阻塞；完成后结果进注册表，取走即清空', async () => {
     const hub = new AgentBackgroundHub();
@@ -762,6 +1438,13 @@ describe('后台子 Agent', () => {
     spawner.dispose();
     await sleep(30);
     expect(spawner.hasLiveBackgrounds()).toBe(false);
+    const late = await spawner.runTask({
+      id:'late', name:'task', arguments:{prompt:'after shutdown',run_in_background:true},
+    },bgCtx());
+    expect(late.success).toBe(false);
+    expect(late.error).toContain('cancelled before launch');
+    expect(hub.liveCount('p3')).toBe(0);
+    expect(control.started).toHaveLength(1);
   });
 
   it('后台注册表：take 一次即清空，liveCount 反映未终态数', () => {

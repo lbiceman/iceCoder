@@ -5,6 +5,7 @@
 import { promises as fs } from 'node:fs';
 import { writeFileAtomic } from '../memory/file-memory/atomic-write.js';
 import type { MCPConfig, MCPServerConfig } from './types.js';
+import { validateToolPolicy } from './tool-catalog.js';
 import {
   normalizeMcpHeaders,
   resolveMcpHttpUrl,
@@ -43,6 +44,7 @@ export function validateMcpServerConfig(config: unknown): MCPServerConfig {
     throw new Error('配置必须是 JSON 对象');
   }
   const entry = config as MCPServerConfig;
+  validateToolPolicy(entry);
   if (entry.args != null && !Array.isArray(entry.args)) {
     throw new Error('args 必须是字符串数组');
   }
@@ -54,6 +56,9 @@ export function validateMcpServerConfig(config: unknown): MCPServerConfig {
   }
 
   const transport = resolveMcpTransportKind(entry);
+  if (entry.bearerTokenEnv !== undefined && transport !== 'streamable-http') {
+    throw new Error('bearerTokenEnv 仅支持 Streamable HTTP 服务');
+  }
   if (transport === 'streamable-http' || transport === 'sse') {
     resolveMcpHttpUrl(entry);
     return entry;

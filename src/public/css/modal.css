@@ -3,7 +3,8 @@
 /* 所有弹框共用遮罩：确认框、信息面板、回滚/删除、图片预览 */
 .modal-overlay {
   position: fixed;
-  inset: 0;
+  inset: var(--window-caption-height) 0 0;
+  overflow: clip;
   z-index: 10000;
   display: flex;
   align-items: center;
@@ -28,7 +29,7 @@
   box-shadow: var(--shadow-md);
   width: 420px;
   max-width: calc(100vw - 32px);
-  max-height: calc(100vh - 48px);
+  max-height: 100%;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -91,6 +92,13 @@
   word-break: break-all;
   overflow-y: auto;
 }
+
+.restore-preview { margin-top: 12px; }
+.restore-preview p { color: var(--text-primary); }
+.restore-preview summary { cursor: pointer; padding: 5px 0; font-weight: 600; }
+.restore-preview label { display: block; padding: 2px 0 2px 12px; overflow-wrap: anywhere; word-break: normal; }
+.restore-preview label:has(input) { cursor: pointer; }
+.restore-preview input { margin: 0 6px 0 0; vertical-align: middle; }
 
 .modal-footer {
   display: flex;

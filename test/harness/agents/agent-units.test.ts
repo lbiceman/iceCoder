@@ -11,10 +11,13 @@ import {
   getHarnessTokenBudget,
 } from '../../../src/harness/token-budget-config.js';
 import {
+  REVIEW_AGENT_TYPE,
+  PLAN_AGENT_TYPE,
   EXPLORE_AGENT_TYPE,
   GENERAL_AGENT_TYPE,
   filterToolsForAgentType,
 } from '../../../src/harness/agents/agent-types.js';
+import { buildSubAgentSystemPrompt } from '../../../src/harness/agents/agent-prompts.js';
 import { findBlockedSubAgentGitSubcommand } from '../../../src/harness/agents/agent-git-policy.js';
 import { importAgentVerificationEvidence, mergeAgentFileChanges } from '../../../src/harness/agents/agent-merge.js';
 import { countLineChanges, formatAgentResult, mapStopReasonToAgentStatus } from '../../../src/harness/agents/agent-result.js';
@@ -56,6 +59,16 @@ describe('agent-types', () => {
   it('explore 只保留只读工具（含只读 MCP）', () => {
     const names = filterToolsForAgentType(EXPLORE_AGENT_TYPE, all).map(t => t.name);
     expect(names.sort()).toEqual(['fs_operation', 'glob', 'grep', 'mcp_github_list_issues', 'read_file'].sort());
+  });
+
+  it.each([REVIEW_AGENT_TYPE, PLAN_AGENT_TYPE])('supports isolated read-only $name analysis', type => {
+    const tools = [...all, ...['code_intelligence', 'review_changes', 'web_search', 'fetch_url'].map(tool)];
+    const names = filterToolsForAgentType(type, tools).map(t => t.name);
+    expect(names).toEqual(['read_file', 'grep', 'glob', 'fs_operation', 'code_intelligence', 'review_changes']);
+    const prompt = buildSubAgentSystemPrompt(type, names);
+    expect(prompt).toContain(type === REVIEW_AGENT_TYPE ? 'actionable findings' : 'acceptance check per step');
+    const parsed = parseTaskToolInput({ description: 'read only', prompt: 'trace', subagent_type: type.name });
+    expect(parsed.ok && parsed.input.subagentType.readOnly).toBe(true);
   });
 
   it('上限与主 Harness 相同，并按父剩余时长压缩', () => {
@@ -152,6 +165,24 @@ describe('结果汇总', () => {
 });
 
 describe('合并到父状态', () => {
+  it('checks a requested command output and all recovered outputs, excluding deleted files', () => {
+    const state = {taskState:new TaskState('Generate the requested reports/ledger.tsv'),repoContext:new RepoContext(),interruptedTargets:[]};
+    const filesChanged = ['reports/ledger.tsv','other.log','app.ts','gone.md'].map(path => ({
+      path, viaCommand:true, additions:1, deletions:0, deleted:path === 'gone.md',
+    }));
+    mergeAgentFileChanges('worker', {agentId:'a',freshEvidence:[],filesChanged},state);
+    expect(state.interruptedTargets).toEqual(['reports/ledger.tsv']);
+    mergeAgentFileChanges('check', {agentId:'a',freshEvidence:[],filesChanged,recovered:true},state);
+    expect(state.interruptedTargets).toEqual(['reports/ledger.tsv','other.log','app.ts']);
+  });
+  it('requires parent read-back of directly edited data outside project test detection', () => {
+    const state = {taskState:new TaskState('edit'), repoContext:new RepoContext(), interruptedTargets:['earlier']};
+    mergeAgentFileChanges('task', {agentId:'A',freshEvidence:[],filesChanged:[
+      {path:'out.csv',additions:1,deletions:0}, {path:'report.json',additions:1,deletions:1},
+      {path:'src/app.ts',additions:1,deletions:1}, {path:'build.log',viaCommand:true,additions:3,deletions:0},
+    ]},state);
+    expect(state.interruptedTargets).toEqual(['earlier','out.csv','report.json']);
+  });
   it('改动文件进入父 TaskState / RepoContext，并推进 mutation version', () => {
     const taskState = new TaskState('goal');
     const repoContext = new RepoContext();

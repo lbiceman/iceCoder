@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 知识库 ·「代理」页签：用户自定义 Agent 的列表、新增、编辑与删除。
@@ -65,15 +64,16 @@ export const AgentsPage = (() => {
       name: field('name').trim(),
       description: field('description').trim(),
       prompt: field('prompt'),
+      memory: field('memory'),
       tools: selectedToolsFrom(root),
     };
   }
 
   function toolGridHtml(selected) {
-    const picked = {};
+    const picked = Object.create(null);
     const list = selected || [];
     for (let i = 0; i < list.length; i++) picked[list[i]] = true;
-    const known = {};
+    const known = Object.create(null);
     let html = '<div class="agent-tool-grid">';
     for (let i = 0; i < toolCatalog.length; i++) {
       const tool = toolCatalog[i];
@@ -101,6 +101,10 @@ export const AgentsPage = (() => {
     return html + '</div>';
   }
 
+  function memoryMode(agent) {
+    return agent.memory || (agent.tools?.includes('remember_project') ? 'auto' : 'read');
+  }
+
   function formHtml(agent) {
     const row = agent || { id: '', name: '', description: '', prompt: '', tools: [] };
     const idField = agent
@@ -115,11 +119,17 @@ export const AgentsPage = (() => {
         `<input class="skills-field-input" name="description" value="${escapeHtml(row.description || '')}" placeholder="${t('agents.descPh')}"></label>` +
       `<label class="skills-field"><span>${t('agents.prompt')}</span>` +
         `<textarea class="skills-detail-content skills-detail-editor" name="prompt" placeholder="${t('agents.promptPh')}">${escapeHtml(row.prompt || '')}</textarea></label>` +
+      `<label class="skills-field"><span>${t('agents.memory')}</span>` +
+        '<select name="memory" class="skills-field-input">' +
+        ['read', 'off', 'auto'].map(mode =>
+          `<option value="${mode}"${mode === memoryMode(row) ? ' selected' : ''}>${t('agents.memory.' + mode)}</option>`
+        ).join('') + '</select></label>' +
       `<div class="skills-field"><span>${t('agents.tools')}</span>` +
         `<p class="skills-detail-desc">${t('agents.toolsHint')}</p>` +
         toolGridHtml(row.tools) +
       '</div>' +
       '<div class="skills-editor-foot">' +
+        '<span class="agent-save-error" role="alert"></span>' +
         '<button type="button" class="skills-btn" data-action="cancel">' + t('common.cancel') + '</button>' +
         '<button type="submit" class="skills-btn skills-btn-primary">' + t('common.save') + '</button>' +
       '</div></form>';
@@ -139,6 +149,7 @@ export const AgentsPage = (() => {
         '<button type="button" class="skills-btn" data-action="edit">' + t('common.edit') + '</button>' +
       '</div></div>' +
       `<pre class="skills-detail-content">${escapeHtml(agent.prompt || '')}</pre>` +
+      `<p class="skills-detail-desc">${t('agents.memory')} · ${t('agents.memory.' + memoryMode(agent))}</p>` +
       `<p class="skills-detail-desc">${escapeHtml(t('agents.toolCount', { n: tools.length }))} ${escapeHtml(toolText)}</p>`;
   }
 
@@ -211,32 +222,42 @@ export const AgentsPage = (() => {
       .then((res) => res.json())
       .then((data) => {
         toolCatalog = Array.isArray(data && data.tools) ? data.tools : [];
-        if (creating || editingId) paintDetail();
+        if (creating || editingId) {
+          const grid = containerEl?.querySelector('#agents-detail .agent-tool-grid');
+          if (grid) grid.outerHTML = toolGridHtml(selectedToolsFrom(grid));
+          else paintDetail();
+        }
       })
       .catch(() => { toolCatalog = []; });
   }
 
   function save(form) {
     if (busy) return;
+    const error = form.querySelector('.agent-save-error');
+    if (error) error.textContent = '';
+    function showError(message) {
+      if (error) error.textContent = message;
+      window.Notification && window.Notification.error(message);
+    }
     const body = formValues(form);
     const id = form.getAttribute('data-id') || '';
     if (!id && !body.id) {
-      window.Notification && window.Notification.error(t('agents.commandRequired'));
+      showError(t('agents.commandRequired'));
       return;
     }
     if (!body.name) {
-      window.Notification && window.Notification.error(t('agents.nameRequired'));
+      showError(t('agents.nameRequired'));
       return;
     }
     if (!String(body.prompt || '').trim()) {
-      window.Notification && window.Notification.error(t('agents.promptRequired'));
+      showError(t('agents.promptRequired'));
       return;
     }
     busy = true;
     const url = id ? `/api/agents/${encodeURIComponent(id)}` : '/api/agents';
     const method = id ? 'PUT' : 'POST';
     const payload = id
-      ? { name: body.name, description: body.description, prompt: body.prompt, tools: body.tools }
+      ? { name: body.name, description: body.description, prompt: body.prompt, memory: body.memory, tools: body.tools }
       : body;
     fetch(url, {
       method,
@@ -256,7 +277,7 @@ export const AgentsPage = (() => {
       })
       .catch((err) => {
         busy = false;
-        window.Notification && window.Notification.error(err.message || t('agents.createFailed'));
+        showError(err.message || t('agents.createFailed'));
       });
   }
 

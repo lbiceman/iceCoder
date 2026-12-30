@@ -3,11 +3,13 @@
  *
  * - general：默认模式下主 Agent 的全部工具（去掉禁止项），独立完成一块实现/修复/排查。
  * - explore：只读工具，用于大范围搜索与梳理，不改任何东西。
+ * - review / plan：仅在本地做代码审查或实施规划，不执行命令，也不编辑文档。
  */
 
 import type { ToolDefinition } from '../../llm/types.js';
+import { MCP_SEARCH_NAME, scopeMcpCatalog } from '../../mcp/tool-discovery.js';
 
-export type BuiltinAgentTypeName = 'general' | 'explore';
+export type BuiltinAgentTypeName = 'general' | 'explore' | 'review' | 'plan';
 
 export interface AgentTypeDefinition {
   name: string;
@@ -19,17 +21,31 @@ export interface AgentTypeDefinition {
 
 export const GENERAL_AGENT_TYPE: AgentTypeDefinition = {
   name: 'general',
-  whenToUse: 'Independently implement, fix, refactor, add tests for, or investigate one well-bounded piece of work. Can read, edit files, run commands and verify its own changes.',
+  whenToUse: 'Implement, edit and verify a bounded change.',
   readOnly: false,
 };
 
 export const EXPLORE_AGENT_TYPE: AgentTypeDefinition = {
   name: 'explore',
-  whenToUse: 'Read-only exploration: broad searches across many files, tracing call chains, locating where something is implemented. Never modifies anything.',
+  whenToUse: 'Read-only search and call tracing.',
   readOnly: true,
 };
 
-export const BUILTIN_AGENT_TYPES: readonly AgentTypeDefinition[] = [GENERAL_AGENT_TYPE, EXPLORE_AGENT_TYPE];
+export const REVIEW_AGENT_TYPE: AgentTypeDefinition = {
+  name: 'review',
+  whenToUse: 'Read-only Git review with file and line evidence.',
+  readOnly: true,
+};
+
+export const PLAN_AGENT_TYPE: AgentTypeDefinition = {
+  name: 'plan',
+  whenToUse: 'Read-only planning, dependencies, risks and checks.',
+  readOnly: true,
+};
+
+export const BUILTIN_AGENT_TYPES: readonly AgentTypeDefinition[] = [
+  GENERAL_AGENT_TYPE, EXPLORE_AGENT_TYPE, REVIEW_AGENT_TYPE, PLAN_AGENT_TYPE,
+];
 
 export function findAgentType(name: string): AgentTypeDefinition | undefined {
   const key = name.trim().toLowerCase();
@@ -54,9 +70,14 @@ const EXCLUDED_FOR_ALL_PATTERNS: readonly RegExp[] = [
 ];
 
 const EXPLORE_ALLOWED_TOOLS = new Set([
+  'agent_team',
   'read_file',
   'glob',
   'grep',
+  'code_intelligence',
+  'review_changes',
+  'search_skills',
+  'read_skill',
   'file_info',
   'fs_operation',
   'parse_document',
@@ -92,12 +113,17 @@ export function isToolExcludedForAllAgents(name: string): boolean {
 export function isToolAllowedForAgentType(type: AgentTypeDefinition, name: string): boolean {
   if (isToolExcludedForAllAgents(name)) return false;
   if (!type.readOnly) return true;
-  return EXPLORE_ALLOWED_TOOLS.has(name) || isReadOnlyMcpToolName(name);
+  if (type.name === 'review' || type.name === 'plan') {
+    return EXPLORE_ALLOWED_TOOLS.has(name) && !['web_search', 'fetch_url', 'list_drives', 'env_info'].includes(name);
+  }
+  return EXPLORE_ALLOWED_TOOLS.has(name) || name === MCP_SEARCH_NAME || isReadOnlyMcpToolName(name);
 }
 
 export function filterToolsForAgentType(
   type: AgentTypeDefinition,
   tools: readonly ToolDefinition[],
 ): ToolDefinition[] {
-  return tools.filter(tool => isToolAllowedForAgentType(type, tool.name));
+  const allowed = tools.filter(tool => isToolAllowedForAgentType(type, tool.name));
+  // A read-like name cannot override mutation hints or grant write operations.
+  return type.readOnly ? scopeMcpCatalog(allowed, 'read-only') : allowed;
 }

@@ -18,6 +18,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { analyzeShellSandbox } from './shell-sandbox.js';
 import { buildShellChildEnv } from './shell-host-guard.js';
+import { prepareShellLaunch } from './sandbox/launch.js';
 import { resolveShellExecutable } from './shell-spawn-env.js';
 import { killShellProcessTree } from './shell-process-kill.js';
 
@@ -363,7 +364,7 @@ export class BackgroundTaskManager extends EventEmitter {
     taskId: string;
     error?: string;
   } {
-    const sandbox = analyzeShellSandbox(command, { workDir: this.workDir, includeBlacklist: false });
+    const sandbox = analyzeShellSandbox(command, { workDir: this.workDir });
     if (sandbox.blocked) {
       return { taskId: '', error: sandbox.message ?? '[Sandbox / Blocked]' };
     }
@@ -383,13 +384,21 @@ export class BackgroundTaskManager extends EventEmitter {
     const shell = resolveShellExecutable();
     const shellArgs = isWindows ? ['/c', command] : ['-c', command];
 
-    const child = spawn(shell, shellArgs, {
-      cwd: this.workDir,
-      env: buildShellChildEnv(this.sessionId),
+    let launch: ReturnType<typeof prepareShellLaunch>;
+    try {
+      launch = prepareShellLaunch({file:shell,args:shellArgs,cwd:this.workDir,
+        env:buildShellChildEnv(this.sessionId)},this.workDir);
+    } catch (err) {
+      return {taskId:'',error:'[Sandbox] '+(err as Error).message};
+    }
+    const child = spawn(launch.file, launch.args, {
+      cwd: launch.cwd,
+      env: launch.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: !isWindows,   // POSIX 进程组首，便于 killTree
       windowsHide: true,
     });
+    if (launch.cleanup) child.once('close',launch.cleanup);
 
     const now = Date.now();
     const { stream: logStream, logPath } = this.openLogStream(taskId);
@@ -766,7 +775,8 @@ export class BackgroundTaskManager extends EventEmitter {
       const newLinesPart = s.newLinesSinceLastSummary > 0
         ? `, ${s.newLinesSinceLastSummary} new lines since last check`
         : ', no new output';
-      lines.push(`- ${s.taskId} (${truncatedCmd}, elapsed ${s.elapsed}): ${s.status}${newLinesPart}`);
+      const exit = s.exitCode == null ? '' : ', exit=' + s.exitCode;
+      lines.push(`- ${s.taskId} (${truncatedCmd}, elapsed ${s.elapsed}): ${s.status}${exit}${newLinesPart}`);
       const joined = lines.join('\n');
       if (joined.length > maxChars) {
         // 回退最后一行并加截断提示

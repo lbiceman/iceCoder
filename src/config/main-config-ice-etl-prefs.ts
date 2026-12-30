@@ -2,11 +2,11 @@
  * 从 data/config.json 读写 iceEtlPrefs（执行透明层前端偏好）。
  */
 
-import { promises as fs } from 'node:fs';
 import type { IceCoderConfigFile, IceEtlPrefs } from '../web/types.js';
-import { readMainConfigFile } from './main-config.js';
+import { readMainConfigFile, updateMainConfig } from './main-config.js';
 
 export const DEFAULT_ICE_ETL_PREFS: IceEtlPrefs = {
+  showPet: true,
   showTransparencyPanel: true,
   panelDefaultExpanded: true,
   panelWidth: 320,
@@ -31,6 +31,7 @@ export function sanitizeIceEtlPrefs(raw: unknown): IceEtlPrefs {
   if (!raw || typeof raw !== 'object') return out;
 
   const input = raw as Record<string, unknown>;
+  if (typeof input.showPet === 'boolean') out.showPet = input.showPet;
   if (typeof input.showTransparencyPanel === 'boolean') {
     out.showTransparencyPanel = input.showTransparencyPanel;
   }
@@ -59,6 +60,9 @@ export function validateIceEtlPrefsPatch(patch: Record<string, unknown>): string
     if (!allowedKeys.has(key)) {
       return `iceEtlPrefs 含未知字段：${key}`;
     }
+  }
+  if (patch.showPet !== undefined && typeof patch.showPet !== 'boolean') {
+    return 'showPet 须为 boolean';
   }
   if (patch.showTransparencyPanel !== undefined && typeof patch.showTransparencyPanel !== 'boolean') {
     return 'showTransparencyPanel 须为 boolean';
@@ -94,9 +98,10 @@ export async function writeIceEtlPrefsToMainConfig(
   configPath: string,
   patch: Partial<IceEtlPrefs>,
 ): Promise<IceEtlPrefs> {
-  const config = await readMainConfigFile(configPath);
-  const next = sanitizeIceEtlPrefs({ ...resolveIceEtlPrefs(config), ...patch });
-  config.iceEtlPrefs = next;
-  await fs.writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, 'utf-8');
-  return next;
+  let next: IceEtlPrefs;
+  await updateMainConfig(configPath, config => {
+    next = sanitizeIceEtlPrefs({ ...resolveIceEtlPrefs(config), ...patch });
+    config.iceEtlPrefs = next;
+  });
+  return next!;
 }

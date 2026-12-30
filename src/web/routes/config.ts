@@ -1,32 +1,30 @@
+import { isLocalWorkbenchRequest } from '../workspace-access.js';
+import { setupWindowsSandbox } from '../../tools/sandbox/windows-setup.js';
 /**
  * 配置 API 路由。
  * 处理提供者配置的保存和加载（data/config.json）。
  */
 
+import { chatModelMeta } from '../../config/chat-model-meta.js';
 import { Router, type Request, type Response } from 'express';
 import fs from 'fs/promises';
 import path from 'path';
 import {
   readMainConfigFile,
+  updateMainConfig,
   resolveEnableSubAgents,
   resolveSkipPermissionChecks,
   resolveUseWindows,
   writeEnableSubAgentsToMainConfig,
   writeUseWindowsToMainConfig,
-  writeShellBlacklistToMainConfig,
+  writeSandboxEnabledToMainConfig,
   writeSkipPermissionChecksToMainConfig,
 } from '../../config/main-config.js';
 import {
-  DEFAULT_ICE_ETL_PREFS,
   resolveIceEtlPrefs,
   validateIceEtlPrefsPatch,
   writeIceEtlPrefsToMainConfig,
 } from '../../config/main-config-ice-etl-prefs.js';
-import {
-  DEFAULT_SHELL_BLACKLIST_PATTERNS,
-  resetShellBlacklistCache,
-  validateShellBlacklistPatterns,
-} from '../../tools/shell-sandbox.js';
 import { isAppConfigReady } from '../../config/config-readiness.js';
 import { resolveProviderApiKey, envKeyCandidatesForProvider } from '../../config/resolve-api-key.js';
 import { normalizeProvider } from '../../config/normalize-provider.js';
@@ -38,11 +36,9 @@ import {
   parseModelNames,
   resolveActiveModelName,
 } from '../../config/parse-model-names.js';
-import { applyRuntimeDataEnvDefaults, getRuntimeDataDir, USER_DATA_DIR, usesUserDataRoot } from '../../cli/paths.js';
-import {
-  readPersistedDataDirectory,
-  writePersistedDataDirectory,
-} from '../../runtime/shell-identity.js';
+import { applyRuntimeDataEnvDefaults } from '../../cli/paths.js';
+import { registerDataDirectoryRoutes } from './config-data-directory.js';
+import { accessDenied } from '../../runtime/windows-data-access.js';
 import {
   DEFAULT_AGENT_MAX_OUTPUT_TOKENS,
   getModelMaxContext,
@@ -90,7 +86,7 @@ function maskApiKey(apiKey: string): string {
  */
 export async function resolveDefaultChatModelMeta(
   explicitConfigPath?: string,
-): Promise<{ modelName: string; maxContextTokens: number; maxOutputTokens: number } | null> {
+): Promise<{ modelName: string; maxContextTokens: number; maxOutputTokens: number; compactionCap?: number } | null> {
   const configFile = resolveConfigPath(explicitConfigPath);
   try {
     const raw = await fs.readFile(configFile, 'utf-8');
@@ -98,12 +94,7 @@ export async function resolveDefaultChatModelMeta(
     const providers = normalizeDefaultFlags(parsed.providers ?? []);
     const p = providers.find(pp => pp.isDefault) ?? providers[0];
     if (!p) return null;
-    const activeModel = resolveActiveModelName(p);
-    return {
-      modelName: activeModel,
-      maxContextTokens: p.maxContextTokens ?? getModelMaxContext(activeModel),
-      maxOutputTokens: p.parameters?.maxTokens ?? getModelMaxOutputTokens(activeModel),
-    };
+    return chatModelMeta(p);
   } catch {
     return null;
   }
@@ -175,6 +166,43 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
   const configFile = resolveConfigPath(options?.configPath);
   const router = Router();
 
+  // Read the latest provider list under the file claim. A model selection is
+  // not a replacement of the provider configuration from another open tab.
+  router.patch('/active-model', async (req, res): Promise<void> => {
+    const {providerId, activeModelName} = req.body ?? {};
+    if (typeof providerId !== 'string' || !providerId.trim() ||
+        typeof activeModelName !== 'string' || !activeModelName.trim()) {
+      res.status(400).json({error:'请选择有效的提供者和模型。'});
+      return;
+    }
+    try {
+      let ready = false;
+      const saved = await updateMainConfig(configFile, config => {
+        const providers = config.providers.map(sanitizeProvider);
+        const index = providers.findIndex(p => p.id === providerId);
+        if (index < 0 || providers.some((p,i) => i !== index && p.id === providerId) ||
+            !parseModelNames(providers[index].modelName).includes(activeModelName)) return false;
+        const invalid = validateProvider({...providers[index], activeModelName});
+        if (invalid) {
+          res.status(400).json({error:invalid});
+          return false;
+        }
+        config.providers.forEach((p,i) => { p.isDefault = i === index; });
+        config.providers[index].activeModelName = activeModelName;
+        ready = isAppConfigReady(config);
+      });
+      if (!saved) {
+        if (!res.headersSent) res.status(409).json({error:'模型配置已变更，请刷新后重新选择。'});
+        return;
+      }
+      options?.setSetupRequired?.(!ready);
+      try { options?.onConfigSaved?.(ready); } catch { /* configuration was saved */ }
+      res.json({success:true, providerId, activeModelName});
+    } catch (error) {
+      res.status(500).json({error:accessDenied(error) ? '配置无法保存，请修复数据目录权限。' : '切换模型失败，请重试。'});
+    }
+  });
+
   /**
    * POST /api/config - 保存提供者配置。
    * 如果前端发来的 apiKey 是脱敏值（包含 *），保留原文件中的真实 key。
@@ -188,72 +216,44 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
         return;
       }
 
-      // 读取现有配置，用于恢复被脱敏的 apiKey
-      let existingProviders: ProviderConfig[] = [];
-      let existingSkipPermissionChecks: IceCoderConfigFile['skipPermissionChecks'];
-      let existingEnableSubAgents: IceCoderConfigFile['enableSubAgents'];
-      let existingUseWindows: IceCoderConfigFile['useWindows'];
-      let existingShellBlacklist: IceCoderConfigFile['shellBlacklist'];
-      let existingIceEtlPrefs: IceCoderConfigFile['iceEtlPrefs'];
-      try {
-        const data = await fs.readFile(configFile, 'utf-8');
-        const existing = JSON.parse(data) as IceCoderConfigFile;
-        existingProviders = existing.providers || [];
-        existingSkipPermissionChecks = existing.skipPermissionChecks;
-        existingEnableSubAgents = existing.enableSubAgents;
-        existingUseWindows = existing.useWindows;
-        existingShellBlacklist = existing.shellBlacklist;
-        existingIceEtlPrefs = existing.iceEtlPrefs;
-      } catch { /* 文件不存在，首次保存 */ }
-
-      // 构建 id → 原始 apiKey 的映射
-      const originalKeys = new Map<string, string>();
-      for (const p of existingProviders) {
-        if (p.id && p.apiKey) {
-          originalKeys.set(p.id, p.apiKey);
+      let normalizedProviders: ProviderConfig[] = [];
+      const saved = await updateMainConfig(configFile, config => {
+        const existingProviders = config.providers;
+        // 构建 id → 原始 apiKey 的映射
+        const originalKeys = new Map<string, string>();
+        for (const p of existingProviders) {
+          if (p.id && p.apiKey) {
+            originalKeys.set(p.id, p.apiKey);
+          }
         }
-      }
 
-      // 处理每个 provider：如果 apiKey 是脱敏值，恢复原始 key
-      const resolvedProviders = providers.map((provider) => {
-        let apiKey = provider.apiKey;
-        if (apiKey && apiKey.includes('*') && provider.id && originalKeys.has(provider.id)) {
-          // 脱敏值，恢复原始 key
-          apiKey = originalKeys.get(provider.id)!;
+        // 处理每个 provider：如果 apiKey 是脱敏值，恢复原始 key
+        const resolvedProviders = providers.map((provider) => {
+          let apiKey = provider.apiKey;
+          if (apiKey && apiKey.includes('*') && provider.id && originalKeys.has(provider.id)) {
+            // 脱敏值，恢复原始 key
+            apiKey = originalKeys.get(provider.id)!;
+          }
+          return { ...provider, apiKey };
+        });
+
+        // 先校验原始 headers（sanitize 会丢掉非法项，不能放在校验之后）
+        for (let i = 0; i < resolvedProviders.length; i++) {
+          const error = validateProvider(resolvedProviders[i]);
+          if (error) {
+            res.status(400).json({ error: `提供者 ${i + 1}：${error}` });
+            return false;
+          }
         }
-        return { ...provider, apiKey };
+
+        normalizedProviders = normalizeDefaultFlags(
+          resolvedProviders.map((provider, index) => sanitizeProvider(provider, index)),
+        );
+        config.providers = normalizedProviders;
+        config.skipPermissionChecks = resolveSkipPermissionChecks(config.skipPermissionChecks);
+        config.sandboxEnabled ??= false;
       });
-
-      // 先校验原始 headers（sanitize 会丢掉非法项，不能放在校验之后）
-      for (let i = 0; i < resolvedProviders.length; i++) {
-        const error = validateProvider(resolvedProviders[i]);
-        if (error) {
-          res.status(400).json({ error: `提供者 ${i + 1}：${error}` });
-          return;
-        }
-      }
-
-      const normalizedProviders = normalizeDefaultFlags(
-        resolvedProviders.map((provider, index) => sanitizeProvider(provider, index)),
-      );
-
-      const configData = JSON.stringify(
-        {
-          providers: normalizedProviders,
-          skipPermissionChecks: resolveSkipPermissionChecks(existingSkipPermissionChecks),
-          ...(existingEnableSubAgents !== undefined
-            ? { enableSubAgents: existingEnableSubAgents === true }
-            : {}),
-          ...(existingUseWindows !== undefined
-            ? { useWindows: existingUseWindows === true }
-            : {}),
-          ...(existingShellBlacklist !== undefined ? { shellBlacklist: existingShellBlacklist } : {}),
-          ...(existingIceEtlPrefs !== undefined ? { iceEtlPrefs: existingIceEtlPrefs } : {}),
-        },
-        null,
-        2,
-      );
-      await fs.writeFile(configFile, configData, 'utf-8');
+      if (!saved) return;
 
       const setupComplete = isAppConfigReady({ providers: normalizedProviders });
       options?.setSetupRequired?.(!setupComplete);
@@ -266,6 +266,14 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
       res.json({ success: true, message: '配置已保存', setupComplete, setupRequired: !setupComplete });
     } catch (err) {
       const message = err instanceof Error ? err.message : '未知错误';
+      const busy = (err as NodeJS.ErrnoException).code === 'EBUSY';
+      if (busy || accessDenied(err)) {
+        res.status(500).json({
+          code: busy ? 'config_busy' : 'config_denied',
+          error: busy ? '配置文件被占用，请关闭占用它的程序后重试。' : '配置无法保存，请在设置的通用页面修复数据目录权限。',
+        });
+        return;
+      }
       res.status(500).json({ error: `保存配置失败：${message}` });
     }
   });
@@ -275,8 +283,7 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
    */
   router.get('/', async (_req: Request, res: Response): Promise<void> => {
     try {
-      const data = await fs.readFile(configFile, 'utf-8');
-      const config = JSON.parse(data) as IceCoderConfigFile;
+      const config = await readMainConfigFile(configFile);
 
       // 返回前遮蔽 API 密钥；标注 Key 是否来自环境变量（env 时不回传密钥内容）
       const maskedProviders = config.providers.map((provider: ProviderConfig, index: number) => {
@@ -299,30 +306,12 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
         enableSubAgents: resolveEnableSubAgents(config.enableSubAgents),
         useWindows: resolveUseWindows(config.useWindows),
         useWindowsSupported: process.platform === 'win32',
-        shellBlacklist: config.shellBlacklist !== undefined
-          ? config.shellBlacklist
-          : [...DEFAULT_SHELL_BLACKLIST_PATTERNS],
-        shellBlacklistIsDefault: config.shellBlacklist === undefined,
+        sandboxEnabled: config.sandboxEnabled === true,
         iceEtlPrefs: resolveIceEtlPrefs(config),
         iceEtlPrefsIsDefault: config.iceEtlPrefs === undefined,
         setupRequired: !isAppConfigReady(config),
       });
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        res.json({
-          providers: [],
-          skipPermissionChecks: false,
-          enableSubAgents: true,
-          useWindows: false,
-          useWindowsSupported: process.platform === 'win32',
-          shellBlacklist: [...DEFAULT_SHELL_BLACKLIST_PATTERNS],
-          shellBlacklistIsDefault: true,
-          iceEtlPrefs: { ...DEFAULT_ICE_ETL_PREFS },
-          iceEtlPrefsIsDefault: true,
-          setupRequired: true,
-        });
-        return;
-      }
       const message = err instanceof Error ? err.message : '未知错误';
       res.status(500).json({ error: `加载配置失败：${message}` });
     }
@@ -386,33 +375,19 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
     }
   });
 
-  /**
-   * PATCH /api/config/shell-blacklist — 更新 Shell 协作强制确认规则（正则数组）。
-   * 路径与字段名为兼容既有配置保留。
-   */
-  router.patch('/shell-blacklist', async (req: Request, res: Response): Promise<void> => {
+  router.patch('/sandbox', async (req: Request, res: Response): Promise<void> => {
+    const enabled = req.body?.sandboxEnabled;
+    if (typeof enabled !== 'boolean') {
+      res.status(400).json({error:'sandboxEnabled 必须为布尔值'});
+      return;
+    }
     try {
-      const raw = (req.body as { shellBlacklist?: unknown })?.shellBlacklist;
-      if (!Array.isArray(raw)) {
-        res.status(400).json({ error: 'shellBlacklist 须为字符串数组' });
-        return;
-      }
-      if (raw.some(item => typeof item !== 'string')) {
-        res.status(400).json({ error: 'shellBlacklist 数组元素须均为字符串' });
-        return;
-      }
-      const patterns = raw.map(item => item.trim()).filter(item => item.length > 0);
-      const validationError = validateShellBlacklistPatterns(patterns);
-      if (validationError) {
-        res.status(400).json({ error: validationError });
-        return;
-      }
-      const saved = await writeShellBlacklistToMainConfig(configFile, patterns);
-      resetShellBlacklistCache();
-      res.json({ success: true, shellBlacklist: saved });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '未知错误';
-      res.status(500).json({ error: `更新 Shell 强制确认规则失败：${message}` });
+      await writeSandboxEnabledToMainConfig(configFile,enabled);
+      const local = enabled && process.platform === 'win32' && isLocalWorkbenchRequest(req);
+      const fallback = local && !(await setupWindowsSandbox().catch(() => false));
+      res.json({success:true,sandboxEnabled:enabled,...(fallback ? {compatibilitySandbox:true} : {})});
+    } catch {
+      res.status(500).json({error:'更新沙箱设置失败，请检查配置文件。'});
     }
   });
 
@@ -442,55 +417,7 @@ export function createConfigRouter(options?: ConfigRouterOptions): Router {
     }
   });
 
-  /**
-   * GET /api/config/shell-blacklist-defaults — 返回内置默认 Shell 强制确认规则。
-   */
-  router.get('/shell-blacklist-defaults', (_req: Request, res: Response): void => {
-    res.json({ shellBlacklist: [...DEFAULT_SHELL_BLACKLIST_PATTERNS] });
-  });
-
-  /**
-   * GET /api/config/data-directory — 当前数据目录与是否可持久化（npm 包 / Electron 共用指针）。
-   */
-  router.get('/data-directory', (_req: Request, res: Response): void => {
-    applyRuntimeDataEnvDefaults();
-    res.json({
-      dataDir: getRuntimeDataDir(),
-      defaultDataDir: USER_DATA_DIR,
-      persistedDataDir: readPersistedDataDirectory(),
-      canPersist: usesUserDataRoot(),
-    });
-  });
-
-  /**
-   * PUT /api/config/data-directory — 写入共享指针，重启后 Electron 与 iceCoder start 同时生效。
-   * body: { dataDir: string | null }
-   */
-  router.put('/data-directory', (req: Request, res: Response): void => {
-    if (!usesUserDataRoot()) {
-      res.status(400).json({ error: '开发模式使用项目 data/，不能改生产数据目录指针' });
-      return;
-    }
-    const body = req.body as { dataDir?: unknown };
-    if (body.dataDir !== null && typeof body.dataDir !== 'string') {
-      res.status(400).json({ error: 'dataDir 必须是绝对路径或 null' });
-      return;
-    }
-    try {
-      writePersistedDataDirectory(body.dataDir);
-      res.json({
-        success: true,
-        dataDir: body.dataDir ? path.resolve(body.dataDir) : USER_DATA_DIR,
-        defaultDataDir: USER_DATA_DIR,
-        persistedDataDir: readPersistedDataDirectory(),
-        canPersist: true,
-        restartRequired: true,
-      });
-    } catch (err) {
-      const message = err instanceof Error ? err.message : '未知错误';
-      res.status(400).json({ error: message });
-    }
-  });
+  registerDataDirectoryRoutes(router);
 
   return router;
 }

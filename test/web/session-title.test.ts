@@ -36,6 +36,8 @@ describe('session-title', () => {
     expect(title.endsWith('…')).toBe(true);
     expect(title.startsWith('使用git diff')).toBe(true);
     expect(deriveSessionTitleFromPrompt('短标题')).toBe('短标题');
+    expect(deriveSessionTitleFromPrompt('检查输出\n\n【引用内容】\n终端输出\n> private')).toBe('检查输出');
+    expect(deriveSessionTitleFromPrompt('Check\n\n[References]\nfile.ts\n> code')).toBe('Check');
   });
 
   it('New chat 也是占位标题', async () => {

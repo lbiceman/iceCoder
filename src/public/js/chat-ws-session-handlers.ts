@@ -1,4 +1,3 @@
-// @ts-nocheck
 /**
  * ChatPage 的 WS 会话事件处理（从 chat-page.js 拆分，2026-08-11）。
  * 职责：connected / session_cleared / session_updated / sync / user_message_appended / workspace_updated。
@@ -66,6 +65,7 @@ export const ChatWsSessionHandlers = (() => {
       const serverSid = data && (data.activeSessionId || data.sessionId);
       if (data && serverSid === clientSid) {
         ctx.restoreFromRunningTurn(data.runningTurn || null);
+        if (!data.runningTurn?.isProcessing) window.ChatPetBridge?.applyHarnessState?.(data.harnessState);
       } else if (data && data.runningTurn && data.runningTurn.isProcessing) {
         ctx.restoreFromRunningTurn(null);
       }

@@ -1,4 +1,3 @@
-// @ts-nocheck
 import { t } from './i18n.ts';
 /**
  * 任务页（#/tasks、移动端 mTasks）：页头页签 + 定时任务面板（ScheduledTasksPage）。
