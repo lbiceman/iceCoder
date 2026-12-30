@@ -216,9 +216,10 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
     const stages = intent.positive.split(/(?:然后|接着|之后再|并且|再帮我|\b(?:and )?then\b|[；;\n])/i)
       .map(s => s.trim()).filter(Boolean);
     if (stages.length > 1) {
-      for (const stage of stages.slice(0,Math.min(limit,3))) {
+      for (const stage of stages.slice(0,6)) {
         const best = index.search(stage,1,keep)[0];
         if (best && eligible(best)) selected.add(best);
+        if (selected.size >= Math.min(limit,3)) break;
       }
     }
     if (selected.size < limit) for (const entry of index.search(intent,limit - selected.size,eligible)) selected.add(entry);
@@ -275,6 +276,12 @@ export async function discoverSkills(workspace: string, globalDir = process.env.
         }
         if (!stillMatches(id, entry, info)) {
           return { success:false, output:'', error:'Skill alias changed. Use the exact ID or refresh skills.' };
+        }
+        // An instruction or policy change invalidates the link from an
+        // already-open guide to its references, even on the first page.
+        if (args.resource !== undefined && pages.has(entry.id) &&
+            pages.get(entry.id) !== revisionOf(raw,skillBody(raw))) {
+          return {success:false,output:'',error:'Skill changed. Re-read the guide before its resources.'};
         }
         const body = args.resource===undefined ? skillBody(raw)
           : await entry.resource(args.resource).catch(()=>'');

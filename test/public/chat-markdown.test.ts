@@ -105,6 +105,30 @@ describe('助手气泡轻量 Markdown', () => {
     expect(html).not.toContain('docs。</a>');
   });
 
+  it('识别中文标点间的域名、端口、嵌套链接并保留参数和成对括号', () => {
+    const html = renderChatMarkdown([
+      '参考素材XXX.xxx.com，另见 https://example.com/a(b)?x=1&y=2#z。下一句',
+      '**[文档](https://example.org/a_(b))**、[站点](docs.example.cn/guide)',
+      '本机 localhost:5173/work。或 `https://example.net`',
+    ].join('\n'));
+    expect(html).toContain('href="https://XXX.xxx.com"');
+    expect(html).toContain('href="https://example.com/a(b)?x=1&amp;y=2#z"');
+    expect(html).toContain('</a>。下一句');
+    expect(html).toContain('<strong><a href="https://example.org/a_(b)"');
+    expect(html).toContain('href="https://docs.example.cn/guide"');
+    expect(html).toContain('href="http://localhost:5173/work"');
+    expect(html).toContain('<code><a href="https://example.net"');
+    expect(html.match(/<a /g)).toHaveLength(6);
+  });
+
+  it('普通代码、邮箱和含账号密码的 URL 不应成为网页链接', () => {
+    const html = renderChatMarkdown('README.md a.test.ts foo.cc x@y.example.org ftp://example.org https://u:p@host.com src/index.ts:35');
+    expect(html).not.toContain('<a ');
+    expect(html).toContain('class="msg-source-link"');
+    expect(renderChatMarkdown('[邮件](mailto:user@example.org)')).toContain('href="mailto:user@example.org"');
+    expect(renderChatMarkdown('`curl https://example.org`')).not.toContain('<a ');
+  });
+
   it('代码块里的删除线和网址保持原文', () => {
     const html = renderChatMarkdown('```txt\n~~nope~~ https://example.com\n```');
     expect(html).toContain('~~nope~~ https://example.com');

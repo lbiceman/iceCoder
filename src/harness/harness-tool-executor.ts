@@ -223,6 +223,8 @@ export interface ExecuteToolCallsStreamingArgs {
 }
 
 export interface ToolExecutionStats {
+  /** Transient execution facts. Never infer structured results from a clipped message. */
+  resultsById?: ReadonlyMap<string, import('../tools/types.js').ToolResult>;
   commandResults: Map<string, NonNullable<ReturnType<typeof classifyRunCommandResult>>>;
   /** 真实执行失败（用于熔断 / 重复失败统计） */
   failedCount: number;
@@ -519,7 +521,8 @@ export async function executeToolCallsStreaming(
     // Shell 命令工具（shell_exec 等）未命中 mandatory 时不进入普通 permission。
     // skipPermissionChecks 跳过 confirm，包括 Shell 协作里的文件工具确认。显式 deny 仍生效。
     const runPermissionChecks = !isShellCommandTool;
-    const runConfirmChecks = !deps.skipPermissionChecks;
+    const capture = tc.name === 'browser' && tc.arguments.action === 'screenshot';
+    const runConfirmChecks = capture || !deps.skipPermissionChecks;
     if (runPermissionChecks) {
       const permission = resolveToolPermission(tc, deps.permissionRules);
       if (permission.permission === 'deny') {
@@ -542,6 +545,8 @@ export async function executeToolCallsStreaming(
         continue;
       }
 
+      // Sending pixels to a vision provider always needs an interactive decision.
+      if (capture) permission.permission = 'confirm';
       if (runConfirmChecks && permission.permission === 'confirm' && !deps.onConfirm) {
         emitHarnessPolicyBlock({
           deps,
@@ -1003,6 +1008,7 @@ export async function executeToolCallsStreaming(
   return {
     failedCount,
     totalCount: results.length + directTotalCount,
+    resultsById: new Map(results.map(({ toolCall, result }) => [toolCall.id, result])),
     failedSignatures,
     policyBlockedSignatures,
     workspaceMutatedRunCommandIds: [...workspaceMutatedRunCommandIds],

@@ -56,10 +56,12 @@ it('keeps topical workspace facts out of unrelated turns and preserves relevant 
 it('requires independent durable statements and a matched auto-written topic for revisions',()=>{
   for(const id of ['one','two']){
     expect(independentObservation('root',id,'我用什么命令查看版本？')).toBe(false);
+    expect(independentObservation('root',id,'我用这种格式可以吗')).toBe(false);
+    expect(independentObservation('root',id,'我们用这种工具好不好')).toBe(false);
     expect(independentObservation('root',id,'我用 Mercurial 管理版本。')).toBe(id === 'two');
   }
   const auto={name:'开发环境',description:'开发环境用 Linux',type:'user',source:'llm_extract',level:'preference'} as MemoryHeader;
-  const rows=[auto,{...auto,source:'user'}];
+  const rows=[auto,{...auto,source:'user'},{...auto,expiresAtMs:Date.now()-1}];
   expect(revisionTargets('我现在喜欢用 BSD 做开发环境',rows)).toEqual([auto]);
   expect(revisionTargets('我现在喜欢用这种排版',rows)).toEqual([]);
   expect(revisionTargets('我喜欢用 BSD 做开发环境，不要保存到记忆',rows)).toEqual([]);

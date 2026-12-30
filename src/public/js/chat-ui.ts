@@ -879,7 +879,7 @@ export const ChatUI = (() => {
     if (detail) {
       const detailEl = document.createElement('span');
       detailEl.className = 'tool-detail';
-      detailEl.textContent = detail;
+      setMessageText(detailEl, detail);
       el.appendChild(detailEl);
     }
     return el;
@@ -1252,7 +1252,7 @@ export const ChatUI = (() => {
     panel.className = 'tool-io-panel';
     const pre = document.createElement('pre');
     pre.className = 'tool-io-pre';
-    pre.textContent = text;
+    setMessageText(pre, text);
     panel.appendChild(pre);
     return panel;
   }
@@ -2172,6 +2172,13 @@ export const ChatUI = (() => {
     el.innerHTML = html;
   }
 
+  function setMessageText(content, value) {
+    const raw = String(value || '');
+    const linked = window.ChatMarkdown?.textLinks?.(raw);
+    if (linked) content.innerHTML = linked;
+    else content.textContent = raw;
+  }
+
   function createMessageEl(msg, stripStatusTagFn, msgIndex) {
     let displayMsg = msg;
     if (
@@ -2259,7 +2266,7 @@ export const ChatUI = (() => {
     content.className = 'msg-content';
     if (displayMsg.role === 'system') {
       content.className = 'msg-content msg-system-content';
-      content.textContent = displayMsg.content || '';
+      setMessageText(content, displayMsg.content);
       el.appendChild(content);
     } else if (displayMsg.role === 'agent' || displayMsg.role === 'assistant') {
       const raw = typeof displayMsg.content === 'string' ? displayMsg.content : '';
@@ -2269,7 +2276,7 @@ export const ChatUI = (() => {
       setReplyContent(content, text);
       el.appendChild(content);
     } else if (displayMsg.content) {
-      content.textContent = displayMsg.content;
+      setMessageText(content, displayMsg.content);
       el.appendChild(content);
     }
 
@@ -2606,7 +2613,7 @@ export const ChatUI = (() => {
     if (!contentDiv) return;
     const text = msg.role === 'agent' ? stripStatusTagFn(content) : content;
     if (msg.role === 'agent' || msg.role === 'assistant') setReplyContent(contentDiv, text);
-    else contentDiv.textContent = text;
+    else setMessageText(contentDiv, text);
     notifyTailLayoutChange();
     followBottomAfterContentPatch();
   }

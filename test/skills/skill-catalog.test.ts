@@ -171,6 +171,9 @@ describe('scoped skill catalog', () => {
     expect((await read.handler({id:'ship',resource:'../notes.md'})).success).toBe(false);
     await put(path.join(folder,'SKILL.md'),'---\nversion: 9\n---\nPROJECT');
     expect((await read.handler({id:'ship',revision:page.revision})).success).toBe(false);
+    expect((await read.handler({id:'ship',resource:'references/guide.md'})).success).toBe(false);
+    expect((await read.handler({id:'ship'})).success).toBe(true);
+    expect((await read.handler({id:'ship',resource:'references/guide.md'})).success).toBe(true);
   });
   it('supports translated discovery, manual-only skills and revision-checked paging',async()=>{
     const file = path.join(root,'.opencode/skills/verify/SKILL.md');

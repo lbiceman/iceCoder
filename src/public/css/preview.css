@@ -238,7 +238,59 @@ body[data-page]:not([data-page="chat"], [data-page="work"], [data-page="workChat
   background: var(--accent);
 }
 .preview-page iframe { flex: 1; min-height: 0; width: 100%; margin: 0 auto; border: 0; background: white; color-scheme: normal; }
-.preview-page.is-compact iframe { max-width: 390px; box-shadow: var(--shadow-md); }
+.preview-native { flex: 1; min-height: 0; width: 100%; margin: 0 auto; }
+.preview-page.is-compact :is(iframe, .preview-native) { max-width: 390px; box-shadow: var(--shadow-md); }
+/* Native web contents sit above the DOM. Yield to modal UI and tab pickers. */
+body:has(dialog[open], .modal-overlay.visible, .workspace-quick, .workspace-tab-menu:not([hidden])) .preview-native,
+body:has(.caption-popup:not([hidden])) .is-full .preview-native {
+  display: none;
+}
+.preview-bar .preview-icon.has-errors { color: var(--danger); }
+.preview-console {
+  height: min(32%, 220px);
+  min-height: 70px;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface-page);
+  border-top: 1px solid var(--border-color);
+}
+.preview-console-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 4px 10px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+.preview-console-head button:hover { color: var(--accent); }
+.preview-log {
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 4px 10px;
+  font: 12px/1.6 var(--font-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+.preview-log a { color: inherit; text-decoration: underline; }
+.preview-log-error { color: var(--danger); }
+.preview-log-warn { color: var(--warning, #b47d13); }
+.preview-log-debug, .preview-log span { color: var(--text-secondary); }
+@container (max-width: 470px) {
+  .workspace-dock .preview-bar:has(> .preview-icon:first-child:not([hidden])) { flex-wrap: wrap; }
+  .preview-bar:has(> .preview-icon:first-child:not([hidden])) .preview-address {
+    flex-basis: 100%;
+    order: -1;
+  }
+  .preview-bar .workspace-inline-tabs { margin-left: auto; }
+}
+.preview-hint {
+  padding: 6px 12px;
+  color: var(--text-secondary);
+  background: var(--surface-page);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+}
 .preview-empty {
   display: grid;
   gap: 10px;

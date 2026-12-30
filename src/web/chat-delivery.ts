@@ -27,10 +27,20 @@ export class DeliveryReceipts {
     }
   }
 
+  private async resolve(key:string, entry:Receipt): Promise<DeliveryState> {
+    const state = await entry.result;
+    // A competing process may have finished flushing after our exclusive open
+    // failed. Recheck the original claim only. Never dispatch a second time.
+    if (state !== 'uncertain' || !this.store) return state;
+    const confirmed = await this.store.lookup(key,deliveryServerId,entry.fingerprint);
+    if (confirmed === 'accepted') entry.result = Promise.resolve(confirmed);
+    return confirmed;
+  }
+
   async lookup(session: string, id: string, boot: string): Promise<DeliveryState> {
     const key = JSON.stringify([session, id]);
     const live = this.cache.get(key);
-    if (boot === deliveryServerId && live && live.until > Date.now()) return live.result;
+    if (boot === deliveryServerId && live && live.until > Date.now()) return this.resolve(key,live);
     return this.store?.lookup(key, boot) ?? 'uncertain';
   }
 
@@ -40,7 +50,7 @@ export class DeliveryReceipts {
     const fingerprint = createHash('sha256').update(data).digest('hex');
     const known = this.cache.get(key);
     if (known && known.until > now) {
-      return known.fingerprint === fingerprint ? known.result : Promise.resolve('rejected');
+      return known.fingerprint === fingerprint ? this.resolve(key,known) : Promise.resolve('rejected');
     }
     if (this.cache.size >= 8192) {
       for (const [k, v] of this.cache) if (v.until <= now) this.cache.delete(k);

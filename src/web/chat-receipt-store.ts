@@ -2,10 +2,13 @@ import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { RECEIPT_WINDOW_MS, type DeliveryState } from '../contracts/chat-delivery.js';
-import { processExited } from '../core/process-claims.js';
+import { processExited, withStoreClaim } from '../core/process-claims.js';
 
-// A claim is exclusive across processes. The second line is written only after
-// routing succeeds. A torn write, corrupt record or crash is never a receipt.
+// Bind the complete commit to the delivery key. Detect torn writes and
+// accidentally swapped files without retaining session IDs or message bodies.
+function checksum(key:string, header:string, commit:string) {
+  return createHash('sha256').update(JSON.stringify([key,header,commit])).digest('hex');
+}
 export class ChatReceiptStore {
   private readonly dir: string;
   private sweepAt = 0;
@@ -25,8 +28,12 @@ export class ChatReceiptStore {
       const record = JSON.parse(header);
       if (!record.boot || !record.fingerprint || typeof record.fingerprint !== 'string') return 'uncertain';
       if (record.boot !== boot || (fingerprint && fingerprint !== record.fingerprint)) return 'rejected';
+      // Receipts from the previous format remain valid for their original window.
+      if (record.version === 2) {
+        if (extra.length !== 1 || extra[0] !== checksum(key,header,commit)) return 'uncertain';
+      } else if (record.version != null || extra.length) return 'uncertain';
       const until = Number(commit);
-      if (extra.length || String(until) !== commit || !Number.isSafeInteger(until) || until <= Date.now()
+      if (String(until) !== commit || !Number.isSafeInteger(until) || until <= Date.now()
         || until > Date.now() + RECEIPT_WINDOW_MS) return 'uncertain';
       return 'accepted';
     } catch {
@@ -38,7 +45,8 @@ export class ChatReceiptStore {
     await fs.mkdir(this.dir, { recursive: true, mode: 0o700 });
     if (Date.now() >= this.sweepAt) {
       this.sweepAt = Date.now() + 5 * 60_000;
-      void this.sweep().catch(() => {});
+      // A second sweeper must not unlink a new claim replacing an expired one.
+      void withStoreClaim(path.join(this.dir,'.sweep'), () => this.sweep(), {timeoutMs:0}).catch(() => {});
     }
     let file;
     try {
@@ -48,7 +56,8 @@ export class ChatReceiptStore {
       throw err;
     }
     try {
-      await file.writeFile(JSON.stringify({ boot: this.boot, fingerprint, pid: process.pid }) + '\n');
+      const header = JSON.stringify({version:2, boot:this.boot, fingerprint, pid:process.pid});
+      await file.writeFile(header + '\n');
       await file.sync();
       try {
         await dispatch();
@@ -57,7 +66,8 @@ export class ChatReceiptStore {
         await file.writeFile('failed').catch(() => {});
         throw err;
       }
-      await file.writeFile(String(Date.now() + RECEIPT_WINDOW_MS));
+      const commit = String(Date.now() + RECEIPT_WINDOW_MS);
+      await file.writeFile(commit + '\n' + checksum(key,header,commit));
       await file.sync();
       return 'accepted';
     } finally {

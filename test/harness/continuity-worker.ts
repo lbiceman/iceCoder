@@ -64,11 +64,11 @@ if (phase === 'during-read') {
   throw Error('Expected an interrupted read');
 }
 registry.register({
-  definition: { name: 'write_file', description: 'Write a receipt', parameters: { type: 'object', properties: {} } },
+  definition: { name: phase === 'command' ? 'run_command' : 'write_file', description: 'Write a receipt', parameters: { type: 'object', properties: {} } },
   handler: async () => {
     if (phase === 'before') process.exit(70);
     await fs.appendFile(path.join(root, target), 'effect\n');
-    if (phase === 'after' || phase === 'source') process.exit(71);
+    if (phase === 'after' || phase === 'source' || phase === 'command') process.exit(71);
     return { success: true, output: 'unique-receipt-751' };
   },
 });
@@ -84,7 +84,9 @@ await harness.run('Create ' + target + ' in this project and provide the receipt
   return {
     content: '', finishReason: 'tool_calls',
     usage: { inputTokens: 16, outputTokens: 10, totalTokens: 26, provider: 'local' },
-    toolCalls: [{ id: 'once', name: 'write_file', arguments: { path: target, content: 'effect' } }],
+    toolCalls: phase === 'command'
+      ? [{ id: 'launch', name: 'run_command', arguments: { command: 'queue private-job-tag' } }]
+      : [{ id: 'once', name: 'write_file', arguments: { path: target, content: 'effect' } }],
   };
 });
 throw new Error('Expected a forced exit');

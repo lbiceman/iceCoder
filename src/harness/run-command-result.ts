@@ -31,6 +31,13 @@ const ISOLATED_BARE_RUNNERS = new Set([
   'php', 'composer', 'ruby', 'java', 'rake', 'bundle',
 ]);
 
+/** A response for another process is not a receipt for this request. */
+export function mismatchedRunCommandId(args: Record<string, unknown>, parsed: Record<string, unknown> | null) {
+  const requested = args.task_id ?? args.taskId;
+  const reported = parsed?.taskId ?? parsed?.task_id;
+  return typeof requested === 'string' && reported != null && requested.trim() !== String(reported).trim();
+}
+
 export function classifyRunCommandResult(
   args: Record<string, unknown> | undefined | null,
   rawOutput: string,
@@ -48,7 +55,7 @@ export function classifyRunCommandResult(
 
   if (action === 'check' || action === 'list' || action === 'stop') {
     const parsed = safeParseJson(rawOutput);
-    if (!parsed) return null;
+    if (!parsed || mismatchedRunCommandId(normalizedArgs, parsed)) return null;
     const label = typeof parsed.label === 'string' ? parsed.label : '';
     const responseCommand = typeof parsed.command === 'string' && parsed.command.trim()
       ? parsed.command.trim()
@@ -57,6 +64,7 @@ export function classifyRunCommandResult(
     const exitCode = typeof parsed.exitCode === 'number' ? parsed.exitCode : undefined;
     if (!responseCommand) return null;
     if (status === 'completed') {
+      if (!toolSuccess) return { kind:'background_failed', command:responseCommand, exitCode, statusLabel:'check_failed' };
       return exitCode !== undefined && exitCode !== 0
         ? {
             kind: 'background_failed',

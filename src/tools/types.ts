@@ -11,6 +11,8 @@ export type ToolRisk = 'low' | 'high';
 
 export interface ToolReceipt {
   operationId?: string;
+  /** Verified predecessor of a resumed worker in this workspace. */
+  resumedFrom?: string;
   target?: string;
   exitCode?: number;
   version?: string;
@@ -26,6 +28,8 @@ export interface ToolResult {
   error?: string;
   /** 通用收尾协议字段；旧工具可省略，由 Harness 归一化。 */
   status?: ToolResultStatus;
+  /** Transport failed after a request may have reached its destination. */
+  uncertain?: boolean;
   effect?: ToolEffect;
   risk?: ToolRisk;
   receipt?: ToolReceipt;

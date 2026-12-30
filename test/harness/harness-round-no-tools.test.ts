@@ -69,6 +69,26 @@ function makeLogger() {
 }
 
 describe('handleNoToolCalls resume fixes', () => {
+  it('does not report a named edit as complete on a short answer after reads alone', async () => {
+    const goal = 'Check the deployment. Only edit workers.ini. Reply with the count.';
+    const read = { id:'r', name:'read_file', arguments:{path:'workers.ini'} };
+    const state = makeState([
+      {role:'user',content:goal}, {role:'assistant',content:'',toolCalls:[read]},
+      {role:'tool',toolCallId:read.id,content:'enabled=4'},
+    ],goal);
+    state.taskState.recordToolResult(read,{success:true,output:'enabled=4'});
+    const deps = makeDeps(new StopHookManager());
+    const run = () => handleNoToolCalls(deps, {
+      state, response:{content:'4',finishReason:'stop'}, userMessage:goal,
+      currentTools:state.tools, tokenUsage:{input:1,output:1}, logger:makeLogger(),
+    });
+    expect((await run()).action).toBe('continue');
+    expect(state.messages.at(-1)?.content).toContain('workers.ini');
+    const stopped = await run();
+    expect(stopped.action).toBe('return');
+    if (stopped.action === 'return') expect(stopped.result.completionStatus).toBe('completed_unverified');
+  });
+
   it('allows a direct answer when no explicit pending work requires tools', async () => {
     const messages: UnifiedMessage[] = [
       { role: 'user', content: '之前的问题' },
@@ -511,7 +531,21 @@ describe('handleNoToolCalls — 收尾单元测试提示', () => {
     }
   });
 
-  it('文件交付未产出：先自检一次，模型再次停手即按它的决定收尾', async () => {
+  it('without file tools an unfulfilled output stays unverified in the transcript', async () => {
+    const userMessage = '生成文档保存到文件';
+    const state = makeState([{role:'user', content:userMessage}], userMessage);
+    const result = await handleNoToolCalls(makeDeps(new StopHookManager()), {
+      state, userMessage, response:{content:'已完成',finishReason:'stop'}, currentTools:[],
+      tokenUsage:{input:1,output:1},logger:makeLogger(),
+    });
+    expect(result.action).toBe('return');
+    if (result.action === 'return') {
+      expect(result.result.completionStatus).toBe('completed_unverified');
+      expect(result.result.messages.at(-1)?.content).toContain('无法确认文件已保存');
+    }
+  });
+
+  it('文件交付未产出：一次自检后保留解释，不将未保存的交付标成已验收', async () => {
     const messages: UnifiedMessage[] = [
       { role: 'user', content: '整理成 md 文档放到桌面' },
       { role: 'assistant', content: '', toolCalls: [{ id: 'r1', name: 'read_file', arguments: { path: 'a.md' } }] },
@@ -539,7 +573,8 @@ describe('handleNoToolCalls — 收尾单元测试提示', () => {
     expect(second.action).toBe('return');
     if (second.action === 'return') {
       expect(second.result.loopState.stopReason).toBe('model_done');
-      expect(second.result.completionStatus).toBe('completed');
+      expect(second.result.completionStatus).toBe('completed_unverified');
+      expect(second.result.content).toContain('无法确认文件已保存');
       expect(second.result.content).toContain('没有写权限');
     }
     expect(messages.filter(message =>

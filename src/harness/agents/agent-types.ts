@@ -7,6 +7,7 @@
  */
 
 import type { ToolDefinition } from '../../llm/types.js';
+import { MCP_SEARCH_NAME, scopeMcpCatalog } from '../../mcp/tool-discovery.js';
 
 export type BuiltinAgentTypeName = 'general' | 'explore' | 'review' | 'plan';
 
@@ -20,25 +21,25 @@ export interface AgentTypeDefinition {
 
 export const GENERAL_AGENT_TYPE: AgentTypeDefinition = {
   name: 'general',
-  whenToUse: 'Independently implement, fix, refactor, add tests for, or investigate one well-bounded piece of work. Can read, edit files, run commands and verify its own changes.',
+  whenToUse: 'Implement, edit and verify a bounded change.',
   readOnly: false,
 };
 
 export const EXPLORE_AGENT_TYPE: AgentTypeDefinition = {
   name: 'explore',
-  whenToUse: 'Read-only exploration: broad searches across many files, tracing call chains, locating where something is implemented. Never modifies anything.',
+  whenToUse: 'Read-only search and call tracing.',
   readOnly: true,
 };
 
 export const REVIEW_AGENT_TYPE: AgentTypeDefinition = {
   name: 'review',
-  whenToUse: 'Read-only code review of local Git changes or a branch. Trace affected callers, regressions and missing tests. Provide file and line evidence.',
+  whenToUse: 'Read-only Git review with file and line evidence.',
   readOnly: true,
 };
 
 export const PLAN_AGENT_TYPE: AgentTypeDefinition = {
   name: 'plan',
-  whenToUse: 'Read-only implementation planning across multiple components. Identify dependencies, affected files, risks and checks. Does not edit even the plan.',
+  whenToUse: 'Read-only planning, dependencies, risks and checks.',
   readOnly: true,
 };
 
@@ -115,12 +116,14 @@ export function isToolAllowedForAgentType(type: AgentTypeDefinition, name: strin
   if (type.name === 'review' || type.name === 'plan') {
     return EXPLORE_ALLOWED_TOOLS.has(name) && !['web_search', 'fetch_url', 'list_drives', 'env_info'].includes(name);
   }
-  return EXPLORE_ALLOWED_TOOLS.has(name) || isReadOnlyMcpToolName(name);
+  return EXPLORE_ALLOWED_TOOLS.has(name) || name === MCP_SEARCH_NAME || isReadOnlyMcpToolName(name);
 }
 
 export function filterToolsForAgentType(
   type: AgentTypeDefinition,
   tools: readonly ToolDefinition[],
 ): ToolDefinition[] {
-  return tools.filter(tool => isToolAllowedForAgentType(type, tool.name));
+  const allowed = tools.filter(tool => isToolAllowedForAgentType(type, tool.name));
+  // A read-like name cannot override mutation hints or grant write operations.
+  return type.readOnly ? scopeMcpCatalog(allowed, 'read-only') : allowed;
 }

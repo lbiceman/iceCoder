@@ -9,6 +9,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import type { MemoryHeader, FileMemoryType, FileMemoryConfig, MemoryLevel, EvidenceStrength } from './types.js';
 import { EVIDENCE_STRENGTHS, FILE_MEMORY_TYPES, MEMORY_LEVELS } from './types.js';
+import { memoryPrefix } from './memory-workspace-filter.js';
 import { logicalMemoryMtime } from './memory-revision.js';
 import { extractBodyFromMarkdown } from './memory-parser.js';
 import { DEFAULT_CONFIDENCE_FALLBACK, isExcludedFromActiveMemoryScan } from './memory-config.js';
@@ -74,6 +75,8 @@ export function parseFrontmatter(content: string): Record<string, string> {
   return result;
 }
 
+export type MemoryFileIndex = Map<string, { identity:string; header:MemoryHeader }>;
+
 /**
  * 扫描记忆目录，返回记忆头信息列表。
  *
@@ -84,15 +87,20 @@ export function parseFrontmatter(content: string): Record<string, string> {
 export async function scanMemoryFiles(
   memoryDir: string,
   maxFiles: number = 200,
+  scope?: { prefix:string; previous?:MemoryFileIndex; next:MemoryFileIndex },
 ): Promise<MemoryHeader[]> {
   try {
-    const entries = await fs.readdir(memoryDir, { recursive: true });
-    const mdFiles = entries.filter(
-      f => typeof f === 'string'
-        && f.endsWith('.md')
-        && path.basename(f) !== 'MEMORY.md'
-        && !isExcludedFromActiveMemoryScan(f),
-    );
+    const entries = await fs.readdir(memoryDir, { recursive:true, withFileTypes:true });
+    const mdFiles: string[] = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.md') || entry.name === 'MEMORY.md') continue;
+      // Host-assigned workspace names are authoritative. Avoid even opening
+      // unrelated workspaces. Legacy files are still filtered by their tags.
+      const bound = scope && memoryPrefix(entry.name);
+      if (bound && bound !== scope?.prefix) continue;
+      const file = path.relative(memoryDir, path.join(entry.parentPath,entry.name));
+      if (!isExcludedFromActiveMemoryScan(file)) mdFiles.push(file);
+    }
 
     // Avoid opening an entire multi-workspace library at once. One missing
     // or unreadable file does not invalidate the rest of the snapshot.
@@ -102,6 +110,12 @@ export async function scanMemoryFiles(
         const filePath = path.join(memoryDir, relativePath as string);
         const stat = await fs.lstat(filePath);
         if (!stat.isFile()) throw new Error('Not a regular memory file');
+        const identity = [stat.dev,stat.ino,stat.size,stat.mtimeMs,stat.ctimeMs].join(':');
+        const saved = scope?.previous?.get(relativePath);
+        if (scope && saved?.identity === identity) {
+          scope.next.set(relativePath,saved);
+          return saved.header;
+        }
         const content = await fs.readFile(filePath, 'utf-8');
 
         // 只读取前 N 行用于解析 frontmatter
@@ -126,8 +140,8 @@ export async function scanMemoryFiles(
         const rawName = frontmatter.name?.trim();
         const name = rawName || null;
 
-        return {
-          filename: relativePath as string,
+        const header: MemoryHeader = {
+          filename: relativePath,
           filePath,
           mtimeMs: logicalMemoryMtime(content, stat.mtimeMs),
           fileMtimeMs: stat.mtimeMs,
@@ -147,6 +161,8 @@ export async function scanMemoryFiles(
           ...(Number.isFinite(expires) ? {expiresAtMs:expires} : {}),
           ...(supersedes.length ? {supersedes} : {}),
         };
+        scope?.next.set(relativePath,{identity,header});
+        return header;
       }));
       for (const result of batch) if (result.status === 'fulfilled') headers.push(result.value);
     }

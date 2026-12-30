@@ -16,7 +16,7 @@ function stripModuleSyntax(src: string): string {
     .replace(/^\/\/ @ts-nocheck\r?\n/, '')
     .replace(/^export const /gm, 'var ')
     .replace(/^export async function /gm, 'async function ')
-    .replace(/^export function /gm, 'function ')
+    .replace(/^export function\b/gm, 'function')
     .replace(/^export \{[\s\S]*?\};?\s*/gm, '');
 }
 

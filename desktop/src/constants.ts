@@ -35,6 +35,9 @@ export const IPC = {
   WORKSPACE_PICK: 'workspace:pick',
   WORKSPACE_GET: 'workspace:get',
   WORKSPACE_CHANGED: 'workspace:changed',
+  WEB_PREVIEW: 'workspace:web-preview',
+  WEB_PREVIEW_STATE: 'workspace:web-preview-state',
+  WEB_PREVIEW_OPEN: 'workspace:web-preview-open',
 
   // 数据目录
   DATA_DIRECTORY_GET: 'data-directory:get',

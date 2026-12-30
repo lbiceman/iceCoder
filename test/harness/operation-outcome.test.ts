@@ -9,6 +9,28 @@ import {
 } from '../../src/harness/operation-outcome.js';
 
 describe('operation outcome normalization', () => {
+  it('preserves unresolved work across reused provider ids and independent scope updates', () => {
+    const ledger = new OperationOutcomeLedger();
+    const write = {id:'call', name:'write_file', arguments:{path:'doc.md'}};
+    const other = {id:'call', name:'read_file', arguments:{path:'other.md'}};
+    ledger.record(normalizeOperationOutcome(write,{success:false,output:'disk full'}));
+    ledger.record(normalizeOperationOutcome(other,{success:true,output:'read'}));
+    ledger.restore(ledger.snapshot());
+    expect(ledger.latestUnresolvedFailure()?.receipt?.target).toBe('doc.md');
+    ledger.record(normalizeOperationOutcome({...write,id:'repair'},{success:true,output:'ok'}));
+    expect(ledger.getByToolCallId('call')?.receipt?.target).toBe('other.md');
+    expect(ledger.latestUnresolvedFailure()).toBeUndefined();
+  });
+
+  it('never borrows a result with the same id from a previous assistant turn', () => {
+    const call = {id:'round',name:'read_file',arguments:{path:'now'}};
+    const results = recordToolOperationOutcomes(undefined, {toolCalls:[call],messages:[
+      {role:'tool',toolCallId:'round',content:'previous'},
+      {role:'assistant',content:'',toolCalls:[call]},
+    ]});
+    expect(results).toHaveLength(0);
+  });
+
   it('treats read-only tools as settled observations', () => {
     const outcome = normalizeOperationOutcome(
       { id: 'r1', name: 'read_file', arguments: { path: 'README.md' } },
@@ -52,6 +74,22 @@ describe('operation outcome normalization', () => {
       },
     ));
     expect(ledger.hasPending()).toBe(false);
+  });
+
+  it('keeps shell receipts independent from document contents and remote resource ids', () => {
+    const ledger = new OperationOutcomeLedger();
+    ledger.record(normalizeOperationOutcome({id:'run',name:'run_command',arguments:{command:'build'}},
+      {success:true,output:'{"taskId":"42","status":"started"}'}));
+    const read = normalizeOperationOutcome({id:'file',name:'read_file',arguments:{path:'response.json'}},
+      {success:true,output:'{"id":"42","exitCode":0,"status":"completed"}'});
+    ledger.record(read);
+    expect(read.receipt?.operationId).toBeUndefined();
+    expect(read.receipt?.exitCode).toBeUndefined();
+    for (const name of ['mcp_first_apply','mcp_second_apply']) {
+      ledger.record(normalizeOperationOutcome({id:name,name,arguments:{}},{success:true,output:'{"id":"42"}'}));
+    }
+    expect(ledger.hasPending()).toBe(true);
+    expect(ledger.list()).toHaveLength(4);
   });
 
   it('treats a detached background launch as a settled launch receipt', () => {

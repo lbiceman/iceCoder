@@ -14,6 +14,7 @@ export function toolExecutionUserHint(toolName: string): string {
     run_command: '正在执行命令…',
     fs_operation: '正在操作文件或目录…',
     fetch_url: '正在请求 URL…',
+    browser: '正在操作侧边栏浏览器…',
     web_search: '正在联网搜索…',
     git: '正在执行 git…',
     browse_directory: '正在浏览目录…',

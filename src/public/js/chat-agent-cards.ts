@@ -44,6 +44,7 @@ export const ChatAgentCards = (() => {
     run_command: 'agent.runningCmd',
     fs_operation: 'agent.browsing',
     fetch_url: 'agent.opening',
+    browser: 'agent.opening',
     web_search: 'agent.searching',
   };
   const TERMINAL = { completed: 1, failed: 1, timeout: 1, max_rounds: 1, cancelled: 1 };

@@ -165,6 +165,24 @@ describe('结果汇总', () => {
 });
 
 describe('合并到父状态', () => {
+  it('checks a requested command output and all recovered outputs, excluding deleted files', () => {
+    const state = {taskState:new TaskState('Generate the requested reports/ledger.tsv'),repoContext:new RepoContext(),interruptedTargets:[]};
+    const filesChanged = ['reports/ledger.tsv','other.log','app.ts','gone.md'].map(path => ({
+      path, viaCommand:true, additions:1, deletions:0, deleted:path === 'gone.md',
+    }));
+    mergeAgentFileChanges('worker', {agentId:'a',freshEvidence:[],filesChanged},state);
+    expect(state.interruptedTargets).toEqual(['reports/ledger.tsv']);
+    mergeAgentFileChanges('check', {agentId:'a',freshEvidence:[],filesChanged,recovered:true},state);
+    expect(state.interruptedTargets).toEqual(['reports/ledger.tsv','other.log','app.ts']);
+  });
+  it('requires parent read-back of directly edited data outside project test detection', () => {
+    const state = {taskState:new TaskState('edit'), repoContext:new RepoContext(), interruptedTargets:['earlier']};
+    mergeAgentFileChanges('task', {agentId:'A',freshEvidence:[],filesChanged:[
+      {path:'out.csv',additions:1,deletions:0}, {path:'report.json',additions:1,deletions:1},
+      {path:'src/app.ts',additions:1,deletions:1}, {path:'build.log',viaCommand:true,additions:3,deletions:0},
+    ]},state);
+    expect(state.interruptedTargets).toEqual(['earlier','out.csv','report.json']);
+  });
   it('改动文件进入父 TaskState / RepoContext，并推进 mutation version', () => {
     const taskState = new TaskState('goal');
     const repoContext = new RepoContext();

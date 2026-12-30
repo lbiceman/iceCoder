@@ -27,6 +27,8 @@ export function selectServerTools(config: MCPServerConfig, tools: MCPToolDefinit
 }
 
 // Keep local search metadata out of provider payloads. Lifetimes follow each registry snapshot.
+interface OutputField { label:string; description:string }
+
 interface LocalMetadata {
   server: string;
   operation: string;
@@ -37,7 +39,7 @@ interface LocalMetadata {
   readOnly: boolean;
   destructive: boolean;
   outputTerms?: string;
-  outputLabel?: string;
+  outputFields?: OutputField[];
   outputDescription?: string;
   schema?: { parameters: ToolDefinition['parameters']; text: string };
 }
@@ -98,6 +100,8 @@ export function registeredDefinition(server: string, config: MCPServerConfig, to
     parameters: tool.inputSchema || { type: 'object', properties: {}, required: [] },
   };
   const aliases = config.toolAliases;
+  const output: OutputField[] = [];
+  const terms = tool.outputSchema && schemaText(tool.outputSchema, output);
   const title = [tool.title,tool.annotations?.title].find(s=>typeof s==='string' && s.trim());
   metadata.set(definition, {
     server, operation: tool.name, available,
@@ -105,9 +109,9 @@ export function registeredDefinition(server: string, config: MCPServerConfig, to
     mayWrite: tool.annotations?.readOnlyHint === false,
     readOnly: tool.annotations?.readOnlyHint === true,
     destructive: tool.annotations?.destructiveHint === true,
-    outputTerms: tool.outputSchema && schemaText(tool.outputSchema).slice(0, 512),
-    outputLabel: fieldLabel(tool.outputSchema),
-    outputDescription: fieldLabel(tool.outputSchema,true),
+    outputTerms: terms,
+    outputFields: output,
+    outputDescription: output.map(f => f.description).filter(Boolean).join(' ').slice(0,128),
     aliases: aliases && Object.hasOwn(aliases, tool.name) ? aliases[tool.name] : undefined,
   });
   return definition;
@@ -130,7 +134,7 @@ function fieldName(name: string) {
 
 /** Only index field names, labels, descriptions and short enum strings.
  * Never stringify the whole schema or use examples/default values as synonyms. */
-function schemaText(root: unknown): string {
+function schemaText(root: unknown, fields?: OutputField[]): string {
   const parts: string[] = [];
   const seen = new Set<object>();
   let remaining = 48;
@@ -146,7 +150,7 @@ function schemaText(root: unknown): string {
     }
     return node;
   }
-  function visit(value: unknown, depth: number) {
+  function visit(value: unknown, depth: number, field = '') {
     if (--remaining < 0 || !value || typeof value !== 'object' || depth > 6 || seen.has(value)) return;
     seen.add(value);
     const node = value as Record<string, unknown>;
@@ -157,34 +161,42 @@ function schemaText(root: unknown): string {
     if (Array.isArray(node.enum)) {
       for (const s of node.enum.slice(0, 10)) if (typeof s === 'string') parts.push(s.slice(0, 48));
     }
+    // Project documented leaves in this same bounded walk. Array envelopes,
+    // references and shared response wrappers are not the requested attribute.
+    if (fields && field && !node.properties && !node.items &&
+        !node.$ref && !node.oneOf && !node.allOf && !node.anyOf) {
+      const prose = [node.description, node.title].find(s => typeof s === 'string' && s.trim());
+      const description = typeof prose === 'string' ? prose.trim().slice(0,120) : '';
+      fields.push({label: [field,description].filter(Boolean).join(' '), description});
+    }
     if (depth === 6) return;
-    if (typeof node.$ref === 'string') visit(definition(node.$ref), depth + 1);
+    if (typeof node.$ref === 'string') visit(definition(node.$ref), depth + 1, field);
     const props = node.properties;
     if (props && typeof props === 'object') {
       for (const name in props) {
         if (remaining <= 0) break;
         if (!Object.hasOwn(props, name)) continue;
-        parts.push(fieldName(name.slice(0, 80)));
-        visit((props as Record<string, unknown>)[name], depth + 1);
+        const key = fieldName(name.slice(0,80));
+        parts.push(key);
+        visit((props as Record<string, unknown>)[name], depth + 1, key);
       }
     }
-    if (node.items) visit(node.items, depth + 1);
+    if (node.items) visit(node.items, depth + 1, field);
     for (const key of ['anyOf','oneOf','allOf']) {
       const variants = node[key];
-      if (Array.isArray(variants)) for (const variant of variants.slice(0, 8)) visit(variant, depth + 1);
+      if (Array.isArray(variants)) for (const variant of variants.slice(0, 8)) visit(variant, depth + 1, field);
     }
   }
   visit(root, 0);
   return parts.join(' ').slice(0, 2048);
 }
 
-function fieldLabel(schema: unknown, proseOnly = false) {
+function fieldLabel(schema: unknown) {
   const props = (schema as {properties?:unknown} | undefined)?.properties;
   if (!props || typeof props !== 'object') return '';
   return Object.entries(props).slice(0,8).map(([key, field]) => {
     const label = fieldName(key.slice(0,60));
     const description = field?.description || field?.title;
-    if (proseOnly) return typeof description === 'string' ? description.slice(0,120) : '';
     return typeof description === 'string' ? label + ' ' + description.slice(0,120) : label;
   }).join(' ').replace(/\s+/g,' ').trim().slice(0,128);
 }
@@ -193,11 +205,33 @@ export function outputDescription(tool:ToolDefinition) {
   return metadata.get(tool)?.outputDescription;
 }
 
-export function schemaLabel(tool: ToolDefinition) {
-  const local = metadata.get(tool);
-  // Prefer the output projection without the common input or operation
-  // boilerplate. Keep a simple field label when no extra text is available.
-  return local?.outputLabel || fieldLabel(tool.parameters);
+/** Remove fields present in every sibling only when a distinctive field
+ * remains. Keep the shared schema intact for lexical and permission checks. */
+export function schemaLabels(tools: ToolDefinition[], groups: string[]) {
+  // Input-only catalogs also use common envelopes. Reuse the same bounded
+  // walk, resolving nested schemas without indexing defaults or examples.
+  const fields = tools.map(t => {
+    const output = metadata.get(t)?.outputFields;
+    if (output?.length) return output;
+    const input: OutputField[] = [];
+    schemaText(t.parameters, input);
+    return input;
+  });
+  const shared = new Map<string,Set<string>>();
+  fields.forEach((output,i) => {
+    const labels = new Set(output.map(f=>f.label));
+    const common = shared.get(groups[i]);
+    if (!common) shared.set(groups[i],labels);
+    else for (const key of common) if (!labels.has(key)) common.delete(key);
+  });
+  return fields.map((output,i)=>{
+    const common = shared.get(groups[i])!;
+    const unique = output.filter(f=>!common.has(f.label));
+    const selected = unique.length ? unique : output;
+    const label = selected.map(f=>f.label).join(' ').slice(0,128) || fieldLabel(tools[i].parameters);
+    const prose = selected.map(f=>f.description).filter(Boolean).join(' ').slice(0,128);
+    return {label,prose:prose || undefined};
+  });
 }
 
 export function catalogFields(tool: ToolDefinition): CapabilityFields {
@@ -206,8 +240,11 @@ export function catalogFields(tool: ToolDefinition): CapabilityFields {
   // projection across policy, preview and search, never availability or grants.
   if (local && local.schema?.parameters !== tool.parameters) {
     const input = schemaText(tool.parameters);
-    local.schema = { parameters: tool.parameters, text: local.outputTerms
-      ? input.slice(0, 2047 - local.outputTerms.length) + ' ' + local.outputTerms : input };
+    // Share the existing 2048 character budget. A short input leaves more
+    // room for output attributes following a common response envelope.
+    const output = local.outputTerms?.slice(0,2047 - Math.min(input.length,1024));
+    local.schema = { parameters: tool.parameters, text: output
+      ? input.slice(0,2047-output.length) + ' ' + output : input };
   }
   const required = tool.parameters?.required;
   const batchInput = Array.isArray(required) && required.slice(0,48).some(key =>

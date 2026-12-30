@@ -450,7 +450,25 @@ export function isFileDeliverableOrientedTask(
  * 任务明确要求只读时，正文里的 file / write 不再当成未交付文件。
  * 「Do NOT modify any file」和「read-only investigation」都走这里。
  */
-const READ_ONLY_ASSIGNMENT = /read-only|\bdo not\s+modify\b|\bdon't\s+modify\b|不要修改|不要写|只读/i;
+const READ_ONLY_ASSIGNMENT = /\bread[- ]only\b|\b(?:do not|don't|never)\s+(?:modify|edit|change|write)\b|(?:不要|禁止|不得|无需)(?:修改|改动|写|编辑|调整)|只读/i;
+
+// A request can combine an investigation, an edit and a terse reply format.
+// Match an imperative directly naming an observed file. Mentions of actions
+// inside explanations, code and hypothetical questions are not permission.
+const DIRECT_EDIT = /(?:^|[。；，,;\n]|\.\s+)\s*(?:(?:请|帮我|然后|再|只(?:能|允许)?|必须|(?:please|then|only|just)\b)\s*)*(?:修改|编辑|调整|更改|更新|修复|重构|(?:edit|modify|adjust|change|update|fix|refactor)\s+)/gi;
+
+export function pendingObservedEdit(task: TaskStateSnapshot): string | undefined {
+  if (!task.filesRead?.length || READ_ONLY_ASSIGNMENT.test(task.goal)) return;
+  const goal = normalizeDeliverablePath(task.goal);
+  for (const directive of goal.matchAll(DIRECT_EDIT)) {
+    const rest = goal.slice(directive.index + directive[0].length).replace(/^\s*[`"'“]?(?:\.\/)?/, '');
+    for (const file of task.filesRead) {
+      const path = normalizeDeliverablePath(file).replace(/^\.\//, '');
+      if (!path || !rest.startsWith(path) || /^[\w/-]|^\.[\w-]/.test(rest.slice(path.length))) continue;
+      if (!task.filesChanged.some(f => normalizeDeliverablePath(f).replace(/^\.\//, '') === path)) return file;
+    }
+  }
+}
 
 /** 目标要求写文件交付物但尚未写入（拦截无交付物早停） */
 export function hasUnfulfilledFileDeliverableGoal(

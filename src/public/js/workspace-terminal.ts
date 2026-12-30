@@ -3,7 +3,8 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { button, el, tr } from './review-ui.ts';
 import { openProject } from './review-actions.ts';
-import { localOrigins } from './models/preview-url.ts';
+import { localOrigins, workspaceAddress } from './models/preview-url.ts';
+import { terminalLinks } from './models/terminal-links.ts';
 import { action } from './views/preview-controls.ts';
 import { singleTabActions } from './views/workspace-tabs.ts';
 import { terminalSelections } from './views/caption-edit.ts';
@@ -23,7 +24,12 @@ export function mountTerminal(host: TabHost): TabView {
   project.title = tr('选择项目并创建新会话', 'Choose a project and create a new session');
   notice.append(reason, project);
   const surface = el('div', 'workspace-console');
+  function openLink(href: string) {
+    const url = workspaceAddress(href);
+    if (url) host.openPreview(url);
+  }
   const term = new Terminal({
+    linkHandler: { activate: (_event, href) => openLink(href) },
     fontFamily: 'Cascadia Mono, Consolas, monospace',
     fontSize: 13, lineHeight: 1.25, cursorBlink: true,
     scrollback: 5000, scrollOnUserInput: true,
@@ -70,6 +76,7 @@ export function mountTerminal(host: TabHost): TabView {
   bar.append(state, preview, quote, clear, interrupt, retry, singleTabActions('terminal',host));
   host.page.append(bar, notice, surface);
   term.open(surface);
+  term.registerLinkProvider(terminalLinks(() => term.buffer.active, openLink));
   if (term.textarea) {
     term.textarea.ariaLabel = tr('终端输入', 'Terminal input');
     terminalSelections.set(term.textarea, term);

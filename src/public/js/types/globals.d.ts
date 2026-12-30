@@ -2,6 +2,13 @@ export type EditCommand = 'undo' | 'redo' | 'cut' | 'copy' | 'paste' | 'delete' 
 
 /** Electron preload 注入；未注入时为 undefined。 */
 interface IceDesktopApi {
+  webPreview?: {
+    onOpen(handler: (sessionId: string, url: string) => void): () => void;
+    send(id: number, action: 'open' | 'navigate' | 'bounds' | 'back' | 'forward' | 'reload' | 'stop' | 'close' | 'clear' | 'external',
+      value?: string | DOMRectInit | {sessionId: string; url: string}): void;
+    subscribe(id: number, handler: (state: { url?: string; busy?: boolean; back?: boolean; forward?: boolean; failed?: boolean;
+      logs?: {level: string; text: string}[]; reset?: boolean }) => void): () => void;
+  };
   quit?: () => void;
   pickProjectDirectory?: (locale?: string) => Promise<string | null>;
   notifyTaskDone?: (payload: unknown) => void;

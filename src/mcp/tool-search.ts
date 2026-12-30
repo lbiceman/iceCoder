@@ -144,7 +144,9 @@ export function createMcpSearch(catalog: ToolDefinition[], semantic: SemanticSea
       // translation just because it shares the leading verb.
       const hits = items.map((item,i) => ({item,i,score:idx.coverage(item,alt,namespaceOf(item))}));
       const schemaOnly = hits.every(h => !h.score);
-      if (schemaOnly) {
+      // Two operations can share the same action and resource while returning
+      // different attributes. Use distinctive field evidence to resolve a tie.
+      if (schemaOnly || (hits.length > 1 && hits.every(h => h.score === hits[0].score))) {
         for (const h of hits) h.score = idx.coverage(h.item,alt,namespaceOf(h.item),true);
         // In a small catalog, the same field may occur on an excluded write
         // and cancel out IDF. A unique, verbatim output phrase is still evidence.
@@ -162,6 +164,16 @@ export function createMcpSearch(catalog: ToolDefinition[], semantic: SemanticSea
     // Prefer distinctive field evidence over either, never over an anchor.
     if (fields.length && !coverage && !anchor && sources.every(s => s.items.length === catalog.length)) {
       sources.splice(0, sources.length, ...fields);
+      // A shorter rewrite can omit the distinguishing attribute. Compare
+      // fields on the same scale and count correlated phrasings only once.
+      const first = ranked[0];
+      if (first && eligible(first) && intent.query.tokens.size >= 2) {
+        const score = idx.coverage(first,intent,firstServer,true);
+        if (fields.every(s => s.weight < score) &&
+            ranked.slice(1).every(t => idx.coverage(t,intent,namespaceOf(t),true) < score)) {
+          sources.push({items:[first], weight:score, rewrite:text});
+        }
+      }
     }
     // With no lexical overlap, a shared verb alone can dominate short
     // descriptions. Compare the subject instead, keeping the full intent
@@ -172,19 +184,25 @@ export function createMcpSearch(catalog: ToolDefinition[], semantic: SemanticSea
         query = query.trim().slice(first.length).trim();
       }
     }
-    return {ranked, keep, restricted, coverage, sources, eligible, anchor, query, partial};
+    // A translated attribute alone says nothing about the object it belongs
+    // to. Keep it for corroboration, but don't activate a tool on that alone.
+    const attributeOnly = partial && !anchor && !named && !intent.identifiers.length &&
+      !intent.verbs.length && intent.nouns.length === 1 && ranked.length > 0 &&
+      intent.nouns[0].some(term => /^(?:多|几|何|哪|什么)/u.test(term) && query.includes(term)) &&
+      !/[a-z]/i.test(query) && !/[\p{Script=Han}]/u.test(catalogFields(ranked[0]).schema ?? '');
+    return {ranked, keep, restricted, coverage, sources, eligible, anchor, query, partial, attributeOnly};
   }
 
   function finish(p:ReturnType<typeof plan>, limit:number, neighbors:ToolDefinition[] = []): McpSearchResult {
     const keep = p.keep;
     if (!p.sources || (!p.sources.length && !neighbors.length)) {
-      return {ranked:p.ranked.slice(0,limit), keep, restricted:p.restricted,
+      return {ranked:p.attributeOnly ? [] : p.ranked.slice(0,limit), keep, restricted:p.restricted,
         refine: !!p.partial && !p.restricted};
     }
     const sources = [...p.sources];
     if (neighbors.length) sources.push({items:neighbors,weight:0.7});
     const bestRewrite = Math.max(0,...p.sources.map(s => s.weight));
-    if (p.coverage && p.coverage * 2 >= bestRewrite) sources.push({items:p.ranked,weight:p.coverage + 0.15});
+    if (!p.attributeOnly && p.coverage && p.coverage * 2 >= bestRewrite) sources.push({items:p.ranked,weight:p.coverage + 0.15});
     const result = fuse(sources,limit);
     if (p.ranked[0] === result.ranked[0]) result.matchedQuery = undefined;
     return {...result,keep, restricted:p.restricted};
@@ -195,12 +213,15 @@ export function createMcpSearch(catalog: ToolDefinition[], semantic: SemanticSea
   }
   async function hybrid(text:string, namespace:string, limit = 5, alternatives:string[] = [], signal?:AbortSignal) {
     const p = plan(text,namespace,alternatives);
-    if (!p.eligible || !p.query || !semantic || signal?.aborted || p.anchor ||
+    if (signal?.aborted) return { ranked:[], keep:p.keep, restricted:p.restricted };
+    if (!p.eligible || !p.query || !semantic || p.anchor ||
         p.coverage >= 0.4 || p.sources.some(s => s.weight === 1)) return finish(p,limit);
     const allowed = catalog.filter(p.eligible);
     const eligible = new Set(allowed);
-    const query = p.ranked.length ? p.query : subjectText(p.query);
+    const query = p.ranked.length && !p.attributeOnly ? p.query : subjectText(p.query);
     const hits = allowed.length ? await semantic(query,allowed,signal).catch(() => []) : [];
+    // A slow encoder may finish after an abort or a server disconnect.
+    if (signal?.aborted) return { ranked:[], keep:p.keep, restricted:p.restricted };
     const neighbors = [...new Set(hits)].filter(t => eligible.has(t) && isToolAvailable(t));
     p.ranked = p.ranked.filter(isToolAvailable);
     for (const src of p.sources) src.items = src.items.filter(isToolAvailable);

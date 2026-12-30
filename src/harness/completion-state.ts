@@ -33,6 +33,7 @@ export type CompletionReason =
   | 'operation_user_denied'
   | 'operation_policy_blocked'
   | 'operation_write_failed'
+  | 'agent_failed'
   | 'high_risk_receipt_missing'
   /** 旧 V3 checkpoint 仍可能带这些 reason；运行时不再产生。 */
   | 'condition_pending'
@@ -141,6 +142,10 @@ export function evaluateCompletionHardState(
       outcome: policyBlocked,
     };
   }
+
+  const worker = latestOf(all, outcome => outcome.at >= since && outcome.toolName === 'task'
+    && outcome.status === 'failed' && !!outcome.receipt?.operationId);
+  if (worker) return { status:'failed', reason:'agent_failed', outcome:worker };
 
   const failedWrite = latest(outcome =>
     outcome.status === 'failed'

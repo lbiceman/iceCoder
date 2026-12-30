@@ -1,4 +1,4 @@
-import type { LLMResponse, ToolDefinition } from '../llm/types.js';
+import type { LLMResponse, ToolCall, ToolDefinition } from '../llm/types.js';
 import { randomUUID } from 'node:crypto';
 import { stagedLookupIds } from '../mcp/read-batch.js';
 import { buildTotalTokenUsageWithContext } from './context-usage-display.js';
@@ -39,7 +39,8 @@ import { emitLightweightSnapshotBoundary } from './checkpoint-snapshot.js';
 import { classifyToolRoundProgress } from './tool-round-progress.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
 import { redactToolCalls } from '../tools/tool-argument-redaction.js';
-import { pendingEffectNames, pendingWriteTargets, stillUninspected, outstandingEffects, repeatsPendingWrite } from './interrupted-writes.js';
+import { isBrowserMutation } from '../tools/browser-actions.js';
+import { browserFollowUp, pendingEffectNames, pendingWriteTargets, stillUninspected, outstandingEffects, repeatsPendingWrite } from './interrupted-writes.js';
 import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 import { recordToolOperationOutcomes } from './operation-outcome.js';
 import {
@@ -77,7 +78,7 @@ export interface ToolRoundDeps
   agentMaxOutputTokens?: number;
   abortSignal?: AbortSignal;
   /** 本轮 task 调用的子 Agent 结果来源（改动文件与验证证据并入父状态） */
-  agentSpawner?: Pick<import('./agents/agent-spawner.js').AgentSpawner, 'takeOutcome' | 'takeCheckedOutcomes'>;
+  agentSpawner?: Pick<import('./agents/agent-spawner.js').AgentSpawner, 'takeOutcome' | 'takeCheckedOutcomes' | 'reserveAgentId'>;
 }
 
 export interface RunHarnessToolRoundArgs {
@@ -171,8 +172,19 @@ async function runToolBatch(
   });
 
   const beforeBatch = msgs.length;
-  const batch = response.toolCalls ?? [];
-  const broken = new Set(batch.filter(call=>isBrokenArgumentEnvelope(call,currentTools)));
+  // One result slot per provider ID. Coalesce duplicate frames and reject
+  // conflicting payloads before reserving workers or applying any effects.
+  const byId = new Map<string,ToolCall>();
+  const conflicts = new Set<string>();
+  for (const call of response.toolCalls ?? []) {
+    const prior = byId.get(call.id);
+    if (!prior) byId.set(call.id,call);
+    else if (prior.name !== call.name || JSON.stringify(prior.arguments) !== JSON.stringify(call.arguments)) {
+      conflicts.add(call.id);
+    }
+  }
+  const batch = [...byId.values()];
+  const broken = new Set(batch.filter(call=>conflicts.has(call.id) || isBrokenArgumentEnvelope(call,currentTools)));
   msgs.push({
     role: 'assistant',
     content: prepareAssistantContentForHistory(response.content || ''),
@@ -182,8 +194,9 @@ async function runToolBatch(
       : batch),
   });
   for (const call of broken) {
-    msgs.push({role:'tool', toolCallId:call.id, content:
-      '[Tool skipped] Incomplete JSON. This call was not executed. Review other results first. Retry only if still needed, with concise, complete arguments. Do not repeat successful calls.'});
+    msgs.push({role:'tool', toolCallId:call.id, content:conflicts.has(call.id)
+      ? '[Tool skipped] Conflicting calls shared this ID. None of them ran. Retry missing steps with unique IDs.'
+      : '[Tool skipped] Incomplete JSON. This call was not executed. Review other results first. Retry only if still needed, with concise, complete arguments. Do not repeat successful calls.'});
   }
   let executableToolCalls = broken.size ? batch.filter(call=>!broken.has(call)) : batch;
   if (!executableToolCalls.length) return {action:'continue'};
@@ -204,15 +217,23 @@ async function runToolBatch(
   deps.missingFileAttempts = state.missingFileAttempts;
   deps.harnessPolicyStats = state.harnessPolicyStats;
 
-  if (state.interruptedEffects?.length) {
-    executableToolCalls = executableToolCalls.filter(call => {
-      if (!repeatsPendingWrite(call, currentTools, state.interruptedEffects)) return true;
-      msgs.push({role:'tool',toolCallId:call.id,
-        content:'Not executed. This operation may have already succeeded. Inspect the same resource with a read-only tool before retrying.'});
-      return false;
-    });
-    if (!executableToolCalls.length) return { action: 'continue' };
-  }
+  // Permit form fills before a single dispatch. A later interaction must wait
+  // for a fresh snapshot, including when the model batches duplicate calls.
+  let dispatched = false;
+  executableToolCalls = executableToolCalls.filter(call => {
+    const interaction = call.name === 'browser' && isBrowserMutation(call.arguments.action);
+    if (!(interaction && dispatched) && !repeatsPendingWrite(call, currentTools, state.interruptedEffects)) {
+      if (interaction && call.arguments.action !== 'fill') dispatched = true;
+      return true;
+    }
+    const hint = interaction ? 'Inspect the original tab with snapshot. Do not repeat a browser action.'
+      : call.name === TASK_TOOL_NAME ? 'Inspect the outstanding agent IDs with check_agent before delegating again.'
+      : call.name === 'run_command' ? 'An interrupted command may have run. Check external results and wait for confirmation.'
+      : 'This operation may have already succeeded. Inspect the same resource with a read-only tool before retrying.';
+    msgs.push({role:'tool', toolCallId:call.id, content:'Not executed. ' + hint});
+    return false;
+  });
+  if (!executableToolCalls.length) return { action:'continue' };
   const deferred = stagedLookupIds(executableToolCalls, currentTools, state.sessionGoalAnchor || userMessage);
   if (deferred.size) {
     for (const id of deferred) {
@@ -226,7 +247,8 @@ async function runToolBatch(
 
   // A crash during a mutating batch must leave an explicit uncertainty marker.
   // Exclude the unpaired assistant call, raw arguments and generated command text.
-  const pendingEffects = pendingEffectNames(executableToolCalls,currentTools);
+  const pendingEffects = pendingEffectNames(executableToolCalls, currentTools,
+    deps.agentSpawner && (call => deps.agentSpawner!.reserveAgentId(call)));
   if (pendingEffects.length) {
     const marker = await saveTaskCheckpoint(deps, 'running', resolveCheckpointUserGoal(state, userMessage),
       msgs.slice(0, beforeBatch), state, undefined, undefined, pendingEffects,
@@ -268,6 +290,7 @@ async function runToolBatch(
   const recordedOutcomes = recordToolOperationOutcomes(state.operationOutcomes, {
     toolCalls: executableToolCalls,
     messages: msgs,
+    resultsById: toolStats.resultsById,
     failedSignatures: toolStats.failedSignatures,
     policyBlockedSignatures: toolStats.policyBlockedSignatures,
   });
@@ -277,9 +300,13 @@ async function runToolBatch(
   // Require a fresh observation in this process. Restored outcomes, coordination
   // messages and failed or denied calls cannot satisfy the recovery check.
   const hadTargets = !!state.interruptedTargets?.length;
-  if (state.interruptedTargets?.length) {
+  // A concurrent shell mutation can invalidate an otherwise valid file read.
+  if (state.interruptedTargets?.length && !workspaceMutatedRunCommandIds.size) {
     const before = state.interruptedTargets.length;
-    state.interruptedTargets = stillUninspected(deps.workspaceRoot, state.interruptedTargets, executableToolCalls, recordedOutcomes);
+    const visible = new Map(msgs.slice(beforeBatch).flatMap(m =>
+      m.role === 'tool' && m.toolCallId && m.toolResultMeta ? [[m.toolCallId, m.toolResultMeta] as const] : []));
+    state.interruptedTargets = stillUninspected(deps.workspaceRoot, state.interruptedTargets, executableToolCalls,
+      recordedOutcomes, {visible, versions:state.inspectedVersions ??= new Map()});
     // Show the next page only after progress. Repeated unrelated reads must not
     // create an unlimited loop of delivery reminders.
     if (state.interruptedTargets.length < before) state.deliveryCheckIssued = false;
@@ -287,19 +314,32 @@ async function runToolBatch(
     // file merely because the interrupted write has no receipt risks replaying it.
     if (!state.interruptedTargets.length && state.interruptedEffects?.length
         && state.interruptedEffects.every(isIntentCheckpointWriteTool)) {
-      state.completionSelfCheckIssued = true;
+      state.recoveredOutputsChecked = true;
     }
   }
   const checkedAgents = new Map(executableToolCalls.filter(tc => tc.name === CHECK_AGENT_TOOL_NAME)
-    .map(tc => [tc.id, deps.agentSpawner?.takeCheckedOutcomes(tc.id) ?? []] as const));
+    .map(tc => [tc.id, deps.agentSpawner?.takeCheckedOutcomes(tc.id, state.interruptedEffects) ?? []] as const));
   if (state.interruptedEffects?.length) {
-    // Listing workers or polling a running worker does not inspect a report.
-    const observations = recordedOutcomes.filter(o =>
-      o.toolName !== CHECK_AGENT_TOOL_NAME || checkedAgents.get(o.toolCallId)?.length);
-    const remaining = outstandingEffects(state.interruptedEffects, currentTools, observations,
-      workspaceMutatedRunCommandIds, hadTargets && !state.interruptedTargets?.length, executableToolCalls);
+    const remaining = outstandingEffects(state.interruptedEffects, currentTools, recordedOutcomes,
+      workspaceMutatedRunCommandIds, hadTargets && !state.interruptedTargets?.length, executableToolCalls, checkedAgents);
     if (remaining.length < state.interruptedEffects.length) state.deliveryCheckIssued = false;
     state.interruptedEffects = remaining;
+  }
+  // A snapshot in the dispatch batch cannot be independent follow-up evidence.
+  for (const call of executableToolCalls) {
+    if (call.name !== 'browser') continue;
+    const result = toolStats.resultsById?.get(call.id);
+    const marker = browserFollowUp(call, result ??
+      (deps.loopController.isAborted() ? {success:false, output:'', uncertain:true} : undefined));
+    if (marker) {
+      state.interruptedEffects = [...new Set([...(state.interruptedEffects ?? []), marker])];
+      const outcome = state.operationOutcomes?.getByToolCallId(call.id);
+      if (outcome?.toolName === 'browser' && outcome.disposition === 'execution_fail' &&
+          (result?.uncertain || !result)) {
+        state.operationOutcomes?.record({...outcome, status:'pending', receipt:{operationId:marker}});
+      }
+      state.deliveryCheckIssued = false;
+    }
   }
   for (const outcome of recordedOutcomes) {
     if (!workspaceMutatedRunCommandIds.has(outcome.toolCallId)) continue;

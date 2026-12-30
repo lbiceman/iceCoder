@@ -13,6 +13,7 @@ import { ToolRegistry } from './tool-registry.js';
 import { ToolExecutor } from './tool-executor.js';
 import { ToolValidator, createDefaultValidationRules } from './tool-validator.js';
 import { createFileTools } from './builtin/file-tools.js';
+import { createBrowserTool } from './builtin/browser-tool.js';
 import { createUrlFetchTool } from './builtin/url-fetch-tool.js';
 import { createDocParseTools } from './builtin/doc-parse-tool.js';
 import { createCodeIntelligenceTool } from './builtin/code-intelligence.js';
@@ -85,6 +86,9 @@ export function initializeToolSystem(options: ToolSystemOptions): ToolSystem {
 
   // 注册 URL 访问工具
   registry.register(createUrlFetchTool());
+  if (process.env.ICE_ELECTRON === '1' && process.connected && process.send) {
+    registry.register(createBrowserTool(sessionId, llmAdapter));
+  }
 
   // 注册文档解析工具
   for (const tool of createDocParseTools(fileParser, workDir)) {

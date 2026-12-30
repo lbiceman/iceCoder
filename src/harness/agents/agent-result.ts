@@ -68,6 +68,8 @@ export interface AgentView {
   leaseRejects: number;
   currentActivity?: string;
   reportPreview?: string;
+  /** A normal stop without an independently verified delivery. */
+  unverified?: boolean;
   error?: string;
   /** 进程在子 Agent 运行中退出，记录未正常收尾 */
   interrupted?: boolean;

@@ -199,6 +199,7 @@ export function toAgentView(meta: AgentMetaRecord): AgentView {
     leaseRejects: meta.leaseRejects ?? 0,
     ...(meta.currentActivity ? { currentActivity: meta.currentActivity } : {}),
     ...(meta.reportPreview ? { reportPreview: meta.reportPreview } : {}),
+    ...(meta.unverified || meta.statusReason === 'completed_unverified' ? {unverified:true} : {}),
     ...(meta.error ? { error: meta.error } : {}),
     ...(meta.interrupted ? { interrupted: true } : {}),
     ...(meta.background ? { background: true } : {}),

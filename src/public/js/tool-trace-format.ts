@@ -80,6 +80,7 @@ function formatToolArgsDetailPreview(toolName, toolArgs) {
   if (toolName === 'task' && typeof toolArgs.description === 'string') {
     return `[${toolArgs.subagent_type || 'general'}] ${toolArgs.description}`;
   }
+  if (toolName === 'browser') return String(toolArgs.url || toolArgs.action || '');
   const direct = toolArgs.path || toolArgs.file || toolArgs.command || toolArgs.query;
   if (typeof direct === 'string' && direct) return direct;
   try {

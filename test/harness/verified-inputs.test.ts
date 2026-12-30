@@ -287,3 +287,18 @@ it('budgets actual reads and detects changes inside ignored packaged output, inc
     expect((await scan()).reason).toBe('byte limit');
   } finally { vi.unstubAllEnvs(); }
 });
+it('restores missing results only under the originating call when provider IDs repeat',async()=>{
+  const saved=checkpoint();
+  saved.snapshotMeta.captureReason='running';
+  const pair=(name:string,content:string)=>[
+    {role:'assistant' as const,content:'',toolCalls:[{id:'slot',name,arguments:{}}]},
+    {role:'tool' as const,toolCallId:'slot',content},
+  ];
+  const existing=pair('read_file','already seen');
+  saved.conversation.messages=[...existing,...pair('run_command','build complete'),...pair('read_file','second read')];
+  const {note}=await inspectContinuity(saved,existing);
+  expect(note).not.toContain('already seen');
+  expect(note).toContain('"tool":"run_command","tail":"build complete"');
+  expect(note).toContain('"tool":"read_file","tail":"second read"');
+  expect((await inspectContinuity(saved,saved.conversation.messages)).note).not.toContain('missing from this chat');
+});

@@ -3,6 +3,7 @@ import type { RepoContextSnapshot, TaskStateSnapshot } from '../types/runtime-sn
 import type { ProjectCheckpointV3 } from '../types/runtime-checkpoint.js';
 import {
   hasUnfulfilledFileDeliverableGoal,
+  pendingObservedEdit,
 } from './document-deliverable.js';
 
 /** 是否仍有明确文件交付目标未完成。验收计划不在这里硬拦。 */
@@ -10,7 +11,7 @@ export function hasPendingWork(
   task: TaskStateSnapshot,
   _workspaceRoot?: string,
 ): boolean {
-  return hasUnfulfilledFileDeliverableGoal(task.goal, task.filesChanged, task.intent);
+  return !!pendingObservedEdit(task) || hasUnfulfilledFileDeliverableGoal(task.goal, task.filesChanged, task.intent);
 }
 
 export function checkpointHasPendingWork(checkpoint: ProjectCheckpointV3): boolean {
@@ -33,11 +34,7 @@ export function checkpointHasPendingWork(checkpoint: ProjectCheckpointV3): boole
       || !condition.evidenceRefs.some(ref => completedOutcomeIds.has(ref))
     ),
   );
-  return hasRequiredBlocker || hasUnfulfilledFileDeliverableGoal(
-    checkpoint.execution.taskState.goal,
-    checkpoint.execution.taskState.filesChanged,
-    checkpoint.execution.taskState.intent,
-  );
+  return hasRequiredBlocker || hasPendingWork(checkpoint.execution.taskState);
 }
 
 /** 仅 reasoning、无可见 content、无 toolCalls */
@@ -63,7 +60,7 @@ export function buildIncompleteContinuationPrompt(
     lines.push(`- Recent tool failures: ${repo.recentDiagnostics.slice(-3).join('; ')}`);
   }
 
-  const awaitsFileWrite = hasUnfulfilledFileDeliverableGoal(task.goal, task.filesChanged, task.intent);
+  const awaitsFileWrite = hasPendingWork(task);
   if (awaitsFileWrite) {
     lines.push('- An explicitly requested result has not been produced.');
   }

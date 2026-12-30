@@ -85,7 +85,22 @@ export const ChatWsRestoreHandlers = (() => {
       const shellInfo = data.shellMandatory || null;
       let modalOpts;
 
-      if (data.toolName === 'mcp_input' && Array.isArray(data.args?.details)) {
+      if (data.toolName === 'browser_screenshot') {
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.captureTitle'),
+          message: t('confirm.captureHelp'),
+          type:'danger', dangerConfirm:true, defaultFocus:'cancel',
+          confirmText:t('confirm.sandboxOnce'), cancelText:t('confirm.deny'),
+        };
+      } else if (data.toolName === 'recovery_receipt' && Array.isArray(data.args?.operations)) {
+        modalOpts = {
+          title: agentSourcePrefix(data) + t('confirm.receiptTitle'),
+          message: [t('confirm.receiptHelp'), '', ...data.args.operations.map((op:string) =>
+            /^browser(:|$)/.test(op) ? t('confirm.browserReview') + ' · ' + op.split(':').slice(0,2).join('/') : op)].join('\n'),
+          type:'danger', dangerConfirm:true, defaultFocus:'cancel',
+          confirmText:t('confirm.receiptAccept'), cancelText:t('confirm.receiptPause'),
+        };
+      } else if (data.toolName === 'mcp_input' && Array.isArray(data.args?.details)) {
         const {server, tool, message, details, field} = data.args;
         modalOpts = {
           title: agentSourcePrefix(data) + t('confirm.mcpInput'),

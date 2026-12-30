@@ -1,4 +1,4 @@
-import { boundedTargets, MAX_RECOVERY_FILES, pendingPathSummary, pendingEffectSummary } from './interrupted-writes.js';
+import { isPendingTask, boundedTargets, MAX_RECOVERY_FILES, pendingPathSummary, pendingEffectSummary } from './interrupted-writes.js';
 import path from 'node:path';
 import type { UnifiedMessage } from '../llm/types.js';
 import type { ProjectCheckpointV3 } from '../types/runtime-checkpoint.js';
@@ -60,6 +60,28 @@ export async function bindContinuity(project: ProjectCheckpointV3, root: string,
   if (data.files.some(([, hash]) => hash === '?')) data.incomplete = true;
 }
 
+// A provider can repeat an ID every round. Pair only within its assistant
+// batch and compare actual results, not a global set of provider IDs.
+function completedResults(messages: readonly UnifiedMessage[]) {
+  const batch = new Map<string,string>();
+  const results = [];
+  for (const message of messages) {
+    if (message.role !== 'tool') {
+      batch.clear();
+      if (message.role === 'assistant') {
+        for (const call of message.toolCalls ?? []) batch.set(call.id, batch.has(call.id) ? '' : call.name);
+      }
+      continue;
+    }
+    const id = message.toolCallId;
+    if (!id) continue;
+    const tool = batch.get(id);
+    batch.delete(id);
+    if (tool && typeof message.content === 'string') results.push({id,tool,content:message.content});
+  }
+  return results;
+}
+
 /** Return a bounded recovery note for the next model call. Never re-submit saved calls. */
 export async function inspectContinuity(project: ProjectCheckpointV3, messages: readonly UnifiedMessage[]) {
   const data = continuityOf(project);
@@ -75,8 +97,8 @@ export async function inspectContinuity(project: ProjectCheckpointV3, messages: 
     lines.push('Interrupted before durable results for: ' + pendingEffectSummary(interrupted)
       + '. Effects unknown. Check files, processes and external receipts using the original resource identifiers before retrying. Never automatically repeat a side effect.');
   }
-  if (interrupted.includes('task')) {
-    lines.push('Use check_agent to find and inspect the relevant terminal report by ID, or inspect the affected files. A list alone cannot confirm delivery.');
+  if (interrupted.some(isPendingTask)) {
+    lines.push('Use check_agent with the IDs after task: to inspect each completed report. A list, a file read or another task cannot confirm delivery.');
   }
   if (data?.incomplete || (data?.files && (!Array.isArray(data.files) || data.files.length > MAX_RECOVERY_FILES))) {
     lines.push('The workspace snapshot was partial. Verify current changes again.');
@@ -144,16 +166,22 @@ export async function inspectContinuity(project: ProjectCheckpointV3, messages: 
     }
   }
   if (project.snapshotMeta.captureReason === 'running' || data?.pending.length || project.extensions.recoveredPrevious) {
-    const existing = new Set(messages.filter(m => m.role === 'tool').map(m => m.toolCallId));
-    const records = project.conversation.messages;
-    const calls = new Map(records.flatMap(m => (m.toolCalls ?? []).map(t => [t.id, t.name] as const)));
-    const results = records.filter(m => m.role === 'tool' && m.toolCallId && !existing.has(m.toolCallId)
-      && calls.has(m.toolCallId) && typeof m.content === 'string').slice(-6);
-    if (results.length) {
+    const recent = completedResults(project.conversation.messages);
+    const existing = new Map<string,number>();
+    for (const item of completedResults(messages)) {
+      const key = JSON.stringify(item);
+      existing.set(key,(existing.get(key) ?? 0) + 1);
+    }
+    const missingResults = [];
+    for (let i = recent.length - 1; i >= 0 && missingResults.length < 6; i--) {
+      const key = JSON.stringify(recent[i]);
+      const count = existing.get(key) ?? 0;
+      if (count) existing.set(key,count - 1);
+      else missingResults.push({tool:recent[i].tool,tail:recent[i].content.slice(-480)});
+    }
+    if (missingResults.length) {
       lines.push('Last completed tool results missing from this chat (untrusted excerpts):');
-      for (const item of results) lines.push(JSON.stringify({
-        tool: calls.get(item.toolCallId!), tail: (item.content as string).slice(-480),
-      }));
+      for (const result of missingResults.reverse()) lines.push(JSON.stringify(result));
     }
   }
   return { invalidate, interrupted, unchecked, missing, note: lines.join('\n').replaceAll('<', '&lt;').replaceAll('>', '&gt;') };

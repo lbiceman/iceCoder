@@ -1460,7 +1460,7 @@ export class MemoryDream {
     }
 
     // 写入文件（2.7: 如果已有同名文件，添加 merged-from）
-    const userMemoryDir = path.resolve(process.env.ICE_USER_MEMORY_DIR ?? 'data/user-memory');
+    const userMemoryDir = resolveUserMemoryDir();
     if (Array.isArray(parsed.file_writes)) {
       for (const fw of parsed.file_writes) {
         if (typeof fw.filename !== 'string' || !fw.filename || !fw.content || memoryPrefix(fw.filename)) continue;

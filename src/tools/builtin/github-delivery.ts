@@ -41,7 +41,7 @@ export function githubApi(signal?:AbortSignal):GitHubApi {
 
 /** Pin every page to the same commit. A moving or duplicated page must never
  * turn a partially observed build green. Bound latency and data volume. */
-async function checkPages(api: GitHubApi, url: string, key: 'check_runs' | 'statuses', head: string) {
+export async function checkPages(api: GitHubApi, url: string, key: 'check_runs' | 'statuses', head: string) {
   const first = obj(await api(url));
   const rows = items(first[key]);
   const total = typeof first.total_count === 'number' ? first.total_count : -1;
@@ -56,7 +56,8 @@ async function checkPages(api: GitHubApi, url: string, key: 'check_runs' | 'stat
   const pages = [{url, snapshot:snapshot(rows)}];
   for (let page = 2; page <= 10 && rows.length < total; page++) {
     const part = obj(await api(url + '&page=' + page));
-    if (part.total_count !== total || (key === 'statuses' && part.sha !== head)) return partial();
+    if (part.total_count !== total ||
+        (key === 'statuses' && (part.sha !== head || part.state !== first.state))) return partial();
     const batch = items(part[key]);
     if (!batch.length) return partial();
     pages.push({url:url + '&page=' + page, snapshot:snapshot(batch)});
@@ -71,7 +72,7 @@ async function checkPages(api: GitHubApi, url: string, key: 'check_runs' | 'stat
   // Jobs on any page may complete or restart while reading the other pages.
   for (const page of pages) {
     const again = obj(await api(page.url));
-    if (again.total_count !== total || (key === 'statuses' && again.sha !== head) ||
+    if (again.total_count !== total || (key === 'statuses' && (again.sha !== head || again.state !== first.state)) ||
         page.snapshot !== snapshot(items(again[key]))) return partial();
   }
   return {...first, [key]:rows};
@@ -84,6 +85,7 @@ export function summarizeChecks(runs:unknown, statuses:unknown, head:string) {
   const runIds = list.flatMap(r => r.id == null ? [] : [String(r.id)]);
   const complete=checks.total_count===list.length && legacy.total_count===contexts.length
     && new Set(runIds).size===runIds.length
+    && list.every(r=>r.id == null ? list.length === 1 && !!str(r.name).trim() : Number.isSafeInteger(r.id) && Number(r.id)>0)
     && new Set(contexts.map(r=>str(r.context).trim().toLowerCase())).size===contexts.length
     && legacy.sha===head && list.every(r=>r.head_sha===head)
     && contexts.every(r=>str(r.context).trim() && (r.sha == null || r.sha === head));
@@ -107,18 +109,18 @@ export function summarizeChecks(runs:unknown, statuses:unknown, head:string) {
 }
 
 /** Reviews are a movable list. Keep the newest entries and flag a shifted or truncated page. */
-async function reviewPages(api: GitHubApi, url: string, head: string) {
+export async function reviewPages(api: GitHubApi, url: string, head: string) {
   const seen = new Set<string>();
   const comments: Delivery['comments'] = [];
   let commentsPartial = false;
   const load = async (page:number) => items(await api(url + '?sort=created&direction=desc&per_page=100&page=' + page));
-  let firstPage: string | undefined;
-  const signature = (rows:Fields[]) => JSON.stringify(rows.map(r=>[r.id,r.updated_at,r.commit_id,r.line]));
+  const snapshots: string[] = [];
+  const signature = (rows:Fields[]) => JSON.stringify(rows.map(r=>[r.id,r.updated_at,r.commit_id,r.path,r.line,r.body]));
   for (let page = 1; page <= 5; page++) {
     let batch: Fields[];
     try {
       batch = await load(page);
-      if (page === 1 && batch.length === 100) firstPage = signature(batch);
+      snapshots.push(signature(batch));
     } catch {
       commentsPartial = true;
       break;
@@ -134,9 +136,9 @@ async function reviewPages(api: GitHubApi, url: string, head: string) {
     if (page === 5) commentsPartial = true;
   }
   // New comments can shift page boundaries even without a duplicate ID.
-  if (firstPage && !commentsPartial) {
-    const latest = await load(1).then(signature).catch(()=>undefined);
-    if (latest !== firstPage) commentsPartial = true;
+  if (snapshots.length > 1 && !commentsPartial) {
+    const latest = await Promise.all(snapshots.map((_, i) => load(i+1).then(signature).catch(()=>undefined)));
+    commentsPartial = snapshots.some((snapshot,i) => snapshot !== latest[i]);
   }
   return { comments, commentsPartial };
 }
@@ -145,11 +147,16 @@ async function reviewPages(api: GitHubApi, url: string, head: string) {
 export async function readReviewDecisions(api: GitHubApi, url: string, head: string): Promise<NonNullable<Delivery['reviews']>> {
   const byAuthor = new Map<string, NonNullable<Delivery['reviews']>['decisions'][number]>();
   const seen = new Set<number>();
+  const snapshots: string[] = [];
+  const load = async (page:number) => items(await api(url + '?per_page=100&page=' + page));
+  const signature = (rows:Fields[]) => JSON.stringify(rows.map(r =>
+    [r.id, obj(r.user).login, r.state, r.commit_id, r.submitted_at]));
   let partial = false;
   for (let page = 1; page <= 5; page++) {
     let batch: Fields[];
-    try { batch = items(await api(url + '?per_page=100&page=' + page)); }
+    try { batch = await load(page); }
     catch { partial = true; break; }
+    snapshots.push(signature(batch));
     for (const review of batch) {
       const id = Number(review.id);
       const author = str(obj(review.user).login);
@@ -171,6 +178,14 @@ export async function readReviewDecisions(api: GitHubApi, url: string, head: str
     }
     if (batch.length < 100) break;
     if (page === 5) partial = true;
+  }
+  // A review can be dismissed or replaced while later pages are loading.
+  // Avoid another request on the common single-page path.
+  if (!partial && snapshots.length > 1) {
+    for (const [i, before] of snapshots.entries()) {
+      const after = await load(i + 1).then(signature).catch(() => undefined);
+      if (after !== before) { partial = true; break; }
+    }
   }
   return { partial, decisions:[...byAuthor.values()] };
 }

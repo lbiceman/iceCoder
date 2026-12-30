@@ -41,6 +41,7 @@ import {
   DEFAULT_CONFIDENCE_FALLBACK,
   STALE_THRESHOLD_DAYS,
   EXPIRED_THRESHOLD_DAYS,
+  resolveUserMemoryDir,
 } from './memory-config.js';
 import { memoryPrefix } from './memory-workspace-filter.js';
 
@@ -244,9 +245,8 @@ Example: {"selected": ["user_role.md", "feedback_testing.md"], "selected_facts":
 /** Share the same project/user precedence for fresh recall and retained context. */
 export async function scanRecallSources(memoryDir: string, workspaceRoot?: string): Promise<MemoryHeader[]> {
   const scanner = getScannerCache();
-  const userDir = path.resolve(process.env.ICE_USER_MEMORY_DIR ?? 'data/user-memory');
-  const includeUser = !memoryDir.includes('__test') && !memoryDir.includes('nonexistent')
-    && path.resolve(memoryDir) !== userDir;
+  const userDir = resolveUserMemoryDir();
+  const includeUser = !!path.relative(memoryDir, userDir);
   const [local, global] = await Promise.all([
     scanner.scan(memoryDir, Infinity, {root:workspaceRoot}),
     includeUser ? scanner.scan(userDir, Infinity, {root:workspaceRoot}).catch(() => []) : [],

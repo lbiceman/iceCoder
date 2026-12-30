@@ -534,7 +534,7 @@ export class LLMMemoryExtractor {
   ): Promise<{ writtenPaths: string[]; contradictions: ContradictionInfo[] }> {
     const writtenPaths: string[] = [];
     const contradictions: ContradictionInfo[] = [];
-    const userMemoryDir = path.resolve(process.env.ICE_USER_MEMORY_DIR ?? 'data/user-memory');
+    const userMemoryDir = resolveUserMemoryDir();
 
     if (canCommit && !canCommit()) return { writtenPaths, contradictions };
     await fs.mkdir(memoryDir, { recursive: true });

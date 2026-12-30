@@ -17,6 +17,19 @@ afterEach(() => {
 });
 
 describe('chat-ws-confirm first-win', () => {
+  it('requires an explicit matching receipt reply even when unattended tools are auto-approved', async()=>{
+    const {createToolConfirmHandler,handleConfirmReply,setSessionUnattended}=await import('../../src/web/chat-ws-confirm.js');
+    const sid='recovery', request=createToolConfirmHandler(sid);
+    setSessionUnattended(sid,true,true);
+    try { await expect(request('recovery_receipt',{})).resolves.toBe(false); }
+    finally { setSessionUnattended(sid,false); }
+    const pending=request('recovery_receipt',{operations:['task:abc']});
+    const event=broadcasts[0] as {confirmId:string};
+    handleConfirmReply('',true,sid);
+    handleConfirmReply(event.confirmId,true,'other');
+    handleConfirmReply(event.confirmId,false,sid);
+    await expect(pending).resolves.toBe(false);
+  });
   it('同一 confirmId 第二次 reply 被忽略', async () => {
     const { createToolConfirmHandler, handleConfirmReply } = await import('../../src/web/chat-ws-confirm.js');
     const handler = createToolConfirmHandler('sess-a');

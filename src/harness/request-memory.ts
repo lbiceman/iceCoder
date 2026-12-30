@@ -6,6 +6,7 @@ import { isMemoryPrompt, parseMemoryPrompt, memoryPromptBudget } from './memory-
 import { buildStructuredMemoryItems, currentMemoryNames, fitMemoryPrompt } from './memory-recall-view.js';
 import type { HarnessStepEvent } from './types.js';
 import { relatedTopics, topicScore } from '../memory/file-memory/memory-topic.js';
+import { memoryPrefix } from '../memory/file-memory/memory-workspace-filter.js';
 import { isMemoryLookupOnly } from '../memory/file-memory/memory-lookup.js';
 
 export interface RequestMemory {
@@ -40,7 +41,7 @@ export async function projectMemory(
   const explicit = rows.filter(row => !matched.has(row.filename) && row.evidenceStrength === 'explicit'
     && getMemoryDecayStatus(row) !== 'expired'
     && (row.level === 'hard_rule' || (row.type === 'project' &&
-      /^ws-[a-f0-9]{20}--/.test(row.filename) && relevant(row))))
+      memoryPrefix(row.filename) && relevant(row))))
     .sort((a,b) => Number(b.level === 'hard_rule') - Number(a.level === 'hard_rule')
       || topicScore(topics,b) - topicScore(topics,a)).slice(0, 12);
   // A short but distinctive subject can be the only overlap in a casual question.

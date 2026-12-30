@@ -195,3 +195,44 @@ describe('会话消息交付', () => {
     expect(calls).toBe(2);
   });
 });
+
+it('binds durable receipts to the original delivery key and commit line',async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'ice-delivery-binding-'));
+  try {
+    const store=new ChatReceiptStore(root,'server');
+    const send=async()=>{};
+    const dir=path.join(root,'.delivery-receipts');
+    await store.route('a','payload',send);
+    const [first]=await fs.readdir(dir);
+    const a=await fs.readFile(path.join(dir,first),'utf8');
+    await store.route('b','payload',send);
+    const second=(await fs.readdir(dir)).find(entry=>entry!==first)!;
+    await fs.writeFile(path.join(dir,second),a);
+    expect(await store.lookup('b','server')).toBe('uncertain');
+    const lines=a.split('\n');
+    lines[1]=String(Number(lines[1])-1000);
+    await fs.writeFile(path.join(dir,first),lines.join('\n'));
+    expect(await store.lookup('a','server')).toBe('uncertain');
+  } finally {await fs.rm(root,{recursive:true,force:true});}
+});
+
+it('rechecks a competing in-flight receipt in the same boot without rerouting',async()=>{
+  const root=await fs.mkdtemp(path.join(os.tmpdir(),'ice-delivery-live-'));
+  const {deliveryServerId}=await import('../../src/web/chat-delivery.js');
+  const a=new DeliveryReceipts(root),b=new DeliveryReceipts(root);
+  let start!:()=>void, finish!:()=>void;
+  const running=new Promise<void>(r=>{start=r});
+  const wait=new Promise<void>(r=>{finish=r});
+  let calls=0;
+  const first=a.accept('s','id','data', async()=>{calls++;start();await wait;});
+  try {
+    await running;
+    const repeat=()=>b.accept('s','id','data',async()=>{calls++});
+    expect(await repeat()).toBe('uncertain');
+    finish();
+    expect(await first).toBe('accepted');
+    expect(await b.lookup('s','id',deliveryServerId)).toBe('accepted');
+    expect(await repeat()).toBe('accepted');
+    expect(calls).toBe(1);
+  } finally {finish();await first;await fs.rm(root,{recursive:true,force:true});}
+});

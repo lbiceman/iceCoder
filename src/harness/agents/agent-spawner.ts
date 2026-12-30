@@ -18,7 +18,7 @@ import { runWithParentLeases } from './parent-write.js';
 import type { ToolCall, UnifiedMessage } from '../../llm/types.js';
 import { ToolExecutor } from '../../tools/tool-executor.js';
 import type { ToolResult } from '../../tools/types.js';
-import { createAgentWorktree, mergeAgentWorktree, removeAgentWorktree, WorktreeConflict, type AgentWorktree } from './agent-worktree.js';
+import { createAgentWorktree, mergeAgentWorktree, removeAgentWorktree, validWritePath, WorktreeConflict, type AgentWorktree } from './agent-worktree.js';
 import { resolveToolPermission } from '../harness-permission-runtime.js';
 import { capturePreTurnWriteSnapshot } from '../intent-checkpoint-turn-snapshot.js';
 import { touchSessionTouchedPaths } from '../intent-checkpoint-store.js';
@@ -264,6 +264,7 @@ export class AgentSpawner {
     return result;
   }
   private readonly checkedOutcomes = new Map<string, AgentTaskOutcome[]>();
+  private readonly foregroundFiles = new Map<string, AgentFileChange[]>();
 
   constructor(private options: AgentSpawnerOptions) {
     this.scheduler = new AgentScheduler(Math.max(1, options.maxConcurrent ?? agentConfig.maxConcurrent), id => this.runs.has(id));
@@ -287,8 +288,21 @@ export class AgentSpawner {
     return this.options.messageId;
   }
 
+  private readonly reservations = new Map<string, string>();
+
+  reserveAgentId(call: ToolCall): string {
+    const id = createAgentId();
+    this.reservations.set(call.id, id);
+    return id;
+  }
+
+  get remainingDelegations(): number {
+    return Math.max(0, this.maxPerRun - this.spawnedThisRun);
+  }
+
   /** 每次主 Harness run 开始时调用：重置本轮派发计数。 */
   beginParentRun(): void {
+    this.reservations.clear();
     this.spawnedThisRun = 0;
     this.parentTurn++;
   }
@@ -300,14 +314,20 @@ export class AgentSpawner {
     this.options = options;
   }
 
-  /** Recover reports only. Old verification results cannot attest to the current files. */
+  /** Recover file manifests, never command evidence from a prior workspace revision. */
   async restoreBackgroundResults(workspaceRoot: string, recoverForeground = false): Promise<void> {
+    this.foregroundFiles.clear();
     await this.reports.restore(workspaceRoot, id => this.runs.has(id) || this.parentAbort.signal.aborted, (meta, pending) => {
       if (!this.finishedViews.has(meta.agentId)) this.finishedViews.set(meta.agentId, toAgentView(meta));
+      if (recoverForeground && !pending && !meta.background && meta.worktreeState !== 'retained') {
+        const files = meta.fileChangeDetails ?? meta.filesChanged;
+        if (files?.length) this.foregroundFiles.set(meta.agentId, files);
+      }
       if (pending && !this.outcomes.has('bg:' + meta.agentId)) {
         this.outcomes.set('bg:' + meta.agentId, {
           agentId: meta.agentId, filesChanged: meta.fileChangeDetails ?? [], evidence: [],
-          requiresInspection: meta.status !== 'completed' || meta.commandRecords?.some(c=>c.pending),
+          requiresInspection: meta.status !== 'completed' || meta.unverified ||
+            meta.statusReason === 'completed_unverified' || meta.commandRecords?.some(c=>c.pending),
         });
       }
     }, recoverForeground);
@@ -444,8 +464,12 @@ export class AgentSpawner {
     // Distinguish an explicit terminal observation from a list or a still-running
     // status. Re-reading a receipt never re-imports edits or verification.
     const checked = this.checkedOutcomes.get(toolCall.id) ?? [];
+    const incomplete = outcome?.requiresInspection || view.status !== 'completed' ||
+      view.interrupted || view.unverified || saved?.statusReason === 'completed_unverified' ||
+      view.worktreeState === 'retained' || view.commands.some(c => c.exitCode === null) ||
+      !(pending?.output || saved?.report || view.reportPreview);
     checked.push({agentId, filesChanged:outcome?.filesChanged ?? [], freshEvidence:[],
-      ...(outcome?.requiresInspection && {requiresInspection:true})});
+      ...(incomplete && {requiresInspection:true})});
     this.checkedOutcomes.set(toolCall.id,checked);
     const full = pending?.output ?? (saved?.report && saved.parentSessionId === this.parentSessionId
       && saved.agentId === agentId ? `[Agent ${agentId}] status=${view.status}\n${saved.report.slice(0, 12000)}` : undefined);
@@ -455,9 +479,24 @@ export class AgentSpawner {
     };
   }
 
-  takeCheckedOutcomes(toolCallId: string): AgentTaskOutcome[] {
+  takeCheckedOutcomes(toolCallId: string, pendingEffects: readonly string[] = []): AgentTaskOutcome[] {
     const results = this.checkedOutcomes.get(toolCallId) ?? [];
     this.checkedOutcomes.delete(toolCallId);
+    // A worker can persist its final report before the parent saves the merge.
+    // Only an explicit check of that exact outstanding ID can recover its edits.
+    for (const result of results) {
+      const { agentId } = result;
+      if (!pendingEffects.includes('task:' + agentId) || !this.reports.visible(agentId)) continue;
+      const files = this.foregroundFiles.get(agentId);
+      if (!files) continue;
+      if (!Array.isArray(files) || !files.every(file => validWritePath(file?.path))) {
+        result.requiresInspection = true;
+        continue;
+      }
+      this.foregroundFiles.delete(agentId);
+      result.filesChanged = files;
+      result.recovered = true;
+    }
     return results;
   }
 
@@ -529,12 +568,12 @@ export class AgentSpawner {
         && run.exploration.signal === exploration.signal && !run.controller.signal.aborted);
       if (active) {
         const shared = await active.exploration?.result;
-        if (shared && !shared.success) return shared;
+        if (shared && (!shared.success || shared.status === 'failed')) return shared;
         return { success: true, output: '[Agent ' + active.agentId + '] Identical exploration shared. '
           + (active.background ? 'Use check_agent for its report.' : 'See the report for task ' + active.parentToolCallId + '.') };
       }
     }
-    if (this.spawnedThisRun >= this.maxPerRun) {
+    if (this.remainingDelegations === 0) {
       return {
         success: false,
         output: '',
@@ -545,7 +584,8 @@ export class AgentSpawner {
     this.spawnedThisRun++;
 
     const now = this.now();
-    const agentId = createAgentId();
+    const agentId = this.reservations.get(toolCall.id) ?? createAgentId();
+    this.reservations.delete(toolCall.id);
     const run: AgentRun = {
       board: this.teamFor(parent.workspaceRoot), resumedFrom, handoff, exploration,
       options: this.options,
@@ -692,7 +732,7 @@ export class AgentSpawner {
       this.backgroundHub.finish(agentId, 'failed', `[Agent ${agentId}] failed: ${String(error)}`);
     });
     return {
-      success: true,
+      success: true, status:'completed', receipt:{operationId:agentId,summary:'launched'},
       output: `[Agent ${agentId}] started in background as ${type.name}. `
         + 'You can keep working; use check_agent to fetch its report, or it will be given to you automatically once it finishes.',
     };
@@ -745,6 +785,7 @@ export class AgentSpawner {
       return await this.finish(run, parent, {
         status: mapped.status,
         completionStatus: result.completionStatus,
+        completionReason: result.completionReason,
         statusReason: mapped.reason,
         report: result.content ?? '',
         rounds: loopState.currentRound,
@@ -1013,6 +1054,7 @@ export class AgentSpawner {
     data: {
       status: AgentTerminalStatus;
       completionStatus?: HarnessResult['completionStatus'];
+      completionReason?: HarnessResult['completionReason'];
       statusReason?: string;
       error?: string;
       report: string;
@@ -1072,17 +1114,22 @@ export class AgentSpawner {
       commands: commands.map(c => ({ command: c.command, exitCode: c.exitCode })),
       leaseRejects: run.leaseRejects.length,
       reportPreview: report.slice(0, AGENT_REPORT_PREVIEW_CHARS),
+      ...(data.completionStatus === 'completed_unverified' && {unverified:true}),
       ...(data.error ? { error: data.error } : {}),
     };
     delete run.view.currentActivity;
 
+    // If the child lacked a local plan, the parent can still match a fresh
+    // command against its own plan. A failed verification cannot grant this.
+    const requiresInspection = data.status !== 'completed' || commands.some(c=>c.pending)
+      || (!!run.view.unverified && data.completionReason !== 'verification_plan_unavailable');
     this.outcomes.set(run.background ? 'bg:' + run.agentId : run.parentToolCallId, {
       agentId: run.agentId,
       filesChanged,
-      requiresInspection: data.status !== 'completed' || commands.some(c=>c.pending),
+      requiresInspection,
       // Preserve the actual file changes on interruption, never let a
       // partial worker's earlier check satisfy parent verification.
-      evidence: run.worktree || data.status !== 'completed' || commands.some(c => c.pending)
+      evidence: run.worktree || requiresInspection
         ? [] : [...run.commands.values()]
         .filter(c => isTerminalClassification(c.classification))
         .map(c => ({ toolCallId: c.toolCallId, classification: c.classification!, writeSeq: c.writeSeq })),
@@ -1126,10 +1173,14 @@ export class AgentSpawner {
     this.finishedViews.set(run.agentId, { ...run.view });
     if (run.background) this.backgroundHub.finish(run.agentId, data.status, output);
     this.emitUpdate(run, parent, true);
+    // success describes delivery of the report. Its untrusted prose cannot
+    // establish whether the worker finished (or settle a sibling's failure).
+    const receipt = { operationId:run.agentId, summary:data.statusReason || data.status,
+      ...(run.resumedFrom && {resumedFrom:run.resumedFrom}) };
     if (run.worktreePaths && run.view.worktreeState !== 'merged') {
-      return { success: false, output, error: data.error || 'Worktree did not merge' };
+      return { success:false, status:'failed', receipt, output, error:data.error || 'Worktree did not merge' };
     }
-    return { success: true, output };
+    return { success:true, status:requiresInspection ? 'failed' : 'completed', receipt, output };
   }
 
   private async persistMeta(run: AgentRun, extra: Partial<AgentMetaRecord> = {}): Promise<void> {

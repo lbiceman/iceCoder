@@ -1,3 +1,4 @@
+import { isBrowserObservation } from '../tools/browser-actions.js';
 import type { ToolCall } from '../llm/types.js';
 import { analyzeShellSandbox } from '../tools/shell-sandbox.js';
 import {
@@ -193,6 +194,9 @@ function confirmDecision(
  * `fs_operation` / `run_command` 在运行时解析参数；其余工具使用元数据 `isDestructive`。
  */
 export function isDestructiveToolCall(tc: ToolCall): boolean {
+  if (tc.name === 'browser') {
+    return !isBrowserObservation(tc.arguments?.action);
+  }
   if (tc.name === 'fs_operation') {
     const op = (tc.arguments as Record<string, any>)?.operation as string | undefined;
     return op ? isDestructiveOperation(op) : false;
@@ -263,6 +267,7 @@ export function collectRepeatedFailures(
  * 例如：`fs_operation (delete)`、`run_command (rm -rf node_modules)`。
  */
 export function formatConfirmToolName(tc: ToolCall): string {
+  if (tc.name === 'browser' && tc.arguments?.action === 'screenshot') return 'browser_screenshot';
   if (tc.name === 'fs_operation') {
     const op = (tc.arguments as Record<string, any>)?.operation as string | undefined;
     return op ? `fs_operation (${op})` : tc.name;

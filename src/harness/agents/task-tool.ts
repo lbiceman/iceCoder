@@ -42,14 +42,8 @@ export function createTaskToolDefinition(
   return {
     name: TASK_TOOL_NAME,
     description: [
-      'Launch a sub-agent that works autonomously on a self-contained task and returns its final report.',
-      'The sub-agent starts with an empty context: it cannot see this conversation, so the prompt must contain everything it needs.',
-      'Several task calls in the same reply run in parallel. By default the call blocks the main agent until the sub-agent finishes.',
-      allowBackground ? 'Set run_in_background:true to return immediately with an agentId and keep working; fetch the result with check_agent, or it will be injected into your next round automatically.'
-        : 'This interface supports foreground tasks only. Submit independent tasks together.',
-      'By default, general agents write in the shared workspace. Prefer isolation=worktree for independent changes based on Git HEAD. Review and verify the integrated result.',
-      '',
-      'Available subagent_type values:',
+      'Delegate without chat history. Batch independent calls in one reply for parallel execution. Verify integrated results.',
+      allowBackground ? 'Waits by default.' : 'Foreground only.',
       typeLines,
     ].join('\n'),
     parameters: {
@@ -57,36 +51,35 @@ export function createTaskToolDefinition(
       properties: {
         description: {
           type: 'string',
-          description: 'Short title (3-8 words) shown on the agent card, e.g. "Fix payment timeout retry".',
+          description: 'Brief card label.',
         },
         prompt: {
           type: 'string',
-          description: 'Complete, self-contained instructions: goal, scope (which paths may be changed), known facts, acceptance criteria, and what the report must contain.',
+          description: 'Goal, allowed paths, literal user constraints, checks and expected report.',
         },
         subagent_type: {
           type: 'string',
           enum: types.map(t => t.name),
-          description: 'Which kind of sub-agent to launch.',
         },
         resume_agent_id: {
           type: 'string',
-          description: 'Continue a stopped agent in this workspace as a fresh task with its handoff. Provide a new prompt and recheck external effects before retrying.',
+          description: 'Resume a stopped worker here with a new prompt. Check prior effects first.',
         },
         isolation: {
           type: 'string', enum: ['shared', 'worktree'],
-          description: 'Use worktree for parallel general agents in Git. Starts from HEAD plus optional context_paths. Clean text edits can merge with unstaged changes. Review conflicts and staged targets in the retained worktree.',
+          description: 'Default shared. Worktree: general only, Git HEAD plus context_paths. Review retained conflicts.',
         },
         context_paths: {
           type:'array', items:{type:'string'}, maxItems:64,
-          description:'Optional read-only tracked files whose uncommitted changes are needed by this worktree. Must be disjoint from write_paths. Checked again on merge.',
+          description:'Worktree only. Read-only tracked edits, disjoint from write_paths.',
         },
         write_paths: {
           type: 'array', items: { type: 'string' }, maxItems: 64,
-          description: 'Required for worktree. Exact relative file names with forward slashes, no globs. Assign disjoint files to parallel agents.',
+          description: 'Worktree only, required there. Exact disjoint relative paths with /, no globs.',
         },
         ...(allowBackground ? { run_in_background: {
           type: 'boolean',
-          description: 'Run the sub-agent in the background: return immediately and receive its result later (via check_agent or automatic injection). Default false.',
+          description: 'Return ID immediately. Results arrive automatically or via check_agent.',
         } } : {}),
       },
       required: ['description', 'prompt', 'subagent_type'],
@@ -97,26 +90,20 @@ export function createTaskToolDefinition(
 export function createCheckAgentToolDefinition(): ToolDefinition {
   return {
     name: CHECK_AGENT_TOOL_NAME,
-    description: [
-      'Check on a sub-agent launched with `task` (mainly run_in_background:true).',
-      'Returns its current status and, once it has finished, its final report.',
-      'Set waitMs to wait up to that many milliseconds for it to finish (0 = check now, max 60000).',
-      'Omit agentId (with waitMs 0) to list every sub-agent started in this session.',
-    ].join('\n'),
+    description: 'Read worker status and final report. Omit IDs to list this session.',
     parameters: {
       type: 'object',
       properties: {
         agentId: {
           type: 'string',
-          description: 'The agentId returned when the background sub-agent was started. Omit to list all agents.',
         },
         agentIds: {
           type: 'array', items: { type: 'string' }, maxItems: 8,
-          description: 'Join up to 8 agents concurrently with one shared waitMs deadline. Use instead of agentId.',
+          description: 'Instead of agentId. Concurrent, shared deadline.',
         },
         waitMs: {
           type: 'number',
-          description: 'Maximum milliseconds to wait for a terminal state (default 0, max 60000).',
+          description: 'Wait 0–60000 ms, default 0.',
         },
       },
     },

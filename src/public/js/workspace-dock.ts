@@ -3,7 +3,7 @@ import { keys } from './models/shortcut-keys.ts';
 import { action, mark } from './views/preview-controls.ts';
 import { createTabStrip, fileTabLabel, groupFor } from './views/workspace-tabs.ts';
 import { createWorkspaceSwitch } from './views/workspace-switch.ts';
-import { previewAddress, previewLabel } from './models/preview-url.ts';
+import { previewAddress, previewLabel, workspaceAddress } from './models/preview-url.ts';
 import { installPreviewLayout } from './preview-layout.ts';
 import { mountPreview } from './app-preview.ts';
 import { mountExecution } from './workspace-execution.ts';
@@ -393,7 +393,7 @@ function createDock() {
     if (target === 'toggle' && active) return activate(active);
     const tool = target === 'toggle' ? 'execution' : target === 'git' || target === 'trees' ||
       target === 'delivery' || target === 'history' || target === 'branches' ? 'review' : target;
-    const url = tool === 'preview' && value ? previewAddress(value) : undefined;
+    const url = tool === 'preview' && value ? workspaceAddress(value) : undefined;
     if (tool === 'preview' && url) {
       const match = tabs.find(t => (t.view?.url || t.lazy?.address) === url.href);
       if (match) return activate(match);
@@ -443,6 +443,8 @@ function createDock() {
     let latest = -1;
     for (const tab of tabs) {
       if (tab.tool === 'terminal') continue;
+      // Never replay web requests or retain private links on a session switch.
+      if (tab.tool === 'preview' && tab.view?.url && !restorableAddress(tab.view.url)) continue;
       if (tab.lastUsed > latest) {
         latest = tab.lastUsed;
         selected = saved.length;

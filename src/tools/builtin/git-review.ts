@@ -15,9 +15,32 @@ export { GitWorkspaceError } from './git-review-errors.js';
 import { GitWorkspaceError, gitErrorMessage, type GitLocale } from './git-review-errors.js';
 import { git, digest, changed, requireRoot } from './git-review-runner.js';
 
-/** One porcelain snapshot for the home page and delivery polling. Keep
- * full staged diffs and index hashes on the review/edit path only. */
-export async function deliveryStatus(root: string) {
+/** Git status --porcelain=v2 -z --no-renames. Skip only the metadata
+ * columns so leading whitespace and newlines in the path survive. */
+function collectFile(row: string, files: ReviewFile[]) {
+  if (row.startsWith('? ')) {
+    files.push({path:row.slice(2), staged:false, status:'?'});
+    return;
+  }
+  const conflict = row.startsWith('u ');
+  if (!conflict && !row.startsWith('1 ')) throw changed();
+  let start = 0;
+  for (let fields = conflict ? 10 : 8; fields > 0; fields--) {
+    start = row.indexOf(' ', start) + 1;
+    if (!start) throw changed();
+  }
+  const path = row.slice(start);
+  if (!path) throw changed();
+  if (conflict) files.push({path, staged:false, status:'U'});
+  else {
+    if (row[2] !== '.') files.push({path, staged:true, status:row[2]});
+    if (row[3] !== '.') files.push({path, staged:false, status:row[3]});
+  }
+}
+
+/** Read branch, commit and paths from the same snapshot. Only the review
+ * path needs file details and the separate staged-index fingerprint. */
+async function statusSnapshot(root: string, files?: ReviewFile[]) {
   await requireRoot(root);
   const raw = await git(root, ['--no-optional-locks','status','--porcelain=v2','-z',
     '--branch','--no-ahead-behind','--no-renames','-uall']);
@@ -25,10 +48,17 @@ export async function deliveryStatus(root: string) {
   for (const row of raw.split('\0')) {
     if (row.startsWith('# branch.oid ')) head = row.slice(13);
     else if (row.startsWith('# branch.head ')) branch = row.slice(14);
-    else if (row && !row.startsWith('# ')) changed++;
+    else if (row && !row.startsWith('# ')) {
+      changed++;
+      if (files) collectFile(row, files);
+    }
   }
   return {branch: !branch || branch === '(detached)' ? 'HEAD' : branch,
     head: head === '(initial)' ? '' : head, changed, revision:digest(raw)};
+}
+
+export function deliveryStatus(root: string) {
+  return statusSnapshot(root);
 }
 
 export async function reviewOverview(root: string) {
@@ -37,23 +67,10 @@ export async function reviewOverview(root: string) {
 }
 
 export async function reviewStatus(root: string) {
-  await requireRoot(root);
-  const raw = await git(root, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--no-renames', '-uall']);
   const files: ReviewFile[] = [];
-  for (const line of raw.split('\0')) {
-    if (!line) continue;
-    const file = line.slice(3);
-    if (/^(?:DD|AU|UD|UA|DU|AA|UU)/.test(line)) {
-      files.push({ path: file, staged: false, status: 'U' });
-      continue;
-    }
-    if (line[0] !== ' ' && line[0] !== '?') files.push({ path: file, staged: true, status: line[0] });
-    if (line[1] !== ' ') files.push({ path: file, staged: false, status: line[1] });
-  }
-  const branch = (await git(root, ['branch', '--show-current'])).trim() || 'HEAD';
-  const head = (await git(root, ['rev-parse', '--verify', 'HEAD']).catch(() => '')).trim();
+  const { branch, head, revision: fileListId } = await statusSnapshot(root, files);
   const index = await git(root, ['diff', '--cached', '--raw', '--no-abbrev', '--no-renames', '-z']);
-  return { branch, head, files, fileListId: digest(raw), workspaceId: digest(root), revision: digest([root, branch, head, index].join('\0')) };
+  return { branch, head, files, fileListId, workspaceId: digest(root), revision: digest([root, branch, head, index].join('\0')) };
 }
 
 /** Resolve exactly the origin associated with the checkout under review. */

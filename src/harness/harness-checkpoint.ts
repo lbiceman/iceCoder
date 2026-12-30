@@ -31,6 +31,7 @@ export interface CheckpointDeps {
 export interface CheckpointRuntimeState {
   interruptedEffects?: string[];
   interruptedTargets?: string[];
+  inspectedVersions?: Map<string, string>;
   taskState: TaskState;
   repoContext: RepoContext;
   failedToolCallSignatures: Map<string, number>;
@@ -67,6 +68,8 @@ export async function saveTaskCheckpoint(
         status,
         pendingTargets: status === 'completed' ? [] : [
           ...(pendingTargets ?? []), ...(runtimeState.interruptedTargets ?? []),
+          // A new process must not inherit the old process's observations.
+          ...(runtimeState.inspectedVersions?.keys() ?? []),
         ],
         pendingEffects: status === 'completed' ? [] : [...new Set([
           ...(pendingEffects ?? []), ...(runtimeState.interruptedEffects ?? []),

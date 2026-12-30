@@ -3,7 +3,7 @@ import path from 'node:path';
 import type { ToolCall } from '../../llm/types.js';
 import { normalizeWorkRelPath } from '../../tools/read-before-edit.js';
 import { collectSessionTouchedPaths } from '../intent-checkpoint-store.js';
-import { classifyRunCommandResult, type RunCommandResultClassification } from '../run-command-result.js';
+import { classifyRunCommandResult, extractRunCommandTaskId, type RunCommandResultClassification } from '../run-command-result.js';
 import { countLineChanges, type AgentCommandRecord, type AgentCommandConflict, type AgentFileChange, type AgentView } from './agent-result.js';
 import type { AgentToolRecorder } from './agent-tool-executors.js';
 import { formatCommandLeaseViolationMessage, type WriteLeaseRegistry, type WriteLeaseHolder } from './write-lease.js';
@@ -15,7 +15,8 @@ interface CommandTracking {
   command: string;
   startedAt: number;
   classification?: RunCommandResultClassification;
-  /** 命令结束（含其自身改动）时的全局写序号 */
+  taskId?: string;
+  /** 以命令开始时的写序号为准。其它写入不能沿用该命令的验收结果。 */
   writeSeq: number;
   /** 命令开始前其它 Agent 租约文件的内容（null = 不存在） */
   foreignLeases: Array<{ absPath: string; content: string | null }>;
@@ -31,7 +32,7 @@ export interface TrackedAgent {
   /** 本 Agent 写过的相对路径 → 是否由命令发现 */
   touched: Map<string, { viaCommand: boolean }>;
   fileStats: Map<string, { additions: number; deletions: number; created: boolean; deleted: boolean }>;
-  commands: Map<string, CommandTracking>;
+  commands: Map<string | symbol, CommandTracking>;
 }
 
 async function readFileOrNull(absPath: string): Promise<string | null> {
@@ -68,13 +69,18 @@ function commandRecordFrom(tracking: CommandTracking): AgentCommandRecord | null
   };
 }
 
-/** 同一命令先后台启动、后 check 到终态时，只保留终态那条。 */
+/** An identical command line may have multiple simultaneous background jobs. */
 export function collectCommandRecords(run: TrackedAgent): AgentCommandRecord[] {
-  const records = [...run.commands.values()]
-    .map(commandRecordFrom)
-    .filter((r): r is AgentCommandRecord => !!r);
-  const terminalCommands = new Set(records.filter(r => !r.pending).map(r => r.command));
-  return records.filter(r => !r.pending || !terminalCommands.has(r.command));
+  const records = new Map<string | CommandTracking, AgentCommandRecord>();
+  for (const command of run.commands.values()) {
+    const record = commandRecordFrom(command);
+    if (!record) continue;
+    const key = command.taskId ?? command;
+    // Reused provider IDs may move earlier entries in the map. A terminal
+    // receipt for a concrete job always wins over its older pending frames.
+    if (!record.pending || records.get(key)?.pending !== false) records.set(key,record);
+  }
+  return [...records.values()];
 }
 
 /** One write sequence per parent, shared by all child runs and parent edits. */
@@ -130,7 +136,6 @@ export class AgentToolTracking {
         continue;
       }
       ownMutation = true;
-      if (kind === 'changed') continue;
       if (!run.touched.has(rel)) run.touched.set(rel, { viaCommand: true });
       if (!run.originals.has(rel) && kind === 'created') run.originals.set(rel, null);
       if (kind === 'deleted' && !run.fileStats.has(rel)) {
@@ -139,8 +144,9 @@ export class AgentToolTracking {
       if (kind === 'created') void this.refreshFileStat(run, rel);
     }
     if (ownMutation) {
+      const current = tracking?.writeSeq === this.writeSeq;
       this.writeSeq++;
-      if (tracking) tracking.writeSeq = this.writeSeq;
+      if (tracking && current) tracking.writeSeq = this.writeSeq;
     }
   }
 
@@ -157,6 +163,13 @@ export class AgentToolTracking {
               content: await readFileOrNull(absPath),
             })),
           );
+          // Provider IDs may repeat in later turns. Keep the earlier invocation
+          // in the log so its outstanding job cannot vanish on reuse.
+          const previous = run.commands.get(toolCall.id);
+          if (previous) {
+            run.commands.delete(toolCall.id);
+            run.commands.set(Symbol(),previous);
+          }
           run.commands.set(toolCall.id, {
             toolCallId: toolCall.id,
             command: String(args.command ?? args.cmd ?? args.action ?? ''),
@@ -177,10 +190,20 @@ export class AgentToolTracking {
           const violations = tracking ? await this.commandLeaseViolations(run, tracking) : [];
           if (toolCall.name === 'run_command') {
             const output = result.success ? result.output : `${result.error ?? ''}\n${result.output}`;
-            const classification = classifyRunCommandResult(toolCall.arguments, output, result.success);
+            const classification = classifyRunCommandResult(toolCall.arguments, output, result.success && !violations.length);
             if (tracking && classification) {
               tracking.classification = classification;
-              tracking.writeSeq = this.writeSeq;
+              if (classification.kind !== 'foreground') {
+                tracking.taskId = extractRunCommandTaskId(toolCall.arguments,output) ?? undefined;
+                if (classification.kind !== 'background_start') {
+                  // A poll does not start a new verification. Without its
+                  // original launch we can display it but cannot reuse it.
+                  const launch = tracking.taskId && [...run.commands.values()].reverse().find(c =>
+                    c.taskId === tracking.taskId && c.classification?.kind === 'background_start');
+                  tracking.writeSeq = launch && launch.command === classification.command ? launch.writeSeq : -1;
+                }
+              }
+              if (violations.length) tracking.writeSeq = -1;
             } else if (tracking) {
               run.commands.delete(toolCall.id);
             }
@@ -245,10 +268,9 @@ export class AgentToolTracking {
       const original = run.originals.has(rel) ? run.originals.get(rel)! : undefined;
       const current = await readFileOrNull(path.resolve(run.workspaceRoot, rel));
       if (original === undefined) {
-        // 命令删掉的已有文件：没有原始内容，只知道被删了
-        if (current === null) {
-          out.push({ path: rel, additions: 0, deletions: 0, deleted: true, ...(meta.viaCommand ? { viaCommand: true } : {}) });
-        }
+        // The inventory proves a change but does not have a line-level baseline.
+        out.push({ path: rel, additions: 0, deletions: 0,
+          ...(current === null ? { deleted:true } : {}), ...(meta.viaCommand ? { viaCommand:true } : {}) });
         continue;
       }
       if (original === current) continue;

@@ -134,8 +134,9 @@ export const ChatModelPicker = (() => {
           });
           const body = await response.json();
           if (!response.ok || !body.success) throw new Error(body.error || t('common.saveFailed'));
-          if ((body.providerId != null && body.providerId !== selection.providerId) ||
-              (body.activeModelName != null && body.activeModelName !== selection.activeModelName)) {
+          // A partial acknowledgement needs the same single read-back as a
+          // lost response. Do not send a message under an unconfirmed label.
+          if (body.providerId !== selection.providerId || body.activeModelName !== selection.activeModelName) {
             throw Error(t('common.saveFailed'));
           }
           cachedProviders = cachedProviders.map(p => p.id === selection.providerId

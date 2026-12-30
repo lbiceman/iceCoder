@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { ToolDefinition } from '../llm/types.js';
-import { catalogFields, outputDescription, schemaLabel } from './tool-catalog.js';
+import { catalogFields, schemaLabels } from './tool-catalog.js';
 
 export type SemanticSearch = (query:string, tools:ToolDefinition[], signal?:AbortSignal) => Promise<ToolDefinition[]>;
 
@@ -29,16 +29,24 @@ function passage(tool:ToolDefinition): SemanticPassage {
  * search threshold. catalogFields excludes argument values and examples. */
 export function semanticPassages(tools: ToolDefinition[]): SemanticPassage[] {
   const docs = tools.map(passage);
+  // Generated operations can have unique names but identical descriptions.
+  // Compare prose without the server prefix, retaining operation names below.
+  const keys = tools.map((tool,i) => tool.description?.replace(/^\[MCP:[^\]]+\]\s*/i,'').trim()
+    .replace(/\s+/g, ' ').toLowerCase() || docs[i].detail);
   const counts = new Map<string,number>();
-  for (const doc of docs) counts.set(doc.detail,(counts.get(doc.detail) ?? 0)+1);
+  for (const key of keys) counts.set(key,(counts.get(key) ?? 0)+1);
+  if (counts.size === tools.length) return docs;
+  const labels = schemaLabels(tools,keys);
   return docs.map((doc,i) => {
-    if (counts.get(doc.detail) === 1) return doc;
+    if (counts.get(keys[i]) === 1) return doc;
     const fields = catalogFields(tools[i]).schema?.replace(/\s+/g,' ').trim();
     if (!fields) return doc;
     // Compare the output schema separately from the common operation
     // description, reusing the same two cached vectors.
-    return {detail: (fields.slice(0,180) + '. ' + doc.detail).slice(0,512),
-      label:schemaLabel(tools[i]) || doc.label, prose:outputDescription(tools[i])};
+    const {label,prose} = labels[i];
+    // Put the distinctive field before common parameter names and instructions.
+    const detail = (label && prose ? label : fields).slice(0,180) + '. ' + doc.detail;
+    return {detail: detail.slice(0,512), label:label || doc.label, prose};
   });
 }
 

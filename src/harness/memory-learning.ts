@@ -10,9 +10,10 @@ const observations = new Map<string, { session: string; at: number }>();
 /** A repeated standalone statement of an actual practice can justify extraction.
  * No transcript is retained. Retries, questions and instructions are not observations. */
 export function independentObservation(scope: string, session: string, text: string) {
-  const statement = text.normalize('NFKC').trim().replace(/[。.！!]+$/, '');
+  const statement = text.normalize('NFKC').trim().replace(/[。.!]+$/, '').replace(/[ \t]+/g, ' ');
   if (!session || session === 'default' || statement.length > 180 || statement.length < 5 ||
       /[?？\n]|怎么|什么|能否|请|帮我|这次|今天|暂时|临时|\b(?:how|what|today|please|this time)\b/i.test(statement) ||
+      /(?:吗|么|呢|行不行|好不好)$|是不是|能不能|可不可以|该不该/u.test(statement) ||
       declinesMemoryWrite(statement) || isMemoryLookupOnly(statement) ||
       !/^(?:我们?|本人)(?:平时|通常|一般|一直|都|常|主要)?(?:用|使用|采用|通过|选择)|^(?:we|i) (?:usually |normally )?(?:use|work with|write in)\b/i.test(statement)) return false;
   const key = fingerprint(scope + '\0' + statement);
@@ -29,9 +30,12 @@ export function independentObservation(scope: string, session: string, text: str
 export function revisionTargets(request: string, rows: MemoryHeader[]) {
   if (!isPreferenceStatement(request) || declinesMemoryWrite(request) || isMemoryLookupOnly(request)) return [];
   const tokens = topicTokens(request);
+  const now = Date.now();
   return rows.filter(row => row.source === 'llm_extract' && (row.type === 'user' || row.type === 'feedback')
-    && row.level !== 'hard_rule' && topicScore(tokens, row) >= 3)
-    .sort((a,b) => topicScore(tokens,b) - topicScore(tokens,a)).slice(0,4);
+    && row.level !== 'hard_rule' && (!row.expiresAtMs || row.expiresAtMs > now))
+    .map(row => ({row, score:topicScore(tokens, row)})).filter(item => item.score >= 3)
+    .sort((a,b) => b.score - a.score || b.row.mtimeMs - a.row.mtimeMs)
+    .slice(0,4).map(item => item.row);
 }
 
 interface Pending { scope: string; topics: Set<string>; done: Promise<void> }

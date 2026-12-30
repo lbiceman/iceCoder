@@ -215,6 +215,14 @@ export const DEFAULT_TOOL_METADATA: Record<string, ToolMetadata> = {
   },
 
   // ── 网络 ──
+  browser: {
+    name: 'browser',
+    isConcurrencySafe: false,
+    isReadOnly: false,
+    isDestructive: true,
+    maxResultSizeChars: 12000,
+    tags: ['network'],
+  },
   fetch_url: {
     name: 'fetch_url',
     isConcurrencySafe: true,

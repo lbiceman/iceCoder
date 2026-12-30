@@ -48,6 +48,20 @@ describe('Git review in a disposable repository', () => {
     git('add','--',file);
     await writeFile(path.join(root,file),'pending');
     expect(await reviewOverview(root)).toEqual({branch,changed:1});
+    expect((await reviewStatus(root)).files).toEqual([
+      {path:file, staged:true, status:'M'}, {path:file, staged:false, status:'M'},
+    ]);
+  });
+
+  it('reads detached HEAD and preserves leading spaces in staged and untracked paths', async () => {
+    git('checkout','--quiet','--detach','HEAD');
+    const name = '  leading name.txt';
+    await writeFile(path.join(root,name),'content');
+    expect(await reviewStatus(root)).toMatchObject({
+      branch:'HEAD',head:git('rev-parse','HEAD').trim(),files:[{path:name,staged:false,status:'?'}],
+    });
+    git('add','--',name);
+    expect((await reviewStatus(root)).files).toEqual([{path:name,staged:true,status:'A'}]);
   });
 
   function fixture(){
@@ -269,6 +283,10 @@ describe('Git review in a disposable repository', () => {
     expect(summarizeChecks({total_count:2,check_runs:[{...check,id:1},{...check,id:1}]},latest,'x').complete).toBe(false);
     expect(summarizeChecks({total_count:1,check_runs:[check]}, {sha:'x',total_count:2,state:'success',
       statuses:[{context:'Test',state:'success'},{context:'test ',state:'success'}]},'x').complete).toBe(false);
+    for(const id of ['missing',0,-1]) {
+      expect(summarizeChecks({total_count:1,check_runs:[{...check,id}]},latest,'x').state).toBe('unknown');
+    }
+    expect(summarizeChecks({total_count:2,check_runs:[check,check]},latest,'x').complete).toBe(false);
     const moved = {sha:'x',total_count:1,statuses:[{context:'lint',state:'success',sha:'old'}]};
     expect(summarizeChecks({total_count:1,check_runs:[check]},moved,'x').complete).toBe(false);
     const summary = summarizeChecks({total_count:3,check_runs:[

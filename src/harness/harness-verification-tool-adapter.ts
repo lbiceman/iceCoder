@@ -60,6 +60,7 @@ export function createHarnessVerificationToolAdapter(
     const outcomes = recordToolOperationOutcomes(state.operationOutcomes, {
       toolCalls: [toolCall],
       messages: state.messages,
+      resultsById: stats.resultsById,
       failedSignatures: stats.failedSignatures,
       policyBlockedSignatures: stats.policyBlockedSignatures,
     });

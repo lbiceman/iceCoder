@@ -36,6 +36,56 @@ describe('process restart continuity', () => {
     return prompt;
   }
 
+  it.each([false,true])('requires human acknowledgement when a receipt is unavailable (%s)', async approved=>{
+    await resume(root,true,'start');
+    const store=new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'});
+    const project=(await store.load())!;
+    const pending=['mcp:one:write','task:missing'];
+    project.extensions.continuity={root,pending};
+    await store.save(project);
+    const confirm=vi.fn(async()=>approved);
+    const harness=new Harness({context:{systemPrompt:'test',tools:[]}, memoryDisabled:true,
+      onConfirm:confirm,loop:{maxRounds:4,signal:new AbortController().signal},sessionId:'restart',sessionDir:dir,workspaceRoot:root,
+      workspaceLock:{lockedRoot:root,referenceReads:[]}},new ToolExecutor(new ToolRegistry()));
+    const result=await harness.run('继续',async()=>({content:'done',finishReason:'stop',
+      usage:{inputTokens:16,outputTokens:10,totalTokens:26,provider:'local'}}));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(confirm).toHaveBeenCalledWith('recovery_receipt',{operations:pending},expect.anything());
+    expect(result.completionStatus).toBe(approved?'completed':'paused');
+    expect((await inspectContinuity((await store.load())!,[])).interrupted).toEqual(approved?[]:pending);
+  });
+
+  it('does not repeat an interrupted command when the next process observes an unrelated job', async () => {
+    const child = spawnSync(process.execPath,['--import','tsx','test/harness/continuity-worker.ts',dir,'command'],
+      {encoding:'utf8',timeout:30000,windowsHide:true});
+    expect(child.status).toBe(71);
+    const store = new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'});
+    const before = (await inspectContinuity((await store.load())!,[])).interrupted;
+    expect(before).toEqual([expect.stringMatching(/^run_command:[0-9a-f]{16}$/)]);
+    const registry = new ToolRegistry();
+    const executed: unknown[] = [];
+    registry.register({definition:{name:'run_command',description:'Check',parameters:{type:'object',properties:{}}},
+      handler: async args => {
+        executed.push(args);
+        return {success:true,output:'{"status":"completed","exitCode":0}'};
+      }});
+    const harness = new Harness({sessionDir:dir,sessionId:'restart',workspaceRoot:root,
+      context:{systemPrompt:'test',tools:registry.getDefinitions()},memoryDisabled:true,skipPermissionChecks:true,
+      skipCompletionGate:true,loop:{maxRounds:5},workspaceLock:{lockedRoot:root,referenceReads:[]}},
+      new ToolExecutor(registry));
+    let n = 0;
+    const result = await harness.run('继续', async () => {
+      const usage = {inputTokens:10,outputTokens:5,totalTokens:15,provider:'local'};
+      return n++ ? {content:'Done',finishReason:'stop',usage} : {content:'',finishReason:'tool_calls',usage,
+        toolCalls:[{id:'poll',name:'run_command',arguments:{action:'check',task_id:'elsewhere'}},
+          {id:'repeat',name:'run_command',arguments:{cmd:'queue private-job-tag'}}]};
+    });
+    expect(executed).toHaveLength(1);
+    expect(executed[0]).toMatchObject({action:'check'});
+    expect(result.completionStatus).toBe('paused');
+    expect((await inspectContinuity((await store.load())!,[])).interrupted).toEqual(before);
+  },30000);
+
   it('preserves the answer but cannot signal success when the final checkpoint fails', async () => {
     const harness = new Harness({
       context:{systemPrompt:'test',tools:[]},loop:{maxRounds:2},

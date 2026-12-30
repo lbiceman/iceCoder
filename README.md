@@ -140,6 +140,14 @@ Agents use ripgrep for text and can look up JS/TS symbols by name with the built
 
 **Context** shows estimated token use of saved messages, the latest available compaction counts, and recalled memory sources. Each Harness run keeps its model window across asynchronous calls. Recall and reinjection share a budget that includes metadata and formatting.
 
+**Preview** opens web links from chat, the terminal, PRs and CI in the right-hand panel. Enter a web address, a local port or a Bing search. The desktop app uses Electron's built-in browser with tabs, history, reload, narrow view and a console. The arrow opens the current address in your default browser. Web and mobile use a restricted frame, which some sites block.
+
+On desktop, ask the agent to open a page, inspect visible text and controls, scroll, fill a form or check recent console messages. The `browser` tool works in the current session's visible tab. Clicks, form inputs and submissions use the usual confirmation policy. Page text and console output may enter the conversation. Avoid pages containing secrets. Browser storage is isolated by session and is temporary.
+
+Network diagnostics expose only the origin, method, resource type and status of recent requests. Screenshot analysis requires separate approval. Check the page for private information first. The configured vision model receives the visible area of the page, and the chat keeps the analysis text.
+
+After a click or submission, the agent should inspect the original tab and verify the actual outcome. If the page appears unchanged, the tab closes or the reply is lost, check the result on the original site before confirming completion. This helps prevent duplicate submissions.
+
 ### Scheduled tasks
 
 Create them on the **Tasks** page or with the **`scheduled_task`** tool. A schedule is an interval, a daily/weekly/monthly clock time, or a single run. Each task owns a session, listed under **task sessions** in the sidebar.

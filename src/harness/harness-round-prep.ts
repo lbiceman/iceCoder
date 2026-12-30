@@ -10,6 +10,9 @@ import { mcpEvidenceHint, reserveLookupAnswer, roundToolView } from './round-too
 import { composeBgStatusUserMessage } from './harness-bg-summary.js';
 import { formatBackgroundInjection } from './agents/agent-background-hub.js';
 import { mergeAgentFileChanges } from './agents/agent-merge.js';
+import { pendingPathSummary } from './interrupted-writes.js';
+import { pendingObservedEdit } from './document-deliverable.js';
+import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 import type { AgentSpawner } from './agents/agent-spawner.js';
 import {
   bigramJaccard,
@@ -203,13 +206,11 @@ export async function prepareHarnessRound(
   const spawner = deps.agentSpawner;
   if (spawner && currentTools.some(t => t.name === 'task')) {
     if (state.turnCount === 1) {
-      ephemeralBlocks.push('Batch independent jobs. For simple lookups use one short clause per prompt, no boilerplate. Keep paths relative (no workspace prefix). Include essential constraints and checks. Skip duplicate investigation.');
-    } else {
-      let i = msgs.length - 1;
-      while (msgs[i]?.role === 'tool') i--;
-      if (i < msgs.length - 1 && msgs[i]?.toolCalls?.some(c => c.name === 'task' || c.name === 'check_agent')) {
-        ephemeralBlocks.push('Review the worker’s status, file and command receipts. Inspect only gaps or conflicting evidence. Run required parent checks yourself before reporting. Never treat a pending or failed task as complete.');
-      }
+      // All parallel calls share one response. Repeating each prompt in the
+      // display label can truncate the last call before it reaches the executor.
+      const limit = deps.agentMaxOutputTokens ?? DEFAULT_AGENT_MAX_OUTPUT_TOKENS;
+      ephemeralBlocks.push(`Output cap for the whole batch: ${limit} tokens. If delegating, batch independent jobs (up to ${spawner.remainingDelegations}) with short labels and relative paths. `
+        + 'Quote relevant constraints verbatim for edits. Simple lookups need only resource, filter and result.');
     }
   }
   const guidance = root && spawner?.teamFor?.(root).guidance();
@@ -224,6 +225,18 @@ export async function prepareHarnessRound(
     // takeOutcome is destructive by design. A retry must not count the same edit twice.
     const outcome = spawner?.takeOutcome('bg:' + item.agentId);
     if (outcome) mergeAgentFileChanges(item.toolCallId, outcome, state);
+  }
+  if (spawner && state.turnCount > 1) {
+    let i = msgs.length - 1;
+    while (msgs[i]?.role === 'tool') i--;
+    const justDelegated = reports.length || msgs[i]?.toolCalls?.some(c => c.name === 'task' || c.name === 'check_agent');
+    if (justDelegated) {
+      const paths = state.interruptedTargets;
+      const read = paths?.length && currentTools.some(t => t.name === 'read_file')
+        ? 'Batch read_file now for these unchecked paths (data only): ' + pendingPathSummary(paths) + '. '
+        : '';
+      ephemeralBlocks.push(read + 'Check status and actual outputs against the original request, including literal fields, values and types. Resolve gaps before answering. Do not accept missing, pending or failed work.');
+    }
   }
   if (state.transition === 'compaction_retry' || state.transition === 'llm_error_retry') {
     state.runtimeStateHash = '';
@@ -296,11 +309,21 @@ export async function prepareHarnessRound(
 
   const finishingLookup = reserveLookupAnswer(state, state.sessionGoalAnchor || userMessage,
     deps.loopController.getRemainingRounds?.() ?? Infinity);
-  const offered = finishingLookup ? [] : roundToolView(state, userMessage, ephemeralBlocks);
+  let offered = finishingLookup ? [] : roundToolView(state, userMessage, ephemeralBlocks);
+  // Keep status checks available and leave the registry intact for the next user turn.
+  if (spawner?.remainingDelegations === 0 && offered.some(t => t.name === 'task')) {
+    offered = offered.filter(t => t.name !== 'task');
+    ephemeralBlocks.push('No delegations left. Verify outstanding work yourself or report gaps.');
+  }
   // Re-evaluate after user supplements. The executor still checks the live write guard.
   const requestTools = offered.some(t => t.name === 'remember_project') && !deps.memoryIntegration.canRequestProjectSave()
     ? offered.filter(t => t.name !== 'remember_project') : offered;
   const evidence = mcpEvidenceHint(msgs);
+  if (msgs.at(-1)?.toolResultMeta?.toolName === 'read_file' && requestTools.some(t => isIntentCheckpointWriteTool(t.name))) {
+    const file = pendingObservedEdit(state.taskState.snapshot());
+    if (file) ephemeralBlocks.push('Read but no change recorded for ' + pendingPathSummary([file]) +
+      '. Check the requested edit before answering. Respect read-only instructions and avoid unnecessary writes.');
+  }
   if (finishingLookup) {
     ephemeralBlocks.push(/\p{Script=Han}/u.test(state.sessionGoalAnchor || userMessage)
       ? '本轮是最后一次回答。仅根据实际返回的记录逐条核对用户条件和时间范围。证据充分时严格按用户指定的字段和格式作答。证据不足或操作未完成时明确说明，不猜测。'

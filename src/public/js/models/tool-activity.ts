@@ -38,7 +38,7 @@ function displayTarget(tool: ActivityTool) {
   const raw = String((tool && (tool.target || tool.detail)) || '').trim();
   if (!raw) return '';
   const name = (tool && tool.toolName) || '';
-  if (name === 'run_command' || name === 'grep' || name === 'glob' || name === 'web_search' || name === 'fetch_url' || name === 'task') {
+  if (name === 'run_command' || name === 'grep' || name === 'glob' || name === 'web_search' || name === 'fetch_url' || name === 'browser' || name === 'task') {
     return clamp40(raw);
   }
   return shortPath(raw);
@@ -90,6 +90,7 @@ const CONTEXT_SEARCH_TOOLS: Readonly<Record<string, boolean>> = { glob: true, gr
 export function extractToolTarget(toolName: string, args: ToolArgs) {
   try {
     if (!args || typeof args !== 'object') return '';
+    if (toolName === 'browser') return String(args.url || args.action || '');
     if (toolName === 'run_command') return String(args.command || '');
     if (Object.hasOwn(CONTEXT_SEARCH_TOOLS, toolName)) {
       const pattern = args.pattern || args.glob || args.query || '';
@@ -152,7 +153,7 @@ export function inferToolIntent(tool: ActivityTool) {
   if (name === 'fs_operation') return inferFsOperationIntent(tool);
   if (name === 'undo_edit') return t('etl.undo', undefined);
   if (name === 'run_command') return target || t('etl.runCommand', undefined);
-  if (name === 'fetch_url' || name === 'web_search') return target ? t('etl.queryTarget', { target }) : t('etl.queryWeb', undefined);
+  if (name === 'browser' || name === 'fetch_url' || name === 'web_search') return target ? t('etl.queryTarget', { target }) : t('etl.queryWeb', undefined);
   if (name === 'git') return target ? `git ${target}` : 'git';
   if (name === 'task') return target ? t('etl.delegateTarget', { target }) : t('etl.delegate', undefined);
   if (name === 'env_info') return t('etl.env', undefined);

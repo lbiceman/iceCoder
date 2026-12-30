@@ -18,6 +18,22 @@ const api = {
     return () => ipcRenderer.removeListener(IPC.SCREEN_PING_PASTE, listener);
   },
 
+  webPreview: {
+    onOpen: (cb: (sessionId: string, url: string) => void) => {
+      const listener = (_event: IpcRendererEvent, sessionId: string, url: string) => cb(sessionId, url);
+      ipcRenderer.on(IPC.WEB_PREVIEW_OPEN, listener);
+      return () => ipcRenderer.removeListener(IPC.WEB_PREVIEW_OPEN, listener);
+    },
+    send: (id: number, action: string, value?: unknown) => ipcRenderer.send(IPC.WEB_PREVIEW, id, action, value),
+    subscribe: (id: number, cb: (state: unknown) => void) => {
+      const listener = (_event: IpcRendererEvent, target: number, state: unknown) => {
+        if (target === id) cb(state);
+      };
+      ipcRenderer.on(IPC.WEB_PREVIEW_STATE, listener);
+      return () => ipcRenderer.removeListener(IPC.WEB_PREVIEW_STATE, listener);
+    },
+  },
+
   /** 工作区。 */
   pickProjectDirectory: (locale?: string): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_PICK, 'session', locale),
   pickWorkspace: (): Promise<string | null> => ipcRenderer.invoke(IPC.WORKSPACE_PICK),

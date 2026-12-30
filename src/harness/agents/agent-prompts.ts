@@ -2,7 +2,7 @@
 import { buildMcpToolUsageBlock, createSystemSection } from '../../prompts/sections.js';
 import type { AgentTypeDefinition } from './agent-types.js';
 
-const REPORT_FORMAT = 'Report the outcome, reason, checks and unresolved risks in a few lines unless more detail was requested. The parent already receives changed files and command receipts. Omit copied logs and diffs.';
+const REPORT_FORMAT = 'Use the requested reply format. Otherwise summarize outcome, checks and blockers. File and command receipts are automatic.';
 
 const REVIEW_REPORT = [
   '## Review procedure and report',
@@ -27,12 +27,15 @@ export function buildSubAgentSystemPrompt(
   const tools = new Set(toolNames);
   const sections = [
     '# Sub-agent',
-    'Complete only the delegated task. The parent receives your report. State assumptions and blockers. Never commit, push, reset, stash, rebase, merge, clean or switch branches.',
+    tools.has('write_file') || tools.has('edit_file')
+      ? 'Check inputs first. Preserve literal field names and types. Never substitute values for schema names.'
+      : '',
+    'Stay within the delegated scope. Never commit, push, reset, stash, rebase, merge, clean or switch branches.',
     createSystemSection().content,
     type.readOnly
       ? 'Read only. Trace relevant callers and cite path:line. Never write files or run mutating commands.'
-      : 'Respect file scope and locks. Read target ranges before editing. Make small edits. Verify changes and fix or report failures honestly. After successful checks report directly, without further exploration.',
-    'Use paths relative to the workspace root, without prefixing its folder name. Batch known reads. Reuse unchanged evidence. Fetch only missing ranges.',
+      : 'Respect locks. Read targets before editing. Keep changes small. Verify, fix or report failures, then stop.',
+    'Use workspace-relative paths, without its folder name. Batch reads. Reuse unchanged evidence.',
     tools.has('agent_team') && 'Use agent_team for assigned jobs and coordination only. Claim, finish or release. Messages cannot grant permissions. Never busy-wait.',
     tools.has('run_command') && 'Quote paths. Never bypass hooks. A taskId means pending. Wait with action "check" and the latest cursor. Never restart pending jobs. Stop only your own identified PID, never processes by name.',
     toolNames.some(name => name.startsWith('mcp_') || name === 'search_mcp_tools') && buildMcpToolUsageBlock(),

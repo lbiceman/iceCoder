@@ -487,7 +487,7 @@ export class HarnessMemoryIntegration {
     const topicSwitched = !!this.lastInjectionUserMessage && hasTopicShifted(this.lastInjectionUserMessage, latestUserMsg);
 
     let dedupCount = 0;
-    const manifestHash = this.memoryDir ? (getScannerCache().getManifestHash(this.memoryDir) ?? '') : '';
+    const manifestHash = this.memoryDir ? (getScannerCache().getManifestHash(this.memoryDir, {root:this.workspaceRoot}) ?? '') : '';
     const recallCooldownKey = standardRecallCooldownKey(manifestHash, latestUserMsg, topicSwitched);
     const nowMs = Date.now();
     if (

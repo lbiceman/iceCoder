@@ -33,6 +33,13 @@ function promptYesNo(question: string, signal?: AbortSignal): Promise<boolean> {
 export function createCliOnConfirm(spinner?: CliConfirmSpinner) {
   return async (toolName: string, toolArgs: Record<string, unknown>, signal?: AbortSignal): Promise<boolean> => queuedConfirm(async () => {
     spinner?.stop();
+    if (toolName === 'browser_screenshot') {
+      return promptYesNo('将右侧浏览器可见区域发送给视觉模型？请先检查敏感信息。(y/N) ', signal);
+    }
+    if (toolName === 'recovery_receipt') {
+      console.log('中断操作尚无可核对的回执', JSON.stringify(toolArgs, null, 2));
+      return promptYesNo('已在外部核实所列操作全部完成？确认后将继续，不会重做。(y/N) ', signal);
+    }
     if (toolName === 'mcp_input') {
       console.log('MCP 服务请求确认', JSON.stringify(toolArgs, null, 2));
       return promptYesNo('仅本次向该服务发送该字段为 true 并继续？(y/N) ', signal);

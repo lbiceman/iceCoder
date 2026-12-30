@@ -44,6 +44,7 @@ try{
       let releaseFirstSwitch: () => void;
       const firstSwitch = new Promise<void>(resolve => { releaseFirstSwitch = resolve; });
       const answers: boolean[] = [];
+      const receiptAnswers: {id:string; approved:boolean}[] = [];
       if (width === 1280) {
         await page.context().grantPermissions(['clipboard-read','clipboard-write']);
         // Electron's contextBridge freezes the exposed object.
@@ -74,6 +75,9 @@ try{
           const message = JSON.parse(raw.toString());
           if (message.type === 'message') messagesSent++;
           if (message.confirmId === 'mcp-ui') answers.push(message.approved);
+          if (message.confirmId?.startsWith('receipt-ui-')) {
+            receiptAnswers.push({id:message.confirmId,approved:message.approved});
+          }
           if (message.type === 'switch_session') ws.send(JSON.stringify({type:'session_switched',ok:true,
             sessionId:message.sessionId,workspaceRoot:'D:/projects/checkout',defaultWorkDir:'D:/projects/checkout'}));
         });
@@ -88,6 +92,8 @@ try{
             'localStorage.setItem("preview-demo","ok"); document.querySelector("main").textContent="Local module loaded";'});
           return route.fulfill({contentType:'text/html',body:'<main></main><script type="module" src="/entry.js"></script>'});
         }
+        if (url.origin === 'https://docs.example.org') return route.fulfill({contentType:'text/html',body:
+          '<main>Documentation</main><input aria-label="draft">'});
         if (url.origin !== spaOrigin) return route.abort();
         if (url.pathname.endsWith('/context-insights')) return route.fulfill({ json: {
           tokens: { conversation: 123, tools: 200, memory: 2, summary: 5, runtime: 6 },
@@ -561,13 +567,37 @@ try{
           assert.equal(await composer.inputValue(),'保留输入');
           await expand.click();
           await dock.waitFor();
-          // Simulate a rendered assistant link and verify that re-opening it reuses the same frame.
+          // Use the installed Markdown renderer, including in the production bundle.
           await page.locator('#chat-messages').evaluate(messages => {
-            const link = document.createElement('a');
-            link.href = 'http://127.0.0.1:52123/orders';
-            link.textContent = 'Order preview';
-            messages.append(link);
+            const reply = document.createElement('div');
+            reply.id = 'references';
+            reply.innerHTML = (window as any).ChatMarkdown.render(
+              '[Order preview](http://127.0.0.1:52123/orders) 参考素材 docs.example.org/guide，' +
+              '[更多](https://docs.example.org/guide?mode=full#examples)。');
+            messages.append(reply);
           });
+          const guide = page.getByRole('link',{name:'docs.example.org/guide'});
+          const doc = dock.frameLocator('iframe:visible');
+          await collapse.click();
+          await guide.click();
+          await doc.getByText('Documentation').waitFor();
+          await doc.getByLabel('draft').fill('keep this');
+          assert.equal(await dock.locator('iframe:visible').getAttribute('referrerpolicy'),'no-referrer');
+          assert.equal(await dock.locator('iframe:visible').getAttribute('sandbox'),'allow-scripts allow-forms');
+          await page.getByRole('link',{name:'更多',exact:true}).click();
+          await dock.locator('iframe[src*="mode=full"]:visible').waitFor();
+          await doc.getByText('Documentation').waitFor();
+          assert.equal(await dock.locator('.preview-address input:visible').inputValue(),'https://docs.example.org/guide?mode=full#examples');
+          assert.equal(await dock.locator('a[data-open-external]:visible').getAttribute('href'),'https://docs.example.org/guide?mode=full#examples');
+          assert.equal(await doc.getByLabel('draft').inputValue(),'');
+          await guide.press('Enter');
+          await dock.locator('iframe[src$="/guide"]:visible').waitFor();
+          assert.equal(await doc.getByLabel('draft').inputValue(),'keep this');
+          assert.equal(await dock.getByRole('tab').count(),3);
+          assert.equal(await composer.inputValue(),'保留输入');
+          assert.equal(page.context().pages().length,1);
+          await dock.getByRole('tab').last().press('Delete');
+          await dock.getByRole('tab').last().press('Delete');
           const local = page.getByRole('link',{name:'Order preview'});
           await local.click();
           await local.click();
@@ -575,7 +605,7 @@ try{
           assert.equal(await dock.locator('[aria-selected=true]').textContent(),'orders · 52123');
           await dock.getByRole('button',{name:/插入对话|Insert preview/}).click();
           assert.equal(await composer.inputValue(), '保留输入 http://127.0.0.1:52123/orders ');
-          await local.evaluate(el=>el.remove());
+          await page.locator('#references').evaluate(el=>el.remove());
           await dock.getByRole('tab').last().press('Delete');
         } else {
           assert.equal((await dock.boundingBox())!.width, width);
@@ -638,6 +668,26 @@ try{
         }
         await dock.locator('[data-line="2"]').click();
         await dock.locator('[data-tool=terminal]').click();
+        if (width === 1280) {
+          const row = dock.locator('.xterm-rows > div').filter({hasText:'http://'}).first();
+          const point = await row.evaluate(el => {
+            const text = document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+            for (let n=text.nextNode();n;n=text.nextNode()) {
+              const i = n.textContent?.indexOf('http://') ?? -1;
+              if (i < 0) continue;
+              const range = new Range();
+              range.setStart(n, i);
+              range.setEnd(n,i+4);
+              const r = range.getBoundingClientRect();
+              return {x:r.x+r.width/2,y:r.y+r.height/2};
+            }
+            throw new Error('Missing terminal URL');
+          });
+          await page.mouse.move(point.x,point.y);
+          await page.mouse.click(point.x,point.y);
+          await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
+          await dock.locator('[data-tool=terminal]').click();
+        }
         await dock.locator('.workspace-open-app').click();
         await dock.frameLocator('iframe').getByText('Local module loaded').waitFor();
         const allTabs = dock.locator('.preview-tabs [role=tab]');
@@ -822,6 +872,22 @@ try{
           await page.locator('.modal-overlay').waitFor({state:'detached'});
           assert.deepEqual(answers,[false]);
           console.log('PASS MCP confirmation defaults to refusal');
+          for (const approve of [false, true]) {
+            const confirmId = 'receipt-ui-' + Number(approve);
+            const operations = ['task:worker-one', 'mcp:service:update:unknown-123456789abc'];
+            sendMode!({type:'confirm',confirmId,toolName:'recovery_receipt',args:{operations}});
+            const dialog = page.locator('.modal-body').filter({hasText:operations[0]});
+            await dialog.waitFor();
+            assert((await dialog.innerText()).includes(operations[1]));
+            assert.equal(await page.locator('.modal-btn:not(.danger):focus').count(), 1);
+            if (approve) await page.locator('.modal-btn.danger').click();
+            else await page.keyboard.press('Enter');
+            await page.locator('.modal-overlay').waitFor({state:'detached'});
+          }
+          assert.deepEqual(receiptAnswers, [
+            {id:'receipt-ui-0',approved:false}, {id:'receipt-ui-1',approved:true},
+          ]);
+          console.log('PASS interrupted operations require explicit confirmation for the matching request');
         }
       }
       assert.deepEqual(errors, []);
@@ -976,10 +1042,11 @@ try{
         const req=route.request();
         const url=new URL(req.url());
         if(url.origin==='http://127.0.0.1:52123')return route.fulfill({contentType:'text/html',body:'<main>Local fixture</main><input aria-label="draft">'});
+        if(url.origin==='https://github.com')return route.fulfill({contentType:'text/html',body:'<main>GitHub fixture</main>'});
         if(url.origin!==origin)return route.abort();
         if(url.pathname==='/workbench-test')return route.fulfill({contentType:'text/html',body:
           '<!doctype html><html lang="zh-CN" data-theme="'+(width>720?'dark':'light')+'" data-shell="'+(width>720?'desktop':'mobile')+'"><meta charset="utf-8"><link rel="stylesheet" href="/css/style.css"><textarea id="chat-input"></textarea>'+
-          '<script type="module">import {openReview} from "/js/review-panel.ts";window.review=openReview;window.sid="s1";window.ChatSessionStore={getActiveSessionId:()=>window.sid,onChange:f=>window.changed=f,offChange:()=>{}};openReview("delivery");</script>'});
+          '<script type="module">import "/js/review-actions.ts";import {openReview} from "/js/review-panel.ts";window.review=openReview;window.sid="s1";window.ChatSessionStore={getActiveSessionId:()=>window.sid,onChange:f=>window.changed=f,offChange:()=>{}};openReview("delivery");</script>'});
         if(url.pathname==='/api/sessions/s2/agents/child/messages' && req.method()==='POST'){
           const payload=req.postDataJSON();
           assert.equal(req.headers()['x-ice-team'],'1');
@@ -1033,6 +1100,7 @@ try{
       await panel.locator('.ir-ci-state button').click();
       const baseline = reads;
       const watch = await panel.locator('.ir-ci-state button').elementHandle();
+      assert(watch, 'CI watch control should be mounted before the retry');
       failNextRead = true;
       await page.clock.fastForward(46_000);
       await panel.locator('.ir-feedback').filter({hasText:'CI temporarily unavailable'}).waitFor();
@@ -1144,10 +1212,20 @@ try{
       await follow.locator('[data-state=ok]').waitFor();
       assert.equal(posts,1);
       assert.equal(await page.locator('#chat-input').inputValue(),draft);
+      for (const target of ['a.ir-run', '.ir-delivery a:not(.ir-run)']) {
+        const link = panel.locator(target).first();
+        const href = await link.getAttribute('href');
+        await link.click();
+        await page.frameLocator('.workspace-dock iframe:visible').getByText('GitHub fixture').waitFor();
+        assert.equal(await page.locator('.preview-address input:visible').inputValue(),href);
+        assert.equal(page.context().pages().length,1);
+        await closeActiveTab(page);
+        await panel.waitFor();
+      }
       await page.evaluate(()=> (window as any).review('preview'));
       const dock = page.locator('.app-preview');
       const input=dock.locator('.preview-address input:visible');
-      await input.fill('https://remote.invalid');
+      await input.fill('https://account:password@remote.invalid');
       await input.press('Enter');
       await dock.getByRole('alert').waitFor();
       assert.equal(await dock.locator('iframe').count(),0);

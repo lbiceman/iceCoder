@@ -152,7 +152,7 @@ export async function startServerProcess(
   const child = spawn(bin, [entry], {
     cwd: opts.cwd,
     env,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     windowsHide: true,
     shell: false,
   });

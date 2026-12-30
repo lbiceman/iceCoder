@@ -37,6 +37,7 @@ import { StopHookManager } from './stop-hooks.js';
 import { sessionContextWriteEpoch } from './session-context-write-gate.js';
 import { isMemoryPrompt } from './memory-prompt-budget.js';
 import { HarnessMemoryIntegration } from './harness-memory.js';
+import { isPendingTask } from './interrupted-writes.js';
 import { TaskState } from './task-state.js';
 import { RepoContext } from './repo-context.js';
 import { resolveSessionGoalAnchor, isPoisonedGoal } from './session-goal-anchor.js';
@@ -556,10 +557,11 @@ export class Harness {
     phases.tools.lockedWorkspaceRoot = lockedWorkspaceRoot;
     phases.tools.referenceReads = referenceReads;
     const spawner = this.config.agentSpawner;
+    let delegationConfig = this.config;
     if (spawner) {
       spawner.beginParentRun();
       await spawner.restoreBackgroundResults(workspaceRoot,
-        !!projectCheckpoint && !!continuityOf(projectCheckpoint)?.pending.includes('task'));
+        !!projectCheckpoint && !!continuityOf(projectCheckpoint)?.pending.some(isPendingTask));
       phases.prep.mailbox = spawner.teamFor(workspaceRoot).mailbox('parent');
       const parentToolExecutor = this.toolExecutor;
       const timeout = this.config.loop.timeout;
@@ -568,7 +570,7 @@ export class Harness {
         parentToolExecutor,
         (toolCall) =>
           spawner.runTask(toolCall, {
-            config: this.config,
+            config: delegationConfig,
             sharedBudget: this.loopController.budget?.forWorker(this.loopController.getLiveApiPromptTokens()),
             toolExecutor: parentToolExecutor,
             workspaceRoot,
@@ -830,6 +832,11 @@ export class Harness {
 
     // Resolve after notes and both checkpoint formats have finalized the active goal.
     state.tools = scopeMcpCatalog(tools, userMessage, state.sessionGoalAnchor);
+    // Workers inherit the narrowed catalog even if the delegated prompt omits
+    // a restriction. Freeze this run's scope before discovery pages replace state.tools.
+    if (spawner && state.tools !== tools) {
+      delegationConfig = { ...this.config, context: { ...this.config.context, tools: state.tools } };
+    }
     if (shouldDeferMcp(tools, this.config.loop.maxContextTokens) && state.tools.some(t => t.name.startsWith('mcp_'))) {
       phases.tools.toolExecutor = new McpDiscoveryExecutor(phases.tools.toolExecutor, state.tools, next => {
         state.tools = next;

@@ -34,7 +34,7 @@ export const DEFAULT_ENTRYPOINT_NAME = 'MEMORY.md';
 
 /** 解析用户记忆目录绝对路径（尊重 ICE_USER_MEMORY_DIR） */
 export function resolveUserMemoryDir(): string {
-  return path.resolve(process.env.ICE_USER_MEMORY_DIR ?? DEFAULT_USER_MEMORY_DIR);
+  return path.resolve(process.env.ICE_USER_MEMORY_DIR?.trim() || path.join(getRuntimeDataDir(), 'user-memory'));
 }
 
 /** 统一归档根目录：`{dataDir}/memory-evicted` */

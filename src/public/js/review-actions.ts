@@ -1,8 +1,14 @@
 import { getLocale, t } from './i18n.ts';
-import { current, button, el, showWorkspace } from './review-ui.ts';
-import { previewAddress } from './models/preview-url.ts';
+import { current, button, el, showWorkspace, tr } from './review-ui.ts';
+import { workspaceAddress } from './models/preview-url.ts';
 import { sourceLocation } from './models/source-location.ts';
 import { openQuickSearch } from './workspace-search.ts';
+
+window.iceDesktop?.webPreview?.onOpen((session, raw) => {
+  if (session !== current() || !['chat', 'work', 'workChat'].includes(document.body.dataset.page)) return;
+  const url = workspaceAddress(raw);
+  if (url) void showWorkspace('preview', url.href);
+});
 
 export async function openProject() {
   const previous = current();
@@ -96,12 +102,22 @@ document.addEventListener('click', event => {
     void showWorkspace(tool);
     return;
   }
-  const link = !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey
-    ? target.closest<HTMLAnchorElement>('#chat-messages a[href]') : null;
-  const local = link && previewAddress(link.href);
-  if (target.closest('[data-app-preview]') || local) {
+  // Delegate once for live replies, restored history, and review/CI links.
+  // Downloads, relative routes and the preview's explicit pop-out stay native.
+  const link = target.closest<HTMLAnchorElement>('a[href]:not([download], [data-open-external])');
+  if (link && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+    const raw = link.getAttribute('href')?.trim() || '';
+    if (/^https?:\/\//i.test(raw)) {
+      event.preventDefault();
+      const url = workspaceAddress(raw);
+      if (url) void showWorkspace('preview', url.href);
+      else window.UI?.notify?.(tr('无法预览此地址。', 'This address cannot be previewed.'), 'warning');
+      return;
+    }
+  }
+  if (target.closest('[data-app-preview]')) {
     event.preventDefault();
-    void showWorkspace('preview', local?.href);
+    void showWorkspace('preview');
     return;
   }
   const b = event.target instanceof Element && event.target.closest<HTMLButtonElement>('.ice-current-project, .ice-start-actions button');

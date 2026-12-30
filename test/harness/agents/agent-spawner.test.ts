@@ -24,7 +24,7 @@ import {
 } from '../../../src/harness/agents/agent-spawner.js';
 import { WriteLeaseRegistry } from '../../../src/harness/agents/write-lease.js';
 import { AgentBackgroundHub } from '../../../src/harness/agents/agent-background-hub.js';
-import { deleteAgentRecordsForMessages, loadAgentMeta, loadAgentMessages } from '../../../src/harness/agents/agent-store.js';
+import { deleteAgentRecordsForMessages, loadAgentMeta, loadAgentMessages, saveAgentMeta } from '../../../src/harness/agents/agent-store.js';
 import { hasFileBeenRead, markFileRead } from '../../../src/tools/read-before-edit.js';
 
 // ─── helpers ───
@@ -189,7 +189,8 @@ describe('task 工具暴露', () => {
   it('runs only complete siblings and omits a truncated argument prefix from subsequent requests',async()=>{
     const spawner=new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
       persist:false,backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final('valid report')})});
-    const harness=new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+    const harness=new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true,
+      loop:{maxRounds:4,maxOutputTokens:480}}),makeWorkspaceExecutor(root));
     const sent:string[]=[];
     await harness.run('Inspect independently',async messages=>{
       sent.push(JSON.stringify(messages));
@@ -197,9 +198,27 @@ describe('task 工具暴露', () => {
         {id:'partial',name:'task',args:{raw:'{"prompt":"incomplete-fragment'}}]) : final('reviewed');
     });
     expect(spawner.listViews()).toHaveLength(1);
+    expect(sent[0]).toContain('Output cap for the whole batch: 480 tokens');
+    expect(sent[1]).not.toContain('Output cap for the whole batch');
     expect(sent[1]).toContain('valid report');
     expect(sent[1]).toContain('Incomplete JSON');
     expect(sent[1]).not.toContain('incomplete-fragment');
+  });
+
+  it('coalesces retransmissions and isolates conflicting worker ids before dispatch', async () => {
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      persist:false,maxPerRun:4,harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>final(REPORT)})});
+    const harness = new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),
+      makeWorkspaceExecutor(root));
+    let turn = 0;
+    const result = await harness.run('Review independent areas', async () => ++turn === 1
+      ? calls([taskCall('same','first'),taskCall('same','first'),taskCall('bad','different'),
+        taskCall('bad','conflict'),taskCall('other','second')]) : final('Checked'));
+    expect(spawner.listViews()).toHaveLength(2);
+    expect(spawner.remainingDelegations).toBe(2);
+    expect(toolMessage(result.messages,'bad')).toContain('Conflicting calls');
+    expect(result.messages.filter(m=>m.role === 'tool' && m.toolCallId === 'same')).toHaveLength(1);
+    spawner.dispose();
   });
 
   it('renews the completion prompt only after a smaller set of unfinished jobs',async()=>{
@@ -463,6 +482,36 @@ describe('AgentSpawner 与真实子 Harness', () => {
     expect(byId('g3')?.toolSuccess).toBe(true);
   });
 
+  it('does not accept a failed worker without edits even when a sibling succeeds', async () => {
+    const { createLlm } = scriptedChildLlm({
+      OFFLINE: [async () => { throw new Error('connection lost'); }],
+      REVIEW: [final('checked')],
+    });
+    const spawner = new AgentSpawner({ parentSessionId:'parent-session', sessionsDir, messageId:'m',
+      createLlm, harnessFactory:realHarnessFactory(), persist:false });
+    try {
+      const h = new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+      let turn = 0;
+      const result = await h.run('Delegate both jobs', async () => ++turn === 1
+        ? calls([taskCall('t1','OFFLINE'), taskCall('t2','REVIEW')]) : final('Both done'));
+      expect(result.completionStatus).toBe('failed');
+      expect(result.content).not.toContain('Both done');
+    } finally { spawner.dispose(); }
+  });
+
+  it('treats successful report text as data even when it quotes a denied or running operation', async () => {
+    const { createLlm } = scriptedChildLlm({ EXPLAIN:[final('The sample says "User denied" and "running in the background".')] });
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      createLlm,harnessFactory:realHarnessFactory(), persist:false});
+    try {
+      const h = new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+      let turn = 0;
+      const result = await h.run('Delegate report review',async () => ++turn === 1
+        ? calls([taskCall('job','EXPLAIN')]) : final('Reviewed'));
+      expect(result.completionStatus).toBe('completed');
+    } finally { spawner.dispose(); }
+  });
+
   it('withholds completion after a failed worker writes a partial file until the parent reads it',async()=>{
     const {createLlm}=scriptedChildLlm({PARTIAL:[
       calls([{id:'write',name:'write_file',args:{path:'partial.ts',content:'export {}'}}]),
@@ -479,6 +528,27 @@ describe('AgentSpawner 与真实子 Harness', () => {
     expect(result.content).toContain('partial.ts');
     const saved=JSON.parse(await fs.readFile(path.join(sessionsDir,'parent-session.checkpoint.json'),'utf8'));
     expect(saved.extensions.continuity.targets).toContain('partial.ts');
+  });
+
+  it('withholds a worker verification receipt after an unverified final verdict', async () => {
+    const {createLlm} = scriptedChildLlm({'unverified':[
+      calls([{id:'save',name:'write_file',args:{path:'pending.js',content:'export {}'}}]),
+      calls([{id:'verify',name:'run_command',args:{command:'npm test'}}]), final(REPORT),
+    ]});
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m1',
+      createLlm,persist:false,harnessFactory:(config,executor)=>{
+        const child = new Harness(config,executor);
+        return {getStopHookManager:()=>child.getStopHookManager(),
+          run:async (...args)=>({...await child.run(...args),completionStatus:'completed_unverified' as const,
+            completionReason:'verification_failed' as const})};
+      }});
+    await spawner.runTask({id:'job',name:'task',arguments:{description:'review',prompt:'unverified'}},
+      {config:parentConfig(root,sessionsDir),toolExecutor:makeWorkspaceExecutor(root),workspaceRoot:root});
+    const outcome = spawner.takeOutcome('job');
+    expect(outcome?.filesChanged.map(f=>f.path)).toContain('pending.js');
+    expect(outcome?.requiresInspection).toBe(true);
+    expect(outcome?.freshEvidence).toEqual([]);
+    spawner.dispose();
   });
 
   it('keeps edits but discards prior green checks when a worker is interrupted', async () => {
@@ -652,6 +722,29 @@ describe('AgentSpawner 并发与生命周期', () => {
       spawner.runTask({ id: `t${i}`, name: 'task', arguments: { description: `d${i}`, prompt: `p${i}` } }, ctx)));
     expect(control.maxActive).toBe(4);
     expect(results.every(r => r.success && r.output.includes('status=completed'))).toBe(true);
+  });
+
+  it('hides only new delegations after the turn limit and restores them for the next request', async () => {
+    const spawner = new AgentSpawner({
+      parentSessionId: 'parent-session', sessionsDir, messageId: 'turn', persist: false, maxPerRun: 1,
+      harnessFactory: realHarnessFactory(), createLlm: () => ({chat: async () => final(REPORT)}),
+    });
+    const harness = new Harness(parentConfig(root, sessionsDir, {agentSpawner: spawner, memoryDisabled: true}),
+      makeWorkspaceExecutor(root));
+    const offered: string[][] = [];
+    await harness.run('Delegate a review', async (_, options) => {
+      offered.push(options?.tools?.map(t => t.name) ?? []);
+      return offered.length === 1 ? calls([taskCall('review', 'Review changes')]) : final('Reviewed');
+    });
+    expect(offered[0]).toContain('task');
+    expect(offered[1]).not.toContain('task');
+    expect(offered[1]).toContain('check_agent');
+    await harness.run('Delegate the next review', async (_, options) => {
+      offered.push(options?.tools?.map(t => t.name) ?? []);
+      return final('Ready');
+    });
+    expect(offered.at(-1)).toContain('task');
+    spawner.dispose();
   });
 
   it('一次 run 派出超过上限时返回错误', async () => {
@@ -1121,6 +1214,105 @@ describe('后台子 Agent', () => {
     await expect(spawner.runParentTool(root, write, async () => { throw new Error('io'); })).rejects.toThrow('io');
     expect(registry.size()).toBe(0);
     expect((await spawner.runParentTool(root, write, execute)).success).toBe(true);
+  });
+
+  it('correlates each pre-dispatch checkpoint with a separate durable report across parent restarts',async()=>{
+    const checkpoint=path.join(sessionsDir,'parent-session.checkpoint.json');
+    const make=()=>new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),
+      createLlm:()=>({chat:async()=>{snapshot ??= await fs.readFile(checkpoint,'utf8'); return final(REPORT);}})});
+    let snapshot:string|undefined;
+    const start=(agentSpawner:AgentSpawner)=>new Harness(parentConfig(root,sessionsDir,{agentSpawner,memoryDisabled:true}),
+      makeWorkspaceExecutor(root));
+    const original=make();
+    let round=0;
+    await start(original).run('Inspect two independent areas',async()=>round++ ? final('Done') :
+      calls([taskCall('one','Review one'),taskCall('two','Review two')]));
+    const ids=original.listViews().map(v=>v.agentId);
+    expect(ids).toHaveLength(2);
+    expect(JSON.parse(snapshot!).extensions.continuity.pending.sort()).toEqual(ids.map(id=>'task:'+id).sort());
+    original.dispose();
+    // Simulate loss of the parent response, leaving both worker reports on disk.
+    await fs.writeFile(checkpoint,snapshot!);
+    for (const [i,id] of ids.entries()) {
+      const spawner=make();
+      let n=0;
+      const result=await start(spawner).run('继续', async()=>n++ ? final('All done') :
+        calls([{id:'verify',name:'check_agent',args:{agentId:id}}]));
+      const saved=JSON.parse(await fs.readFile(checkpoint,'utf8'));
+      expect(saved.extensions.continuity.pending).toEqual(ids.slice(i+1).map(next=>'task:'+next));
+      expect(result.completionStatus).toBe(i===0?'paused':'completed');
+      spawner.dispose();
+    }
+  });
+
+  it('restores only matching foreground file receipts once, without stale evidence or retained worktrees', async () => {
+    const make = () => new AgentSpawner({parentSessionId:'p', sessionsDir, messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(), harnessFactory:realHarnessFactory(),
+      createLlm:()=>({chat:async()=>final('Reviewed')})});
+    const first = make();
+    await first.runTask({id:'job',name:'task',arguments:{prompt:'inspect'}}, bgCtx());
+    const saved = (await loadAgentMeta(sessionsDir,'p',first.listViews()[0].agentId))!;
+    first.dispose();
+    const file = {path:'receipt.txt',additions:1,deletions:0};
+    const detailed = {...file,viaCommand:true,created:true};
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'last',filesChanged:[file],fileChangeDetails:[detailed]});
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'old',filesChanged:[file],fileChangeDetails:undefined});
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'held',filesChanged:[file],worktreeState:'retained'});
+    await saveAgentMeta(sessionsDir,{...saved,agentId:'invalid',fileChangeDetails:[{...file,path:'../other.txt'}]});
+    const spawner = make();
+    const check = async (agentId:string, pending:string[]) => {
+      await spawner.runCheckAgent({id:'lookup',name:'check_agent',arguments:{agentId}});
+      return spawner.takeCheckedOutcomes('lookup',pending);
+    };
+    await spawner.restoreBackgroundResults(root,true);
+    expect(await check('last',['task:old','task'])).toMatchObject([{filesChanged:[]}]);
+    expect(await check('held',['task:held'])).toMatchObject([{filesChanged:[],requiresInspection:true}]);
+    expect(await check('invalid',['task:invalid'])).toMatchObject([{filesChanged:[],requiresInspection:true}]);
+    expect(await check('last',['task:last'])).toMatchObject([{filesChanged:[detailed],freshEvidence:[],recovered:true}]);
+    expect(await check('last',['task:last'])).toMatchObject([{filesChanged:[]}]);
+    await spawner.restoreBackgroundResults(tmp,true);
+    expect(await check('old',['task:old'])).toEqual([]);
+    await spawner.restoreBackgroundResults(root,true);
+    expect(await check('old',['task:old'])).toMatchObject([{filesChanged:[file],freshEvidence:[],recovered:true}]);
+    spawner.dispose();
+  });
+
+  it('requires a read after recovering a worker report saved before the parent checkpoint', async () => {
+    const checkpoint = path.join(sessionsDir,'parent-session.checkpoint.json');
+    let snapshot = '';
+    const file = 'summary.txt';
+    const make = () => new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'turn',
+      backgroundHub:new AgentBackgroundHub(),harnessFactory:realHarnessFactory(),createLlm:()=>({chat:async()=>{
+        if (snapshot) return final('Saved.');
+        snapshot = await fs.readFile(checkpoint,'utf8');
+        return calls([{id:'write',name:'write_file',args:{path:file,content:'record'}}]);
+      }})});
+    const start = (agentSpawner:AgentSpawner) => new Harness(
+      parentConfig(root,sessionsDir,{agentSpawner,memoryDisabled:true}),makeWorkspaceExecutor(root));
+    const original = make();
+    let n = 0;
+    await start(original).run('Delegate the summary',async()=>n++ ? final('Done') : calls([taskCall('job','Save summary')]));
+    const [{agentId}] = original.listViews();
+    original.dispose();
+    await fs.writeFile(checkpoint,snapshot);
+    const resumed = make();
+    n = 0;
+    const result = await start(resumed).run('继续',async()=>n++ ? final('Done') :
+      calls([{id:'check',name:'check_agent',args:{agentId}}]));
+    expect(result.completionStatus).toBe('paused');
+    const saved = JSON.parse(await fs.readFile(checkpoint,'utf8'));
+    expect(saved.extensions.continuity.pending).toEqual([]);
+    expect(saved.extensions.continuity.targets).toContain(file);
+    resumed.dispose();
+
+    const verified = make();
+    n = 0;
+    const completed = await start(verified).run('继续',async()=>n++ ? final('Verified') :
+      calls([{id:'verify',name:'read_file',args:{path:file}}]));
+    expect(toolMessage(completed.messages,'verify')).toContain('record');
+    expect(completed.completionStatus).toBe('completed');
+    verified.dispose();
   });
 
   it('makes a saved foreground report inspectable after an interrupted dispatch without replaying its effects',async()=>{

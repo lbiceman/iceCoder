@@ -9,6 +9,8 @@ import {
   truncateOldSubAgentResult,
 } from '../../src/harness/harness-message-budget.js';
 import type { UnifiedMessage } from '../../src/llm/types.js';
+import { formatReadFileCappedPage, formatReadFileRange } from '../../src/tools/read-file-page.js';
+import { shapeToolResult } from '../../src/harness/tool-result-budget.js';
 
 const KEEP_RECENT = 6;
 const OLD_BUDGET = 3000;
@@ -74,6 +76,52 @@ it('references identical reads only when their complete original is still in thi
   meta.success = true;
   meta.strategy = 'page';
   expect(buildMessagesForLlm(history)[3].content).toBe(text);
+});
+
+describe('visible file ranges in the request', () => {
+  const path = 'src/examples.ts';
+  const lines = Array.from({ length: 140 }, (_, i) => 'row ' + i + ' 内容 '.repeat(15));
+  const range = (start: number, end: number) => formatReadFileRange(path, lines, start, end);
+  function read(id: string, page: ReturnType<typeof range>, version = 'v1'): UnifiedMessage[] {
+    const { view, meta } = shapeToolResult({toolName:'read_file', output:page.output,
+      readRange:{...page.range, readVersion:version}, budget:{cls:'file_read', source:'tier', capTokens:12000}});
+    return [{role:'assistant', content:'', toolCalls:[{id,name:'read_file',arguments:{path}}]},
+      {role:'tool',toolCallId:id,content:view,toolResultMeta:{...meta,success:true}}];
+  }
+  it('references only a fully covered, identical excerpt, retaining its header and canonical body', () => {
+    const excerpt = range(8, 25);
+    for (const first of [range(4,40), {output:lines.join('\n'), range:{
+      ...range(1,lines.length).range, numbered:false, headerLines:0,
+    }}]) {
+      const history = [...read('a',first),...read('b',excerpt)];
+      const wire = buildMessagesForLlm(history);
+      expect(wire[3].content).toContain('lines 8-25');
+      expect(wire[3].content).toContain('Re-read succeeded');
+      expect(wire[3].toolCallId).toBe('b');
+      expect(history[3].content).toBe(excerpt.output);
+      expect(buildMessagesForLlm(history.slice(2))[1].content).toBe(excerpt.output);
+    }
+  });
+  it('preserves the continuation instruction when a capped page is repeated', () => {
+    const page = formatReadFileCappedPage(path,lines,1,lines.length,1000);
+    const wire = buildMessagesForLlm([...read('a',page),...read('b',page)]);
+    expect(wire[1].content).toBe(page.output);
+    expect(wire[3].content).toContain('Re-read succeeded');
+    expect(wire[3].content).toContain('Next: read_file offset=' + (page.range.endLine + 1));
+    expect(String(wire[3].content).length).toBeLessThan(page.output.length);
+  });
+  it('keeps the body on partial overlap, edits, a new version, a new request or a sealed source', () => {
+    const excerpt = range(8,25);
+    const sealed = read('sealed', range(1,40));
+    sealed[1].apiSealedContent = 'omitted';
+    sealed[1].apiSealedBy = 'pressureClear';
+    for (const first of [
+      read('partial',range(9,40)),
+      read('changed',formatReadFileRange(path, lines.map((l,i) => i === 16 ? l.replace('16','xx') : l),1,40)),
+      read('older',range(1,40),'v0'),
+      [...read('old',range(1,40)),{role:'user' as const,content:'Inspect it again'}], sealed,
+    ]) expect(buildMessagesForLlm([...first,...read('b',excerpt)]).at(-1)?.content).toBe(excerpt.output);
+  });
 });
 
 function makeAssistantToolRound(i: number, contentLen: number): UnifiedMessage[] {

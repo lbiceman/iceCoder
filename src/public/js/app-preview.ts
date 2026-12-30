@@ -1,5 +1,6 @@
 import { el, tr } from './review-ui.ts';
-import { previewLabel, previewAddress, suggestedApps } from './models/preview-url.ts';
+import { previewLabel, previewAddress, suggestedApps, addressDestination } from './models/preview-url.ts';
+import { mountWebPreview } from './views/web-preview.ts';
 import { action, emptyPreview, mark } from './views/preview-controls.ts';
 import { singleTabActions } from './views/workspace-tabs.ts';
 import type { TabHost, TabView } from './workspace-types.ts';
@@ -8,7 +9,7 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
   const { page } = host;
   let current: URL | undefined;
   let compactMode = false;
-  let frame: HTMLIFrameElement | undefined;
+  let web: ReturnType<typeof mountWebPreview> | undefined;
   const stage = el('div', 'preview-page');
   const bar = el('form', 'preview-bar');
   const address = el('input');
@@ -16,13 +17,18 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
   address.autocomplete = 'off';
   address.autocapitalize = 'off';
   address.spellcheck = false;
-  address.placeholder = tr('端口或地址，如 5173', 'Port or URL, e.g. 5173');
-  address.ariaLabel = tr('本机应用地址', 'Local app URL');
+  address.placeholder = tr('网址、端口或搜索内容', 'URL, port or search');
+  address.ariaLabel = tr('输入网址、端口或使用必应搜索', 'Enter address, port or search with Bing');
   const field = el('div', 'preview-address');
   const go = action('go', tr('打开地址', 'Go'), () => {});
   go.type = 'submit';
   field.append(address, go);
-  const reload = action('reload', tr('重新加载', 'Reload'), () => navigate(current));
+  const back = action('previous', tr('上一页', 'Back'), () => {});
+  const forward = action('next', tr('下一页', 'Forward'), () => {});
+  back.hidden = forward.hidden = true;
+  const reload = action('reload', tr('重新加载', 'Reload'), () => web ? web.reload() : navigate(current));
+  const toggle = action('terminal', tr('控制台', 'Console'), () => {});
+  toggle.hidden = true;
   const compact = action('phone', tr('窄屏预览 390px', 'Narrow preview 390px'), () => {
     compactMode = !compactMode;
     sync();
@@ -30,7 +36,13 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
   const external = el('a', 'preview-icon');
   external.target = '_blank';
   external.rel = 'noopener noreferrer';
-  mark(external, 'external', tr('在新窗口打开', 'Open in new window'));
+  external.dataset.openExternal = '';
+  mark(external, 'external', tr('在浏览器中打开', 'Open in browser'));
+  external.onclick = event => {
+    if (!current || !window.iceDesktop?.webPreview) return;
+    event.preventDefault();
+    window.iceDesktop.webPreview.send(0, 'external', current.href);
+  };
   const discuss = action('chat', tr('将预览地址插入对话', 'Insert preview URL into chat'), () => {
     const input = document.querySelector<HTMLTextAreaElement>('#chat-input');
     if (!input || !current) return;
@@ -42,10 +54,13 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
     host.toChat();
     input.focus();
   });
-  bar.append(reload, field, compact, external, discuss, singleTabActions('preview',host));
+  bar.append(back, forward, reload, field, toggle, compact, external, discuss, singleTabActions('preview',host));
   const error = el('div', 'preview-error');
   error.setAttribute('role', 'alert');
-  page.append(bar, error, stage);
+  const hint = el('div', 'preview-hint', tr('若网站不允许嵌入，请点右上方 ↗ 在浏览器中打开。',
+    'If the site blocks embedding, use ↗ above to open it in your browser.'));
+  hint.hidden = true;
+  page.append(bar, error, stage, hint);
 
   function sync() {
     reload.disabled = compact.disabled = !current;
@@ -64,31 +79,52 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
     error.hidden = true;
     address.removeAttribute('aria-invalid');
   }
+  function updateAddress(url: URL) {
+    current = url;
+    address.value = url.href;
+    host.label(previewLabel(url), url.origin + url.pathname);
+    sync();
+  }
   function navigate(url: URL) {
     if (!url) return;
-    current = url;
     clearError();
-    address.value = url.href;
-    host.label(previewLabel(url), url.href);
+    const local = !!previewAddress(url.href);
+    const desktop = !!window.iceDesktop?.webPreview;
+    hint.hidden = desktop || local;
+    updateAddress(url);
+    if (web) return web.navigate(url);
+    if (desktop) {
+      back.hidden = forward.hidden = false;
+      back.disabled = forward.disabled = true;
+      web = mountWebPreview(url, {
+        session: host.session, stage, back, forward, reload, toggle,
+        onAddress(next) {
+          if (next.href !== current.href) updateAddress(next);
+        },
+        onFailure(failed) {
+          if (!failed) return clearError();
+          error.textContent = tr('网页加载失败，请重试或在浏览器中打开。', 'Page failed to load. Retry or open in your browser.');
+          error.hidden = false;
+        },
+      });
+      return;
+    }
+    stage.setAttribute('aria-busy', 'true');
+
     const next = el('iframe');
     next.referrerPolicy = 'no-referrer';
-    // Chromium 的无凭据分区允许开发应用加载同源 ES 模块和临时存储。
-    // 不支持分区的浏览器沿用不透明来源，不继承宿主权限。
-    if ('credentialless' in next) {
-      next.setAttribute('credentialless', '');
-      next.setAttribute('sandbox', 'allow-scripts allow-forms allow-same-origin');
-    } else {
-      next.setAttribute('sandbox', 'allow-scripts allow-forms');
-    }
-    next.title = tr('本地应用预览', 'Local app preview') + ' · ' + url.host;
+    const isolated = 'credentialless' in next;
+    if (isolated) next.setAttribute('credentialless', '');
+    // Only local development apps need same-origin module access. Remote
+    // frames cannot open popups, navigate the host or inherit its origin.
+    next.setAttribute('sandbox', local && isolated
+      ? 'allow-scripts allow-forms allow-same-origin' : 'allow-scripts allow-forms');
+    next.title = (local ? tr('本地应用预览', 'Local app preview') : tr('网页预览', 'Web preview')) + ' · ' + url.host;
     next.onload = () => {
-      if (frame === next) stage.removeAttribute('aria-busy');
+      if (next.parentElement === stage) stage.removeAttribute('aria-busy');
     };
-    stage.setAttribute('aria-busy', 'true');
     next.src = url.href;
-    frame = next;
     stage.replaceChildren(next);
-    sync();
   }
   address.oninput = clearError;
   address.onkeydown = event => {
@@ -99,9 +135,9 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
   };
   bar.onsubmit = event => {
     event.preventDefault();
-    const url = previewAddress(address.value);
+    const url = addressDestination(address.value);
     if (url) return navigate(url);
-    error.textContent = tr('请输入其他端口的本机地址，如 localhost:5173 或 3000。', 'Use another local port, e.g. localhost:5173 or 3000.');
+    error.textContent = tr('请输入网页地址或其他本机端口，如 example.com 或 5173。', 'Enter a web address or another local port, e.g. example.com or 5173.');
     error.hidden = false;
     address.setAttribute('aria-invalid', 'true');
     focusAddress();
@@ -114,8 +150,10 @@ export function mountPreview(host: TabHost, initial?: URL): TabView {
     position: () => ({compact: compactMode}),
     restore(saved) { compactMode = !!saved.compact; sync(); },
     navigate,
+    dispose() { web?.dispose(); },
+    deactivate() { web?.hide(); },
     activate() {
-      if (current) return;
+      if (current) return web?.place();
       stage.replaceChildren(emptyPreview(suggestedApps(document.getElementById('chat-messages')), navigate, focusAddress));
       focusAddress();
     },

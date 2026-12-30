@@ -25,6 +25,7 @@ import { createScreenPingController, type ScreenPingController } from './ping/co
 import { readScreenPingSettings, writeScreenPingSettings } from './ping/settings';
 import { applyEditCommand, applyWindowCommand, loadStartupDocument, mainWindowChromeFields, WINDOW_CAPTION_HEIGHT } from './window-chrome';
 import { installThinWindowResizeBorder } from './win32-resize-border';
+import { bindWebPreviews } from './web-preview';
 
 let mainWindow: BrowserWindow | null = null;
 let screenPing: ScreenPingController | null = null;
@@ -192,6 +193,7 @@ async function createMainWindow(url: string): Promise<BrowserWindow> {
   win.once('ready-to-show', () => {
     void win.show();
   });
+  bindWebPreviews(win, url, serverHandle?.child);
   await win.loadURL(url);
   return win;
 }
@@ -410,6 +412,7 @@ async function bootstrap(): Promise<void> {
   if (!mainWindow || mainWindow.isDestroyed()) {
     mainWindow = await createMainWindow(url);
   } else {
+    bindWebPreviews(mainWindow, url, serverHandle.child);
     await mainWindow.loadURL(url);
   }
   logStartupTiming('main-window-loaded');

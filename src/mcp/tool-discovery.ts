@@ -36,7 +36,7 @@ const searchTool: ToolDefinition = {
     type: 'object', properties: {
       query: { type: 'string', description: 'Action and resource with original exclusions, or exact tool name. Save search values for the actual tool.' },
       alternatives: { type: 'array', maxItems: 3, items: {type:'string', maxLength:160},
-        description: 'For non-English requests include English action + precise object in this same call. Add one alternative domain term if ambiguous. No IDs or argument values.' },
+        description: 'For non-English queries include the English object + precise attribute or action. Add an alternate short field label if ambiguous. Omit IDs and values.' },
       server: { type: 'string', description: 'Exact server name, without mcp_ prefix.' },
       offset: { type: 'integer', minimum: 0, description: 'Use nextOffset from a previous search.' },
     },
@@ -187,7 +187,7 @@ export class McpDiscoveryExecutor extends ToolExecutor {
       ...(tooLarge.length ? {tooLarge, budgetHint:'These schemas cannot fit this model context. Choose a smaller tool or a larger context.'} : {}),
       ...(matchedQuery ? {matchedQuery} : {}),
       ...(result.refine && !alternatives.length && !offset && {
-        refinement: 'Weak match. Check the object before use. If missing, keep query and add English action + specific resource in alternatives.',
+        refinement: 'Check the object and requested field. If missing, keep query and add both in English to alternatives.',
       }),
       ...(result.restricted ? {
         restriction: 'A related tool is marked potentially destructive and was excluded. Do not bypass this restriction or substitute an unrelated tool.',
@@ -196,7 +196,7 @@ export class McpDiscoveryExecutor extends ToolExecutor {
       ...(evicted.length ? {evicted} : {}),
       ...(matches.length || tooLarge.length ? {} : {
         servers: [...new Set(this.catalog.filter(isToolAvailable).map(namespaceOf))].slice(0, 32),
-        ...(!result.restricted && {hint: 'Try another keyword or browse one server by name. Do not guess a tool name.'}),
+        ...(!result.restricted && (!result.refine || alternatives.length || offset) && {hint: 'Try another keyword or browse one server by name. Do not guess a tool name.'}),
       }),
     })};
   }

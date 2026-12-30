@@ -36,14 +36,51 @@ it('keeps command, file and independent remote scopes pending across partial ins
   const call = (name:string)=>({id:name,name,arguments:{secret:'not persisted'}});
   const result = (name:string)=>normalizeOperationOutcome(call(name),{success:true,output:'data'});
   const pending = pendingEffectNames(['run_command','edit_file',defs[0].name,'search_mcp_tools'].map(call),defs);
-  expect(pending).toEqual(['run_command','edit_file','mcp:region_a:apply']);
+  const unknown = pending[2];
+  expect(pending).toEqual(['run_command','edit_file',expect.stringMatching(/^mcp:region_a:apply:unknown-/)]);
   const other = [result('read_file'),result(defs[2].name),result(defs[0].name),result('run_command')];
   const left = outstandingEffects(pending, defs, other, new Set(['run_command']),true);
-  expect(left).toEqual(['run_command','mcp:region_a:apply']);
+  expect(left).toEqual(['run_command',unknown]);
   const observed = result(defs[1].name);
   expect(outstandingEffects(left,defs,[{...observed,legacySynthetic:true}],new Set(),false)).toEqual(left);
-  expect(outstandingEffects(left,defs,[observed],new Set(),false)).toEqual(['run_command']);
-  expect(outstandingEffects(left,defs,[observed,result('run_command')],new Set(),false)).toEqual([]);
+  expect(outstandingEffects(left,defs,[observed],new Set(),false)).toEqual(left);
+  expect(outstandingEffects(left,defs,[observed,result('run_command')],new Set(),false)).toEqual(left);
+  expect(repeatsPendingWrite(call(defs[0].name),defs,left)).toBe(true);
+  expect(repeatsPendingWrite({...call(defs[0].name),arguments:{id:'added'}},defs,left)).toBe(true);
+  const legacy=['mcp:region_a:apply',defs[0].name,'task'];
+  expect(outstandingEffects(legacy,defs,[observed,result('read_file')],new Set(),false)).toEqual(legacy);
+});
+
+it('does not replay interrupted commands or accept an unrelated process as a receipt', () => {
+  const first = {name:'run_command', id:'one', arguments:{command:'publish private-artifact'}};
+  const second = {...first, id:'two', arguments:{command:'submit changes'}};
+  const poll = {...first, id:'check', arguments:{action:'check',task_id:'unrelated'}};
+  const pending = pendingEffectNames([first, second, poll], []);
+  expect(pending).toHaveLength(2);
+  expect(pending.join()).not.toContain('private-artifact');
+  expect(repeatsPendingWrite({...first,arguments:{cmd:' publish private-artifact '}},[],pending)).toBe(true);
+  expect(repeatsPendingWrite(poll,[],pending)).toBe(false);
+  expect(repeatsPendingWrite(second,[],['run_command'])).toBe(true);
+  expect(outstandingEffects(pending,[],[normalizeOperationOutcome(poll,{success:true,output:'ok'})],
+    new Set(),false,[poll])).toEqual(pending);
+});
+
+it('requires the terminal report of each exact worker, never a list, file read or failed receipt',()=>{
+  const jobs=['a','b'].map(id=>({name:'task',id,arguments:{}}));
+  const pending=pendingEffectNames(jobs,[],call=>'worker'+call.id);
+  expect(pending).toEqual(['task:workera','task:workerb']);
+  const read={name:'read_file',id:'read',arguments:{path:'unrelated'}};
+  const check={name:'check_agent',id:'verify',arguments:{agentIds:['workera','workerb']}};
+  const calls=[check,read];
+  const results=calls.map(call=>normalizeOperationOutcome(call,{success:true,output:'ok'}));
+  const remaining=(ids:string[],failed=false)=>outstandingEffects(pending,[],results,new Set(),false,calls,
+    new Map([['verify',ids.map(agentId=>({agentId,requiresInspection:failed}))]]));
+  expect(remaining([])).toEqual(pending);
+  expect(remaining(['unrelated'])).toEqual(pending);
+  expect(remaining(['workera'],true)).toEqual(pending);
+  expect(remaining(['workerb'])).toEqual(['task:workera']);
+  expect(remaining(['workerb','workera'])).toEqual([]);
+  expect(repeatsPendingWrite(jobs[0],[],pending)).toBe(true);
 });
 
 it('only retains workspace paths and requires fresh observations of each interrupted target', () => {

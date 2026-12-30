@@ -119,7 +119,7 @@ function startPendingConfirm(
   tryWireConfirmHooks();
   const confirmId = nextConfirmId();
   const unattended = unattendedSessions.get(sessionId);
-  if (unattended && (toolName === 'sandbox_access' || toolName === 'mcp_input')) {
+  if (unattended && (toolName === 'browser_screenshot' || toolName === 'sandbox_access' || toolName === 'mcp_input' || toolName === 'recovery_receipt')) {
     unattended.lastDenied = toolName;
     resolve(false);
     return confirmId;
@@ -182,6 +182,7 @@ export function handleConfirmReply(
   } else if (!confirmId && pendingConfirms.size > 0) {
     for (const [k, entry] of pendingConfirms) {
       if (entry.sessionId === subscribedSid) {
+        if (entry.toolName === 'recovery_receipt' || entry.toolName === 'browser_screenshot') return;
         resolveConfirm(k, approved, 'reply');
         break;
       }
