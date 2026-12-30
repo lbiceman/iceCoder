@@ -5,8 +5,8 @@ import type { ToolCall, ToolDefinition, ToolResultMeta } from '../llm/types.js';
 import { readVersion } from './file-read-freshness.js';
 import type { ToolResult } from '../tools/types.js';
 import type { OperationOutcome } from './operation-outcome.js';
-import { catalogFields, namespaceOf } from '../mcp/tool-catalog.js';
-import { getToolMetadata } from '../tools/tool-metadata.js';
+import { namespaceOf } from '../mcp/tool-catalog.js';
+import { isReadOnlyCall } from '../tools/tool-metadata.js';
 
 import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 
@@ -26,31 +26,24 @@ function resourceStamp(args: ToolCall['arguments']) {
   return fields.length ? ':' + createHash('sha256').update(JSON.stringify(fields)).digest('hex').slice(0,24) : '';
 }
 
-function readOnly(def: ToolDefinition) {
-  const fields = catalogFields(def);
-  return fields.readOnly && !fields.destructive && !fields.mayWrite;
-}
-
 function effectName(call: ToolCall, tools: readonly ToolDefinition[]) {
   const {name} = call;
-  if (discovery.has(name) || getToolMetadata(name).isReadOnly) return;
+  const def = tools.find(t => t.name === name);
+  if (discovery.has(name) || isReadOnlyCall(call, def)) return;
   if (name === 'browser') {
     const action = call.arguments?.action;
     if (!isBrowserMutation(action)) return;
     return 'browser:' + action + ':' + createHash('sha256').update(call.id).digest('hex').slice(0,16);
   }
   if (name === 'run_command') {
-    const {action, command, cmd} = call.arguments ?? {};
-    if (action === 'check' || action === 'list') return;
+    const {command, cmd} = call.arguments ?? {};
     // An interrupted launch has no durable process ID. Keep only a fingerprint,
     // never the shell text. Checking any other process cannot settle this call.
     const text = typeof command === 'string' ? command.trim() : '';
     const input = text || (typeof cmd === 'string' ? cmd.trim() : '');
     return input ? name + ':' + createHash('sha256').update(input).digest('hex').slice(0,16) : name;
   }
-  const def = name.startsWith('mcp_') && tools.find(t => t.name === name);
-  if (!def) return name.slice(0,100);
-  if (readOnly(def)) return;
+  if (!def || !name.startsWith('mcp_')) return name.slice(0,100);
   const server = namespaceOf(def);
   return ('mcp:' + server + ':' + name.slice(server.length + 5)).slice(0,100) + resourceStamp(call.arguments);
 }
@@ -80,9 +73,9 @@ function browserPending(name: string) {
 }
 
 export function needsManualReceipt(name: string) {
-  if (browserPending(name)) return true;
-  return isPendingTask(name) || name === 'run_command' || name.startsWith('run_command:') || name.startsWith('mcp_') ||
-    (name.startsWith('mcp:') && !resourceSuffix.test(name));
+  // Only a bound file read or a matching MCP resource can settle a write
+  // automatically. Unrelated successful reads are never receipts.
+  return !isIntentCheckpointWriteTool(name) && !(name.startsWith('mcp:') && resourceSuffix.test(name));
 }
 
 export function pendingEffectNames(calls: readonly ToolCall[], tools: readonly ToolDefinition[],
@@ -108,13 +101,19 @@ export function pendingEffectSummary(names: readonly string[], separator = ', ')
 
 // A model may retry a write in the same batch as its first read-back. The
 // previous effect must be inspected in a separate round before retrying.
-export function repeatsPendingWrite(call: ToolCall, tools: readonly ToolDefinition[], pending?: string[]) {
+export function repeatsPendingWrite(call: ToolCall, tools: readonly ToolDefinition[], pending?: string[],
+  root?: string, targets?: readonly string[]) {
   if (!pending?.length) return false;
   if (call.name === 'browser') return isBrowserMutation(call.arguments?.action) && pending.some(browserPending);
   if (call.name === 'task') return pending.some(isPendingTask);
-  if (!call.name.startsWith('mcp_') && call.name !== 'run_command') return false;
   const id = effectName(call,tools);
   if (!id) return false;
+  if (isIntentCheckpointWriteTool(call.name) && pending.some(isIntentCheckpointWriteTool)) {
+    const target = root && relativeTarget(root, fileArgument(call));
+    if (!target || !targets?.length) return true;
+    return targets.some(file => process.platform === 'win32' ? file.toLowerCase() === target.toLowerCase() : file === target);
+  }
+  if (!call.name.startsWith('mcp_') && call.name !== 'run_command') return pending.includes(id);
   if (call.name === 'run_command') return pending.includes(id) || pending.includes(call.name);
   // Older checkpoints may lack resource stamps. A retry that omits an
   // identifier must not silently escape an unresolved, stamped operation.
@@ -140,16 +139,16 @@ export function outstandingEffects(pending: string[], tools: readonly ToolDefini
     }
     if (o.toolName.startsWith('mcp_')) {
       const def = tools.find(t => t.name === o.toolName);
-      if (!def || !readOnly(def)) continue;
-      const server = 'mcp:' + namespaceOf(def);
       const call = calls.find(t => t.id === o.toolCallId && t.name === o.toolName);
-      const stamp = call && resourceStamp(call.arguments);
+      if (!def || !call || !isReadOnlyCall(call, def)) continue;
+      const server = 'mcp:' + namespaceOf(def);
+      const stamp = resourceStamp(call.arguments);
       if (stamp) seen.add(server + stamp);
     } else if (o.toolName === 'check_agent') {
       for (const agent of completedAgents?.get(o.toolCallId) ?? []) {
         if (!agent.requiresInspection) seen.add('task:' + agent.agentId);
       }
-    } else if (o.toolName === 'run_command' || o.effect === 'observe') seen.add(o.toolName);
+    }
   }
   return pending.filter(name => {
     if (isIntentCheckpointWriteTool(name)) return !fileTargetsChecked;
@@ -163,7 +162,7 @@ export function outstandingEffects(pending: string[], tools: readonly ToolDefini
       const [,server,,stamp] = name.split(':');
       return !stamp || !seen.has('mcp:' + server + ':' + stamp);
     }
-    return !discovery.has(name) && ![...seen].some(key => !key.startsWith('mcp:') && !isPendingTask(key));
+    return true;
   });
 }
 

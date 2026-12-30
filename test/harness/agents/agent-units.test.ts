@@ -103,6 +103,14 @@ describe('task 工具输入', () => {
   it('task 并发安全', () => {
     expect(isConcurrencySafe('task')).toBe(true);
   });
+  it('keeps the declared result kind and rejects unrecognized contracts', () => {
+    for (const kind of ['execution','observation']) {
+      expect(parseTaskToolInput({prompt:'p',result_kind:kind})).toMatchObject({ok:true,input:{resultKind:kind}});
+    }
+    expect(parseTaskToolInput({prompt:'p', result_kind:'invalid'}).ok).toBe(false);
+    expect(parseTaskToolInput({prompt:'p', resultKind:'execution'})).toMatchObject({ok:true,input:{resultKind:'execution'}});
+    expect(parseTaskToolInput({prompt:'p', result_kind:'observation', resultKind:'execution'}).ok).toBe(false);
+  });
 });
 
 describe('git 限制', () => {

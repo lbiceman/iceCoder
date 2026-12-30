@@ -23,6 +23,7 @@ export interface TaskToolInput {
   description: string;
   prompt: string;
   subagentType: AgentTypeDefinition;
+  resultKind?: 'execution' | 'observation';
   runInBackground: boolean;
   worktreePaths?: string[];
   contextPaths?: string[];
@@ -60,6 +61,10 @@ export function createTaskToolDefinition(
         subagent_type: {
           type: 'string',
           enum: types.map(t => t.name),
+        },
+        result_kind: {
+          type: 'string', enum: ['execution', 'observation'],
+          description: 'Use execution for any required action, even when also reporting its result. Observation is read-only. Include the exact target in both requests.',
         },
         resume_agent_id: {
           type: 'string',
@@ -154,6 +159,13 @@ export function parseTaskToolInput(args: Record<string, unknown> | undefined): P
     return { ok: false, error: 'Unknown task isolation' };
   }
   const paths = args?.write_paths;
+  if (args?.result_kind !== undefined && args.resultKind !== undefined && args.result_kind !== args.resultKind) {
+    return { ok:false, error:'Conflicting task result kinds' };
+  }
+  const resultKind = args?.result_kind !== undefined ? args.result_kind : args?.resultKind;
+  if (resultKind !== undefined && resultKind !== 'execution' && resultKind !== 'observation') {
+    return { ok:false, error:'Unknown task result_kind' };
+  }
   const contextPaths = args?.context_paths;
   if(contextPaths !== undefined && (args?.isolation!=='worktree'|| !Array.isArray(contextPaths)
       || contextPaths.length>64 || !contextPaths.every(validWritePath)
@@ -174,6 +186,7 @@ export function parseTaskToolInput(args: Record<string, unknown> | undefined): P
       description: (description || prompt.split('\n')[0] || subagentType.name).slice(0, 60),
       prompt,
       subagentType,
+      ...(resultKind && { resultKind }),
       runInBackground,
       ...(Array.isArray(paths) ? { worktreePaths: [...new Set(paths)] } : {}),
       ...(Array.isArray(contextPaths)?{contextPaths:[...new Set(contextPaths)]}:{}),

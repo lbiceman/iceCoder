@@ -13,6 +13,7 @@ import {
   saveIntentCheckpoint,
 } from '../../src/harness/intent-checkpoint-store.js';
 import { TaskCheckpointManager } from '../../src/harness/checkpoint.js';
+import { OperationOutcomeLedger } from '../../src/harness/operation-outcome.js';
 import type { IntentCheckpointArchive } from '../../src/types/intent-checkpoint.js';
 import type { ProjectCheckpointV3 } from '../../src/types/runtime-checkpoint.js';
 
@@ -75,6 +76,42 @@ function checkpoint(sessionId = 'session-1', checkpointId = 'checkpoint-1'): Pro
 }
 
 describe('ProjectCheckpointStore', () => {
+  it('persists a failed worker and restores its receipt without reopening the failed task', async () => {
+    const { execution, workspace, conversation } = checkpoint();
+    const worker = {
+      toolName: 'task', toolCallId: 'delegate-1', scope: 'operation:task:worker-1',
+      status: 'failed', effect: 'execute', disposition: 'execution_fail', risk: 'low', at: 1,
+      receipt: { operationId: 'worker-1', summary: 'failed' },
+    } as const;
+    const manager = new TaskCheckpointManager(tempDir);
+    const update = {
+      userGoal: execution.taskState.goal,
+      taskState: execution.taskState,
+      repoContext: workspace.repoContext,
+      loopState: execution.loopState,
+      messages: conversation.messages,
+    };
+    await manager.save({ ...update, status: 'running' });
+    await manager.save({
+      ...update,
+      status: 'failed',
+      stopReason: 'completion_failed',
+      completion: {
+        conditions: [], operationOutcomes: [worker], continuationCount: 0,
+        status: 'failed', reason: 'agent_failed',
+      },
+    });
+
+    const reopened = new TaskCheckpointManager(tempDir);
+    const saved = await reopened.loadProject();
+    expect(saved?.execution.lastStopReason).toBe('completion_failed');
+    expect(saved?.completion).toMatchObject({ status: 'failed', reason: 'agent_failed' });
+    const ledger = new OperationOutcomeLedger();
+    ledger.restore(saved!.completion.operationOutcomes);
+    expect(ledger.latestUnresolvedFailure()).toEqual(worker);
+    expect(await reopened.loadActive()).toBeNull();
+  });
+
   it('recovers the last verified generation on corruption and never resurrects cleared history', async () => {
     const store = new ProjectCheckpointStore({ sessionDir: tempDir, sessionId: 'session-1' });
     await store.save(checkpoint('session-1', 'older'), { generation: 1 });

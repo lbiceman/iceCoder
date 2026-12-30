@@ -7,6 +7,7 @@
  */
 
 import { isBrowserMutation } from './browser-actions.js';
+import { isReadOnlyCall } from './tool-metadata.js';
 import type { ToolCall } from '../llm/types.js';
 import type { ToolResult, ToolExecutorConfig, ToolOutputCallback } from './types.js';
 import type { ToolRegistry } from './tool-registry.js';
@@ -59,6 +60,9 @@ export function isRetryableToolError(error: unknown): boolean {
     if (PERMANENT_ERROR_CODES.has(code)) return false;
     if (RETRYABLE_ERROR_CODES.has(code)) return true;
   }
+  // Node's fetch wraps a dropped transport in a TypeError.
+  if (error instanceof TypeError && error.message === 'fetch failed') return true;
+  if (error instanceof Error && error.name === 'TimeoutError') return true;
   if (
     error instanceof TypeError
     || error instanceof SyntaxError
@@ -144,13 +148,17 @@ export class ToolExecutor {
       }
     }
 
+    const readOnly = isReadOnlyCall(normalizedCall, tool.definition);
     let lastError: string | undefined;
+    let attempts = 0;
 
     for (let attempt = 0; attempt <= this.config.maxRetries; attempt++) {
       if (signal?.aborted) {
-        return { success: false, output: '', error: TOOL_ABORTED_MESSAGE };
+        return { success: false, output: '', error: TOOL_ABORTED_MESSAGE,
+          ...(!readOnly && attempts > 0 && { uncertain: true }) };
       }
       try {
+        attempts++;
         const result = await this.executeWithTimeout(
           (handlerSignal) => tool.handler(normalizedCall.arguments, onOutput, handlerSignal),
           this.config.toolTimeout,
@@ -166,8 +174,7 @@ export class ToolExecutor {
         return result;
       } catch (error) {
         if (error instanceof ToolInterruptedError) {
-          const uncertain = toolCall.name === 'browser' && isBrowserMutation(normalizedCall.arguments.action);
-          return { success: false, output: '', error: error.message, ...(uncertain ? {uncertain} : {}) };
+          return { success: false, output: '', error: error.message, ...(!readOnly && { uncertain: true }) };
         }
         lastError = error instanceof Error ? error.message : String(error);
 
@@ -181,11 +188,14 @@ export class ToolExecutor {
           lastError = `${lastError} — Likely parameter name mismatch. Tool "${toolCall.name}" accepts: [${expectedParams.join(', ')}]. Received: [${receivedParams.join(', ') || '(none)'}].`;
         }
 
-        // Never replay a side effect when the renderer may have received it.
-        if (toolCall.name === 'browser' && isBrowserMutation(normalizedCall.arguments.action)) {
+        const retryable = isRetryableToolError(error);
+        // A transient error does not tell us whether the receiver already acted.
+        if (!readOnly && (retryable
+          || signal?.aborted || (error instanceof Error && error.name === 'AbortError')
+          || (toolCall.name === 'browser' && isBrowserMutation(normalizedCall.arguments.action)))) {
           return { success: false, output: '', uncertain: true, error: lastError };
         }
-        if (!isRetryableToolError(error) || attempt >= this.config.maxRetries) break;
+        if (!retryable || attempt >= this.config.maxRetries) break;
         const delay = Math.min(
           this.config.retryBaseDelay * Math.pow(2, attempt),
           this.config.retryMaxDelay,
@@ -197,7 +207,7 @@ export class ToolExecutor {
     return {
       success: false,
       output: '',
-      error: `Tool "${toolCall.name}" failed after ${this.config.maxRetries + 1} attempts: ${lastError}`,
+      error: `Tool "${toolCall.name}" failed after ${attempts} attempts: ${lastError}`,
     };
   }
 
@@ -214,8 +224,8 @@ export class ToolExecutor {
     let interrupt!: (error: ToolInterruptedError) => void;
     const interrupted = new Promise<never>((_, reject) => { interrupt = reject; });
     const stop = (error: ToolInterruptedError) => {
-      controller.abort();
       interrupt(error);
+      controller.abort();
     };
     const timer = setTimeout(() => stop(new ToolInterruptedError(`工具执行超时 (${timeoutMs}ms)`)), timeoutMs);
     const onParentAbort = () => stop(new ToolInterruptedError(TOOL_ABORTED_MESSAGE));

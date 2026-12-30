@@ -21,6 +21,42 @@ describe('process restart continuity', () => {
   });
   afterEach(async () => fs.rm(dir, { recursive: true, force: true }));
 
+  it.each(['append_file','external_update'] as const)('does not replay a lost %s receipt across retries and restart',async name=>{
+    const registry = new ToolRegistry();
+    const file = path.join(root,'log.txt');
+    await fs.writeFile(file,'original\n');
+    const definition = (name:string)=>({name,description:'fixture',parameters:{type:'object' as const,properties:{}}});
+    const effect = vi.fn(async () => {
+      await fs.appendFile(file,'one\n');
+      throw Object.assign(new Error('reply lost'), {code:'ECONNRESET'});
+    });
+    const unrelated = vi.fn(async () => ({success:true,output:'other output'}));
+    registry.register({definition:definition(name),handler:effect});
+    registry.register({definition:definition('read_file'),handler:unrelated});
+    const store=new ProjectCheckpointStore({sessionDir:dir,sessionId:'restart'});
+    for (const goal of ['Record this once', '继续']) {
+      const harness=new Harness({
+        context:{systemPrompt:'test',tools:registry.getDefinitions()},sessionDir:dir,sessionId:'restart',
+        workspaceRoot:root,workspaceLock:{lockedRoot:root,referenceReads:[]},memoryDisabled:true,
+        skipPermissionChecks:true,skipCompletionGate:true,loop:{maxRounds:7},
+      }, new ToolExecutor(registry,{maxRetries:3,retryBaseDelay:0}));
+      let n=0;
+      const result=await harness.run(goal,async()=>{
+        const usage={inputTokens:8,outputTokens:4,totalTokens:12,provider:'local'};
+        const attempt={id:'retry-'+n,name,arguments:{path:'log.txt',content:'one\n'}};
+        const toolCalls=[[attempt],[{id:'read',name:'read_file',arguments:{path:'other.txt'}}],[attempt]][n++];
+        return toolCalls ? {usage,content:'',finishReason:'tool_calls',toolCalls}
+          : {usage,content:'Finished.',finishReason:'stop'};
+      });
+      expect(effect).toHaveBeenCalledTimes(1);
+      expect(await fs.readFile(file,'utf8')).toBe('original\none\n');
+      expect(result.completionStatus).toBe('paused');
+      expect(result.completionReason).toBe('operation_pending');
+      expect((await inspectContinuity((await store.load())!,[])).interrupted).toContain(name);
+    }
+    expect(unrelated).toHaveBeenCalledTimes(2);
+  });
+
   async function resume(workspace = root, skipCompletionGate = true, request = '继续') {
     let prompt = '';
     const harness = new Harness({

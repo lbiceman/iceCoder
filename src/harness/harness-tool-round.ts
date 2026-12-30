@@ -40,7 +40,7 @@ import { classifyToolRoundProgress } from './tool-round-progress.js';
 import { resolveCheckpointUserGoal } from './session-goal-anchor.js';
 import { redactToolCalls } from '../tools/tool-argument-redaction.js';
 import { isBrowserMutation } from '../tools/browser-actions.js';
-import { browserFollowUp, pendingEffectNames, pendingWriteTargets, stillUninspected, outstandingEffects, repeatsPendingWrite } from './interrupted-writes.js';
+import { browserFollowUp, needsManualReceipt, pendingEffectNames, pendingWriteTargets, stillUninspected, outstandingEffects, repeatsPendingWrite } from './interrupted-writes.js';
 import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 import { recordToolOperationOutcomes } from './operation-outcome.js';
 import {
@@ -222,7 +222,8 @@ async function runToolBatch(
   let dispatched = false;
   executableToolCalls = executableToolCalls.filter(call => {
     const interaction = call.name === 'browser' && isBrowserMutation(call.arguments.action);
-    if (!(interaction && dispatched) && !repeatsPendingWrite(call, currentTools, state.interruptedEffects)) {
+    if (!(interaction && dispatched) && !repeatsPendingWrite(call, currentTools, state.interruptedEffects,
+      deps.workspaceRoot, state.interruptedTargets)) {
       if (interaction && call.arguments.action !== 'fill') dispatched = true;
       return true;
     }
@@ -325,17 +326,25 @@ async function runToolBatch(
     if (remaining.length < state.interruptedEffects.length) state.deliveryCheckIssued = false;
     state.interruptedEffects = remaining;
   }
-  // A snapshot in the dispatch batch cannot be independent follow-up evidence.
+  // Record lost replies after inspection. Nothing in the dispatch batch can
+  // verify an uncertain effect, even if a read happens to finish first.
   for (const call of executableToolCalls) {
-    if (call.name !== 'browser') continue;
     const result = toolStats.resultsById?.get(call.id);
-    const marker = browserFollowUp(call, result ??
-      (deps.loopController.isAborted() ? {success:false, output:'', uncertain:true} : undefined));
+    const outcome = state.operationOutcomes?.getByToolCallId(call.id);
+    const lost = result?.uncertain || (!result && deps.loopController.isAborted()
+      && outcome?.disposition !== 'policy_block' && outcome?.disposition !== 'user_denied');
+    if (!lost && call.name !== 'browser') continue;
+    const marker = call.name === 'browser'
+      ? browserFollowUp(call, result ?? (lost ? {success:false, output:'', uncertain:true} : undefined))
+      : pendingEffectNames([call], currentTools, () => outcome?.receipt?.operationId ?? call.id)[0];
     if (marker) {
       state.interruptedEffects = [...new Set([...(state.interruptedEffects ?? []), marker])];
-      const outcome = state.operationOutcomes?.getByToolCallId(call.id);
-      if (outcome?.toolName === 'browser' && outcome.disposition === 'execution_fail' &&
-          (result?.uncertain || !result)) {
+      if (isIntentCheckpointWriteTool(call.name)) {
+        const targets = pendingWriteTargets(deps.workspaceRoot, [call]);
+        state.interruptedTargets = [...new Set([...(state.interruptedTargets ?? []), ...targets])];
+        state.recoveredOutputsChecked = false;
+      }
+      if (lost && needsManualReceipt(marker) && outcome?.disposition === 'execution_fail' && call.name !== TASK_TOOL_NAME) {
         state.operationOutcomes?.record({...outcome, status:'pending', receipt:{operationId:marker}});
       }
       state.deliveryCheckIssued = false;
@@ -358,6 +367,9 @@ async function runToolBatch(
     if (tc.name !== TASK_TOOL_NAME) continue;
     const outcome = deps.agentSpawner?.takeOutcome(tc.id);
     if (!outcome) continue;
+    if (outcome.observation) {
+      state.workerObservation = {agentId: outcome.agentId, callId: tc.id, ...outcome.observation};
+    }
     mergeAgentFileChanges(tc.id, outcome, state);
     agentOutcomes.push(outcome);
   }

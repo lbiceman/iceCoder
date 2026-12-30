@@ -73,8 +73,11 @@ describe('MCPManager browsermcp backend session', () => {
     try {
       await manager.initialize();
       const tool = manager.getRegisteredTools()[0];
+      const before = await tool.handler({}, undefined, AbortSignal.abort());
+      expect(before.uncertain).toBeUndefined();
       const result = await tool.handler({}, undefined, token.signal);
       expect(result.success).toBe(false);
+      expect(result.uncertain).toBe(true);
       expect(token.signal.aborted).toBe(true);
       expect(manager.getServerInfos()[0].status).toBe('ready');
     } finally {
@@ -129,6 +132,7 @@ describe('MCPManager browsermcp backend session', () => {
     const tool = manager.getRegisteredTools().find((t) => t.definition.name === 'mcp_puppeteer_puppeteer_navigate');
     const result = await tool!.handler({ url: 'https://example.com/' });
     expect(result.success).toBe(false);
+    expect(result.uncertain).toBeUndefined();
     expect(result.output).toBe('net::ERR_CONNECTION_CLOSED at https://example.com/');
     expect(result.output).not.toContain('MCP process is still ready');
     const info = manager.getServerInfos().find((s) => s.name === 'puppeteer');
@@ -152,7 +156,26 @@ describe('MCPManager browsermcp backend session', () => {
     const tool = manager.getRegisteredTools().find((t) => t.definition.name === 'mcp_github_create_issue');
     const result = await tool!.handler({ title: 'x' });
     expect(result.success).toBe(false);
+    expect(result.uncertain).toBe(true);
     expect(result.error).toContain('MCP 工具调用失败');
     expect(manager.getServerInfos().find((s) => s.name === 'github')?.status).toBe('error');
+  });
+
+  it.each([false, true])('uses live read-only and destructive hints for dropped MCP replies (%s)', async destructiveHint => {
+    ctrl.listToolsImpl = async () => [{
+      name: 'operation', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true, destructiveHint },
+    }];
+    ctrl.callToolImpl = async () => { throw new Error('connection closed'); };
+    const configPath = await writeTempConfig({ local: { command: 'node', args: ['fake.js'] } });
+    const manager = new MCPManager({ mcpConfigPath: configPath });
+    try {
+      await manager.initialize();
+      const result = await manager.getRegisteredTools()[0].handler({});
+      expect(result.success).toBe(false);
+      expect(result.uncertain).toBe(destructiveHint || undefined);
+    } finally {
+      await manager.shutdown();
+      await fs.rm(path.dirname(configPath), {recursive:true, force:true});
+    }
   });
 });

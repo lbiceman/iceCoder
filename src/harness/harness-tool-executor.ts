@@ -4,7 +4,7 @@ import { planSandboxAccess } from './sandbox-access.js';
 import { awaitApproval } from './run-deadline.js';
 import type { UnifiedMessage, ToolCall, ToolDefinition } from '../llm/types.js';
 import type { ToolExecutor } from '../tools/tool-executor.js';
-import { getToolMetadata, isReusableLocalRead } from '../tools/tool-metadata.js';
+import { getToolMetadata, isReadOnlyCall, isReusableLocalRead } from '../tools/tool-metadata.js';
 import { estimateStringTokens, resolveCompactionUsage } from '../llm/token-estimator.js';
 import { readEffectiveContextWindowTokens } from './context-window-tier.js';
 import {
@@ -134,6 +134,7 @@ interface PolicyBlockContext {
   baseMessage: string;
   errorLabel: string;
   policyReason?: string;
+  accessDenied?: true;
   hostKillLabel?: string;
   messages: UnifiedMessage[];
   onStep?: (event: HarnessStepEvent) => void;
@@ -188,6 +189,7 @@ function emitHarnessPolicyBlock(
     toolName: ctx.tc.name,
     toolSuccess: false,
     toolOutcome: outcome,
+    ...(ctx.accessDenied && { accessDenied: true }),
     toolOutput: stepToolOutputPreview(ctx.tc.name, blockMessage),
     toolError: ctx.policyReason ?? ctx.errorLabel,
     toolArgs: observableToolArgs(ctx.tc),
@@ -369,12 +371,33 @@ export async function executeToolCallsStreaming(
         baseMessage: agentBlock.message,
         errorLabel: 'Sub-agent policy block',
         policyReason: agentBlock.reason,
+        accessDenied: agentBlock.accessDenied,
         messages,
         onStep,
         logger,
         taskState,
         repoContext,
         policyBlockedSignatures,
+      });
+      directTotalCount++;
+      submittedIds.add(tc.id);
+      continue;
+    }
+
+    // An observation never grants permission to perform the effect. A real
+    // policy denial is reportable; a skipped write is not proof of a denial.
+    const permission = resolveToolPermission(tc, deps.permissionRules);
+    const observeOnly = deps.agentScope?.observationOnly && !isReadOnlyCall(tc, definition)
+      && deps.agentScope.observationOnly(tc);
+    if (observeOnly) {
+      const denied = permission.permission === 'deny';
+      emitHarnessPolicyBlock({
+        deps, tc, iteration, messages, onStep, logger, taskState, repoContext, policyBlockedSignatures,
+        baseMessage: denied ? `Tool ${tc.name} denied by policy.`
+          : 'Observation only. This operation could change state and was not executed. Permission is unverified.',
+        errorLabel: denied ? 'Tool denied by policy' : 'Observation only',
+        policyReason: denied ? 'permission_deny' : 'observation_only',
+        accessDenied: denied ? true : undefined,
       });
       directTotalCount++;
       submittedIds.add(tc.id);
@@ -419,6 +442,7 @@ export async function executeToolCallsStreaming(
             baseMessage: mandatory.hardBlockMessage ?? '[Sandbox / Blocked]',
             errorLabel: 'Shell hard block',
             policyReason: 'shell_hard_block',
+            accessDenied: true,
             messages,
             onStep,
             logger,
@@ -524,7 +548,6 @@ export async function executeToolCallsStreaming(
     const capture = tc.name === 'browser' && tc.arguments.action === 'screenshot';
     const runConfirmChecks = capture || !deps.skipPermissionChecks;
     if (runPermissionChecks) {
-      const permission = resolveToolPermission(tc, deps.permissionRules);
       if (permission.permission === 'deny') {
         emitHarnessPolicyBlock({
           deps,
@@ -533,6 +556,7 @@ export async function executeToolCallsStreaming(
           baseMessage: `Tool ${tc.name} denied by policy${permission.reason ? `: ${permission.reason}` : ''}. Please use a different approach or ask the user.`,
           errorLabel: permission.reason ?? 'Tool denied by policy',
           policyReason: 'permission_deny',
+          accessDenied: true,
           messages,
           onStep,
           logger,

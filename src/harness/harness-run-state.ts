@@ -89,6 +89,9 @@ export interface HarnessRunState {
   verificationOutputBuffer: VerificationOutputBuffer;
   /** 与语言/工具无关的操作结果账本，供统一收尾门控使用。 */
   operationOutcomes?: OperationOutcomeLedger;
+  /** Live spawner evidence, never populated from history or serialized receipts. */
+  workerObservation?: { agentId: string; callId: string } &
+    NonNullable<import('./agents/agent-merge.js').AgentTaskOutcome['observation']>;
   /** 当前目标与工作区解析出的确定性停时验收计划。 */
   verificationPlanResolution: VerificationPlanResolution;
   /** 验收 freshness、续轮预算和逐命令证据。 */

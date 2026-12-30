@@ -363,6 +363,13 @@ function isQuestionOnlyPrefix(text: string): boolean {
     || /^(what|why|how)\b/i.test(t);
 }
 
+/** inferIntent defaults unknown requests to question. Require positive evidence
+ * before treating an answer as the sole deliverable. Callers omit tool data. */
+export function hasInformationGoal(text: string): boolean {
+  return inferIntent(text) === 'inspect' || isQuestionOnlyPrefix(text)
+    || /[?？؟]|\b(?:whether|what|why|how|where|when|which|who)\b|是否|能否|可否|如何|为什么/iu.test(text);
+}
+
 /** edit 同义：实现、新增、创建、生成（与下方 inferIntent 分支一致） */
 const EDIT_GOAL_CN = /修改|改|编辑|实现|新增|创建|生成/;
 

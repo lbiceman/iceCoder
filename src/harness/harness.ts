@@ -571,6 +571,7 @@ export class Harness {
         (toolCall) =>
           spawner.runTask(toolCall, {
             config: delegationConfig,
+            userRequest: plainUserText,
             sharedBudget: this.loopController.budget?.forWorker(this.loopController.getLiveApiPromptTokens()),
             toolExecutor: parentToolExecutor,
             workspaceRoot,

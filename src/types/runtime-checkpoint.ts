@@ -596,47 +596,54 @@ function isCheckpointSaveTrigger(value: unknown): value is CheckpointSaveTrigger
   ].includes(String(value));
 }
 
+// Keep V3 validation exhaustive when the harness adds a terminal state.
+const completionStatuses: Record<CompletionStatus, true> = {
+  completed: true,
+  completed_unverified: true,
+  paused: true,
+  failed: true,
+  interrupted: true,
+};
+
+const completionReasons: Record<CompletionReason, true> = {
+  settled: true,
+  verification_passed: true,
+  verification_not_required: true,
+  verification_plan_unavailable: true,
+  verification_plan_invalid: true,
+  verification_failed: true,
+  verification_unavailable: true,
+  user_abort: true,
+  user_checkpoint: true,
+  token_budget: true,
+  max_rounds: true,
+  timeout: true,
+  max_output_tokens: true,
+  stop_hook: true,
+  stop_hook_error: true,
+  circuit_breaker: true,
+  error: true,
+  operation_pending: true,
+  operation_user_denied: true,
+  operation_policy_blocked: true,
+  operation_write_failed: true,
+  agent_failed: true,
+  high_risk_receipt_missing: true,
+  // Retain reasons emitted by earlier V3 writers.
+  condition_pending: true,
+  condition_failed: true,
+  condition_unverifiable: true,
+  operation_failed: true,
+  answer_not_ready: true,
+  settled_without_independent_receipt: true,
+};
+
 function isCompletionStatus(value: unknown): value is CompletionStatus {
-  return [
-    'completed',
-    'completed_unverified',
-    'paused',
-    'failed',
-    'interrupted',
-  ].includes(String(value));
+  return typeof value === 'string' && Object.hasOwn(completionStatuses, value);
 }
 
 function isCompletionReason(value: unknown): value is CompletionReason {
-  return [
-    'verification_passed',
-    'verification_not_required',
-    'verification_plan_unavailable',
-    'verification_plan_invalid',
-    'verification_failed',
-    'verification_unavailable',
-    'user_abort',
-    'user_checkpoint',
-    'token_budget',
-    'max_rounds',
-    'timeout',
-    'max_output_tokens',
-    'stop_hook',
-    'stop_hook_error',
-    'circuit_breaker',
-    'error',
-    'operation_user_denied',
-    'operation_policy_blocked',
-    'operation_write_failed',
-    'condition_pending',
-    'condition_failed',
-    'condition_unverifiable',
-    'operation_pending',
-    'operation_failed',
-    'high_risk_receipt_missing',
-    'answer_not_ready',
-    'settled',
-    'settled_without_independent_receipt',
-  ].includes(String(value));
+  return typeof value === 'string' && Object.hasOwn(completionReasons, value);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

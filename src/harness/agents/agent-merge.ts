@@ -5,11 +5,16 @@
  */
 
 import type { ToolCall } from '../../llm/types.js';
-import { verificationExtension } from '../document-deliverable.js';
-import type { OperationOutcomeLedger } from '../operation-outcome.js';
+import { parseQuery } from '../../discovery/query-intent.js';
+import { writeActions } from '../../discovery/terms.js';
+import { hasUnfulfilledFileDeliverableGoal, verificationExtension } from '../document-deliverable.js';
+import type { CompletionHardStateDecision } from '../completion-state.js';
+import type { HarnessRunState } from '../harness-run-state.js';
+import { shouldApplyCasualHarness } from '../casual-mode.js';
+import type { OperationOutcomeLedger, OperationSubject } from '../operation-outcome.js';
 import type { RepoContext } from '../repo-context.js';
 import type { RunCommandResultClassification } from '../run-command-result.js';
-import type { TaskState } from '../task-state.js';
+import { hasInformationGoal, type TaskState } from '../task-state.js';
 import type { VerificationPlan } from '../verification-plan.js';
 import type { VerificationRuntimeState } from '../verification-state.js';
 import { recordVerificationCommandResult } from '../verification-state.js';
@@ -22,6 +27,8 @@ export interface AgentEvidenceRecord {
 
 export interface AgentTaskOutcome {
   agentId: string;
+  /** Current-run evidence only. Never restored from a transcript or tool-provided JSON. */
+  observation?: OperationSubject & { tool: string; decision: 'denied' };
   filesChanged: AgentFileChange[];
   /** 已按新鲜度过滤：命令之后没有任何子 Agent 再写工作区 */
   freshEvidence: AgentEvidenceRecord[];
@@ -29,6 +36,82 @@ export interface AgentTaskOutcome {
   requiresInspection?: boolean;
   /** The previous parent process did not record this worker's delivery. */
   recovered?: boolean;
+}
+
+const quotes: Record<string, string> = { '"': '"', "'": "'", '`': '`', '“': '”', '‘': '’' };
+
+/** Keep literal targets intact. A suffix of another path is not the requested operation. */
+export function mentionsTarget(text: string, target: string): boolean {
+  if (!target || target.length > 1024 || /[\r\n]/.test(target)) return false;
+  for (let i = text.indexOf(target); i !== -1; i = text.indexOf(target, i + 1)) {
+    const end = i + target.length;
+    const closing = quotes[text[i - 1]];
+    if (closing) {
+      if (text[end] === closing) return true;
+      continue;
+    }
+    if ((i === 0 || /[\s(（:：]/u.test(text[i - 1]))
+      && (end === text.length || /^[\s）),，。！？?;；]|^\.(?:\s|$)/u.test(text.slice(end)))) return true;
+  }
+  return false;
+}
+
+/** Bind an information request to its subject. A separate request for feedback
+ * cannot turn the preceding action into a question. Tool data is never intent. */
+export function isObservationGoal(request: string, {target, wholeOperation}: OperationSubject): boolean {
+  if (!mentionsTarget(request, target)) return false;
+  const subject = '\uFFFC';
+  const clauses = request.replaceAll(subject, ' ').replaceAll(target, subject)
+    .split(/[,，;；。！!\n]|\.(?=\s|$)/u);
+  let observed = false;
+  for (const clause of clauses) {
+    const index = clause.indexOf(subject);
+    const text = clause.replaceAll(subject, ' ').trim();
+    const { verbs, nouns } = parseQuery(text);
+    const effects = verbs.filter(verb => writeActions.includes(verb));
+    if (index < 0) {
+      if (effects.length) return false;
+      continue;
+    }
+    // Only the part introducing the subject can establish a request to
+    // inspect it. A later "explain what happened" says nothing about that.
+    const prefix = clause.slice(0, index).trim();
+    const lead = parseQuery(prefix);
+    const access = ([name]: string[]) => name === 'permission' || name === 'allowed';
+    const inquiry = hasInformationGoal(prefix);
+    const scoped = wholeOperation || inquiry || lead.nouns.some(access)
+      || /^(?:is|are|may|can|would|could)\b/iu.test(prefix);
+    const asksAccess = /能否|可否|是否可以|\bcan (?:i|we)\b/iu.test(prefix)
+      || (scoped && nouns.some(access) && hasInformationGoal(text));
+    if (effects.length > 1 || (effects.length && !asksAccess)) return false;
+    if (!asksAccess && !(prefix ? inquiry || lead.inspecting : hasInformationGoal(text))) return false;
+    observed = true;
+  }
+  return observed;
+}
+
+/** A firsthand observation answers a question, never a request for a side effect. */
+export function observedWorkerReport(
+  state: HarnessRunState, failure: CompletionHardStateDecision, request: string,
+): string | undefined {
+  const fact = state.workerObservation;
+  const {outcome} = failure;
+  if (!fact || failure.reason !== 'agent_failed' || outcome.legacySynthetic
+    || fact.agentId !== outcome.receipt?.operationId || fact.callId !== outcome.toolCallId
+    || !isObservationGoal(request, fact)) return;
+  const task = state.taskState.snapshot();
+  const plan = state.verificationPlanResolution;
+  if (!shouldApplyCasualHarness(task.intent)
+    || task.workspaceMutationVersion || task.filesChanged.length
+    || state.taskState.verificationTargets().length || hasUnfulfilledFileDeliverableGoal(request)
+    || plan?.kind === 'invalid' || (plan?.kind === 'resolved' && plan.plan.source !== 'runtime_default')) return;
+  // Keep all other failures, pending actions, mutations and verification obligations binding.
+  if (!state.operationOutcomes?.list().every(o => o.at < (state.runStartedAt ?? -Infinity)
+    || o.scope === outcome.scope || (o.effect === 'observe' && o.status === 'completed' && o.risk !== 'high'))) return;
+  const subject = fact.tool + ' ' + JSON.stringify(fact.target);
+  return /\p{Script=Han}/u.test(request)
+    ? `子任务 ${fact.agentId} 的 ${subject} 被权限策略拒绝，未执行。`
+    : `Worker ${fact.agentId} was denied permission for ${subject}. The operation was not executed.`;
 }
 
 function syntheticFileCall(parentToolCallId: string, index: number, change: AgentFileChange): ToolCall {

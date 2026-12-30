@@ -5,6 +5,8 @@
  */
 
 import * as cheerio from 'cheerio';
+import { isReadOnlyCall } from '../tool-metadata.js';
+import { isRetryableToolError } from '../tool-executor.js';
 import type { RegisteredTool } from '../types.js';
 
 /** 默认请求超时（毫秒） */
@@ -122,7 +124,7 @@ export function createUrlFetchTool(): RegisteredTool {
         required: ['url'],
       },
     },
-    handler: async (args) => {
+    handler: async (args, _output, signal) => {
       const url = args.url as string;
       const method = (args.method as string) || 'GET';
       const customHeaders = (args.headers as Record<string, string>) || {};
@@ -131,10 +133,11 @@ export function createUrlFetchTool(): RegisteredTool {
       const maxLength = (args.maxLength as number) || 50000;
       const timeout = (args.timeout as number) || DEFAULT_TIMEOUT;
 
+      if (signal?.aborted) return { success: false, output: '', error: '请求已中止' };
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
       try {
-        // 构建请求
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeout);
 
         const headers: Record<string, string> = {
           'User-Agent': DEFAULT_USER_AGENT,
@@ -145,7 +148,7 @@ export function createUrlFetchTool(): RegisteredTool {
         const fetchOptions: RequestInit = {
           method,
           headers,
-          signal: controller.signal,
+          signal: requestSignal,
           redirect: 'follow',
         };
 
@@ -157,7 +160,6 @@ export function createUrlFetchTool(): RegisteredTool {
         }
 
         const response = await fetch(url, fetchOptions);
-        clearTimeout(timer);
 
         if (!response.ok) {
           return {
@@ -208,10 +210,14 @@ export function createUrlFetchTool(): RegisteredTool {
         };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        if (message.includes('abort')) {
-          return { success: false, output: '', error: `请求超时 (${timeout}ms): ${url}` };
-        }
-        return { success: false, output: '', error: `URL 访问失败: ${message}` };
+        const interrupted = requestSignal.aborted || (error instanceof Error && error.name === 'AbortError');
+        const uncertain = !isReadOnlyCall({name:'fetch_url', arguments:args}) && (interrupted || isRetryableToolError(error));
+        return {
+          success: false, output: '', ...(uncertain && { uncertain: true }),
+          error: signal?.aborted ? '请求已中止' : interrupted ? `请求超时 (${timeout}ms): ${url}` : `URL 访问失败: ${message}`,
+        };
+      } finally {
+        clearTimeout(timer);
       }
     },
   };

@@ -94,6 +94,21 @@ function checkpoint(): ProjectCheckpointV3 {
 }
 
 describe('ProjectCheckpointV3', () => {
+  it('accepts legacy completion reasons but rejects unknown or non-string completion fields', () => {
+    const value = checkpoint();
+    value.completion.status = 'completed_unverified';
+    value.completion.reason = 'settled_without_independent_receipt';
+    expect(isProjectCheckpointV3(value)).toBe(true);
+    for (const invalid of [
+      { status: 'unknown' }, { status: ['failed'] },
+      { reason: 'unknown' }, { reason: 'toString' }, { reason: ['settled'] },
+    ]) {
+      expect(isProjectCheckpointV3({
+        ...value, completion: { ...value.completion, ...invalid },
+      })).toBe(false);
+    }
+  });
+
   it('strictly validates required aggregate sections while passing unknown extensions', () => {
     const value = checkpoint();
     expect(isProjectCheckpointV3(value)).toBe(true);

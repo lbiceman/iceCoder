@@ -321,15 +321,19 @@ export class MCPManager {
         };
       }
 
-      if (!record.tools.some(tool => tool.name === toolName)) {
+      const tool = record.tools.find(item => item.name === toolName);
+      if (!tool) {
         return { success: false, output: '', error: 'MCP tool was removed. Refresh the available tools.' };
       }
+      // Only a lost reply to a dispatched, potentially mutating call needs reconciliation.
+      const mayWrite = tool.annotations?.readOnlyHint !== true || tool.annotations?.destructiveHint === true;
+      const interrupted = mayWrite ? { ...cancelled, uncertain: true } : cancelled;
       try {
         const client = record.client;
         const result = await client.callTool(toolName, args, signal, () => client === record.client && available());
-        if (signal?.aborted) return cancelled;
+        if (signal?.aborted) return result.isError ? cancelled : interrupted;
         const formatted = await formatMcpToolResult(result);
-        if (signal?.aborted) return cancelled;
+        if (signal?.aborted) return result.isError ? cancelled : interrupted;
         const output = this.settleBrowserBackend(record, !result.isError, formatted.output);
         return {
           success: !result.isError,
@@ -342,7 +346,7 @@ export class MCPManager {
           return { success: false, output: '', error: err.message };
         }
         // One cancelled turn must not restart the shared server or detach a browser session.
-        if (signal?.aborted) return cancelled;
+        if (signal?.aborted) return interrupted;
         const message = err instanceof Error ? err.message : String(err);
         if (record.backend.kind === 'browser_extension' && isBrowserExtensionDetachedError(message)) {
           const output = this.settleBrowserBackend(record, false, message);
@@ -358,6 +362,7 @@ export class MCPManager {
         return {
           success: false,
           output: '',
+          ...(mayWrite && { uncertain: true }),
           error: `MCP 工具调用失败 [${serverName}/${toolName}]: ${message}`,
         };
       }

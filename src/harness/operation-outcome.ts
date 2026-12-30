@@ -1,8 +1,7 @@
 import { createHash } from 'node:crypto';
 import { mismatchedRunCommandId } from './run-command-result.js';
 import type { ToolCall, UnifiedMessage } from '../llm/types.js';
-import { isBrowserMutation } from '../tools/browser-actions.js';
-import { getToolMetadata } from '../tools/tool-metadata.js';
+import { getToolMetadata, isReadOnlyCall } from '../tools/tool-metadata.js';
 import type {
   ToolEffect,
   ToolReceipt,
@@ -191,7 +190,7 @@ export function collectToolOperationOutcomes(
     const actual = options.resultsById?.get(toolCall.id);
     // Only the executor can supply trusted result fields. Keep legacy shell/job
     // parsing for tools that do not yet implement structured results.
-    if (actual && (actual.effect || actual.status || actual.receipt || actual.risk ||
+    if (actual && (actual.effect || actual.status || actual.receipt || actual.risk || actual.uncertain ||
         getToolMetadata(toolCall.name).isReadOnly || toolCall.name === 'browser')) {
       outcomes.push(normalizeOperationOutcome(toolCall, actual, {
         disposition: actual.success && actual.status !== 'failed' ? 'executed' : 'execution_fail', now: options.now,
@@ -263,10 +262,9 @@ export function normalizeOperationOutcome(
   options: NormalizeOperationOutcomeOptions = {},
 ): OperationOutcome {
   // JSON returned by a read is content, not a tool-provided process receipt.
-  const browser = toolCall.name === 'browser';
-  const effect = result.effect ?? (browser && !isBrowserMutation(toolCall.arguments?.action)
-    ? 'observe' : inferEffect(toolCall.name));
-  const opaque = effect === 'observe' || browser;
+  const opaquePayload = toolCall.name === 'browser' || getToolMetadata(toolCall.name).isReadOnly;
+  const effect = result.effect ?? (opaquePayload && isReadOnlyCall(toolCall) ? 'observe' : inferEffect(toolCall.name));
+  const opaque = effect === 'observe' || opaquePayload;
   const parsed = opaque ? null : parseObject(result.output);
   const mismatch = toolCall.name === 'run_command' && mismatchedRunCommandId(toolCall.arguments,parsed);
   const status = mismatch || (!result.success && result.status === 'completed') ? 'failed' :
@@ -342,7 +340,7 @@ function inferReversibility(
   risk: ToolRisk,
 ): OperationReversibility {
   const metadata = getToolMetadata(toolName);
-  if (metadata.isReadOnly || effect === 'observe') return 'reversible';
+  if (effect === 'observe') return 'reversible';
   if (effect === 'external_change' || metadata.tags.includes('network')) return 'irreversible';
   if (metadata.isDestructive || metadata.tags.includes('file_delete') || risk === 'high') {
     return 'compensatable';
@@ -354,7 +352,6 @@ function inferReversibility(
 
 function inferEffect(toolName: string): ToolEffect {
   const metadata = getToolMetadata(toolName);
-  if (metadata.isReadOnly) return 'observe';
   if (metadata.tags.includes('file_write') || metadata.tags.includes('file_delete')) {
     return 'local_change';
   }
@@ -375,7 +372,7 @@ function inferReceipt(
     parsed?.operation_id,
     parsed?.id,
   );
-  const target = extractTarget(toolCall.arguments);
+  const target = operationSubject(toolCall.arguments)?.target;
   const exitCode = typeof parsed?.exitCode === 'number' ? parsed.exitCode : undefined;
   const version = firstString(parsed?.version, parsed?.etag, parsed?.revision);
   const summary = status === 'completed' && result.output.trim()
@@ -409,7 +406,7 @@ function inferScope(
   if (operationId) return toolCall.name === 'run_command'
     ? `operation:${operationId}` : `operation:${toolCall.name}:${operationId}`;
 
-  const target = receipt?.target ?? extractTarget(toolCall.arguments);
+  const target = receipt?.target ?? operationSubject(toolCall.arguments)?.target;
   if (target && getToolMetadata(toolCall.name).tags.some(tag => tag === 'file_write' || tag === 'file_read')) {
     const file = target.replace(/\\/g,'/').replace(/^(?:\.\/)+/,'');
     return 'target:' + (process.platform === 'win32' ? file.toLowerCase() : file);
@@ -426,12 +423,24 @@ function inferFailureDisposition(result: ToolResult): OperationDisposition {
   return 'execution_fail';
 }
 
-function extractTarget(args: Record<string, unknown>): string | undefined {
+export interface OperationSubject {
+  target: string;
+  /** A complete invocation can itself be the subject of an access check. */
+  wholeOperation: boolean;
+}
+
+export function operationSubject(args: Record<string, unknown>, requireUnique = false): OperationSubject | undefined {
+  let subject: OperationSubject | undefined;
   for (const key of ['path', 'filePath', 'file_path', 'target', 'url', 'command', 'cmd']) {
     const value = args[key];
-    if (typeof value === 'string' && value.trim()) return value.trim();
+    if (typeof value !== 'string' || !value.trim()) continue;
+    const target = value.trim();
+    const wholeOperation = key === 'command' || key === 'cmd';
+    if (subject && (subject.target !== target || subject.wholeOperation !== wholeOperation)) return;
+    subject = {target, wholeOperation};
+    if (!requireUnique) break;
   }
-  return undefined;
+  return subject;
 }
 
 function stableArgs(args: Record<string, unknown>): string {

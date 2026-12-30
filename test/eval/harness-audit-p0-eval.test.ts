@@ -38,9 +38,10 @@ function toolCallResponse(calls: { id: string; name: string; args?: Record<strin
 function createToolExecutor(
   handlers: Record<string, ToolHandler>,
   toolTimeout = 5_000,
+  options?: { readOnly: boolean },
 ): { executor: ToolExecutor; tools: ToolDefinition[] } {
   const registry = new ToolRegistry();
-  const tools = Object.keys(handlers).map(makeTool);
+  const tools = Object.keys(handlers).map(name => ({...makeTool(name), ...options}));
   for (const t of tools) registry.register({ definition: t, handler: handlers[t.name]! });
   return {
     tools,
@@ -97,7 +98,7 @@ describe('eval: harness audit P0', () => {
 
   it('a hung tool times out once (no retry storm) and the loop continues to model_done', async () => {
     const slow = vi.fn<ToolHandler>(hang);
-    const { executor, tools } = createToolExecutor({ slow_probe: slow }, 150);
+    const { executor, tools } = createToolExecutor({ slow_probe: slow }, 150, {readOnly:true});
     const harness = new Harness(minConfig({ tools }), executor);
     stubMemoryPersist(harness);
     const captured: UnifiedMessage[][] = [];
@@ -115,6 +116,19 @@ describe('eval: harness audit P0', () => {
     expect(slow).toHaveBeenCalledTimes(1);
     expect(toolMessage(captured[1], 'p1')).toContain('超时');
   }, 20_000);
+
+  it('does not infer read-only access from a probe name or the model after a timeout', async () => {
+    const slow = vi.fn<ToolHandler>(hang);
+    const { executor, tools } = createToolExecutor({ slow_probe: slow }, 150);
+    const harness = new Harness(minConfig({ tools }), executor);
+    stubMemoryPersist(harness);
+    let step = 0;
+    const result = await harness.run('probe the service', async () => ++step === 1
+      ? toolCallResponse([{id:'p1',name:'slow_probe',args:{readOnly:true}}]) : finalResponse('Done.'));
+    expect(slow).toHaveBeenCalledTimes(1);
+    expect(result.completionStatus).toBe('paused');
+    expect(result.completionReason).toBe('operation_pending');
+  });
 
   it('user abort during a hung tool ends the run promptly with user_abort', async () => {
     const ac = new AbortController();

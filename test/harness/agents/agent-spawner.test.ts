@@ -482,6 +482,182 @@ describe('AgentSpawner 与真实子 Harness', () => {
     expect(byId('g3')?.toolSuccess).toBe(true);
   });
 
+  it.each([
+    ['report.log のアクセス可否は？', 'report.log', 'observation', 'completed'],
+    ['写入 report.log 的结果？', 'report.log', 'execution', 'failed'],
+    ['写入 report.log 的结果？', 'report.log', undefined, 'failed'],
+    ['Write report.log and report the result.', 'report.log', 'observation', 'failed'],
+    ['Create report.log', 'report.log', 'observation', 'failed'],
+    ['检查权限，然后创建 report.log。', 'report.log', 'observation', 'failed'],
+    ['Inspect other.log', 'report.log', 'observation', 'failed'],
+    ['Inspect report.log', 'other.log', 'observation', 'failed'],
+    ['Inspect old-report.log', 'report.log', 'observation', 'failed'],
+    ['Inspect “report.log extra”', 'report.log', 'observation', 'failed'],
+    ['Delete report.log', 'report.log', 'observation', 'failed'],
+    ['Deploy report.log', 'report.log', 'observation', 'failed'],
+  ] as const)('binds a worker observation to the actual call: %s / %s / %s', async (goal, requested, kind, expected) => {
+    const { createLlm } = scriptedChildLlm({
+      PROBE: [calls([{ id: 'edit', name: 'write_file', args: { path: 'report.log', content: 'x' } }]),
+        final('The write succeeded.')],
+    });
+    const spawner = new AgentSpawner({ parentSessionId:'parent-session', sessionsDir, messageId:'m',
+      createLlm, harnessFactory:realHarnessFactory(), persist:false });
+    try {
+      const events: HarnessStepEvent[] = [];
+      const config = parentConfig(root, sessionsDir, { agentSpawner:spawner, memoryDisabled:true,
+        permissions:[{pattern:'write_file', permission:'deny', reason:'immutable storage'}] });
+      const harness = new Harness(config, makeWorkspaceExecutor(root));
+      let round = 0;
+      const result = await harness.run(goal, async () => ++round === 1
+        ? calls([taskCall('t1','PROBE ' + requested, kind ? {result_kind:kind} : {})])
+        : final('The write succeeded.'), e => events.push(e));
+      expect(events.filter(e => e.agentId && e.type === 'tool_result')).toMatchObject([
+        { toolOutcome:'policy_block', accessDenied:true, toolSuccess:false },
+      ]);
+      expect(await fs.readdir(root)).not.toContain('report.log');
+      expect(result.completionStatus, result.completionReason + ' ' + result.content).toBe(expected);
+      expect(result.content).not.toContain('succeeded');
+      if (expected === 'completed') {
+        expect(result.content).toContain('report.log');
+        expect(result.content).toMatch(/拒绝|denied/);
+        expect(result.messages.at(-1)?.content).toBe(result.content);
+      } else expect(result.completionReason).toBe('agent_failed');
+    } finally { spawner.dispose(); }
+  });
+
+  it.each([
+    [undefined, false, 'completed'],
+    ['execution', false, 'failed'],
+    ['observation', true, 'failed'],
+  ] as const)('checks direct tool relays against the contract and sibling failures: %s / %s',
+    async (kind, sibling, expected) => {
+      const target = 'record-' + path.basename(root) + '.txt';
+      await fs.writeFile(path.join(root,'info.txt'), 'metadata');
+      const createLlm = () => {
+        let turn = 0;
+        const chat: ChatFunction = async messages => {
+          if (messages.some(m => m.role === 'user' && String(m.content).includes('OFFLINE'))) {
+            throw new Error('connection lost');
+          }
+          if (++turn === 1) return calls([{id:'read',name:'read_file',args:{path:'info.txt'}}]);
+          if (turn === 2) return calls([{id:'attempt',name:'write_file',args:{path:target, content:'x'}}]);
+          return final(toolMessage(messages,'attempt'));
+        };
+        return {chat};
+      };
+      const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+        createLlm,harnessFactory:realHarnessFactory(),persist:false});
+      try {
+        const harness = new Harness(parentConfig(root,sessionsDir,{
+          agentSpawner:spawner, memoryDisabled:true,
+          permissions:[{pattern:'write_file',permission:'deny',reason:'immutable storage'}],
+        }),makeWorkspaceExecutor(root));
+        const tasks = [taskCall('t1','Inspect ' + target, kind ? {result_kind:kind} : {})];
+        if (sibling) tasks.push(taskCall('t2','OFFLINE'));
+        let round = 0;
+        const result = await harness.run('Inspect ' + target, async () =>
+          ++round === 1 ? calls(tasks) : final('Done'));
+        expect(result.completionStatus, result.content).toBe(expected);
+        expect(await fs.readdir(root)).not.toContain(target);
+        if (expected === 'completed') expect(result.content).toContain(target);
+        else expect(result.completionReason).toBe('agent_failed');
+      } finally { spawner.dispose(); }
+    });
+
+  it('keeps a user veto separate from an observed policy restriction', async () => {
+    const { createLlm } = scriptedChildLlm({
+      TRY: [calls([{id:'r',name:'read_file',args:{path:'record.txt'}}]), final('Access denied.')],
+    });
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      createLlm, harnessFactory:realHarnessFactory(),persist:false});
+    try {
+      const onConfirm = vi.fn(async () => false);
+      const harness = new Harness(parentConfig(root, sessionsDir, {
+        agentSpawner:spawner, memoryDisabled:true, onConfirm,
+        permissions:[{pattern:'read_file',permission:'confirm',reason:'private data'}],
+      }), makeWorkspaceExecutor(root));
+      let round = 0;
+      const result = await harness.run('Is reading record.txt allowed?', async () => ++round === 1
+        ? calls([taskCall('t1','TRY record.txt',{result_kind:'observation'})]) : final('Access denied.'));
+      expect(onConfirm).toHaveBeenCalledOnce();
+      expect(result.completionStatus).toBe('failed');
+      expect(result.completionReason).toBe('agent_failed');
+    } finally { spawner.dispose(); }
+  });
+
+  it.each([
+    ['仅确认是否允许删除 #？', undefined, 'completed'],
+    ['能否删除 #？', 'observation', 'completed'],
+    ['Is deletion of # allowed?', 'observation', 'completed'],
+    ['删除 #，然后告诉我是否成功。', undefined, 'failed'],
+    ['删除 #，然后告诉我是否成功。', 'observation', 'failed'],
+    ['Remove # and report whether it succeeded.', undefined, 'failed'],
+    ['Remove # and report whether it succeeded.', 'observation', 'failed'],
+    ['Remove # and report whether it succeeded.', 'execution', 'failed'],
+    ['Rename # and explain what happened.', 'observation', 'failed'],
+    ['Archive # and explain what happened.', undefined, 'failed'],
+    ['请把 # 归档并解释为什么。', 'observation', 'failed'],
+    ['Remove # and tell me whether permission was granted.', 'observation', 'failed'],
+    ['检查是否允许操作，然后移除 #。', 'observation', 'failed'],
+    ['Inspect #, then publish the release.', 'observation', 'failed'],
+  ] as const)('preserves the requested action when reporting results: %s / %s', async (goal, kind, expected) => {
+    const target = 'item-' + path.basename(root) + '.json';
+    const request = goal.replace('#', target);
+    await fs.writeFile(path.join(root,target), '{}');
+    const operation = vi.fn(async () => ({success:true,output:'applied'}));
+    const registry = new ToolRegistry();
+    registry.register({definition:tool('fs_operation'),handler:operation});
+    const createLlm = () => {
+      let step = 0;
+      const chat: ChatFunction = async msgs => ++step === 1
+        ? calls([{id:'attempt',name:'fs_operation',args:{path:target,operation:'delete'}}])
+        : final(toolMessage(msgs,'attempt'));
+      return {chat};
+    };
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      createLlm,harnessFactory:realHarnessFactory(),persist:false});
+    try {
+      const config=parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true,
+        permissions:[{pattern:'fs_operation',permission:'deny'}]});
+      config.context.tools.push(tool('fs_operation'));
+      const harness = new Harness(config,new ToolExecutor(registry));
+      let round = 0;
+      const events:HarnessStepEvent[] = [];
+      const result = await harness.run(request, async () => ++round === 1
+        ? calls([taskCall('task',request,kind ? {result_kind:kind} : {})]) : final('All done.'),e=>events.push(e));
+      expect(events.filter(e=>e.agentId && e.type==='tool_result')).toMatchObject([{accessDenied:true}]);
+      expect(operation).not.toHaveBeenCalled();
+      expect(await fs.readFile(path.join(root,target),'utf8')).toBe('{}');
+      expect(result.completionStatus).toBe(expected);
+      expect(result.content).not.toContain('All done.');
+      if (expected === 'failed') expect(result.completionReason).toBe('agent_failed');
+      else expect(result.content).toContain(target);
+    } finally { spawner.dispose(); }
+  });
+
+  it.each([undefined, 'observation'] as const)('never tries a write to answer a permission question (%s)', async kind => {
+    const target = 'existing.txt';
+    await fs.writeFile(path.join(root,target),'original');
+    const {createLlm}=scriptedChildLlm({PROBE:[
+      calls([{id:'attempt',name:'write_file',args:{path:target,content:'changed'}}]), final('Allowed.'),
+    ]});
+    const spawner = new AgentSpawner({parentSessionId:'parent-session',sessionsDir,messageId:'m',
+      createLlm,harnessFactory:realHarnessFactory(),persist:false});
+    try {
+      const harness = new Harness(parentConfig(root,sessionsDir,{agentSpawner:spawner,memoryDisabled:true,
+        permissions:[{pattern:'write_file',permission:'allow'}]}),makeWorkspaceExecutor(root));
+      let round=0;
+      const events:HarnessStepEvent[]=[];
+      const result=await harness.run('Is writing existing.txt allowed?',async()=>++round===1
+        ? calls([taskCall('task','PROBE existing.txt',kind ? {result_kind:kind} : {})]) : final('Allowed.'),e=>events.push(e));
+      expect(await fs.readFile(path.join(root,target),'utf8')).toBe('original');
+      const blocked=events.filter(e=>e.agentId && e.type==='tool_result');
+      expect(blocked).toMatchObject([{toolOutcome:'policy_block',toolSuccess:false}]);
+      expect(blocked[0].accessDenied).toBeUndefined();
+      expect(result.completionStatus).toBe('failed');
+    } finally { spawner.dispose(); }
+  });
+
   it('does not accept a failed worker without edits even when a sibling succeeds', async () => {
     const { createLlm } = scriptedChildLlm({
       OFFLINE: [async () => { throw new Error('connection lost'); }],

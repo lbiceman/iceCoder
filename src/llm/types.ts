@@ -108,6 +108,8 @@ export interface ToolDefinition {
   name: string;
   description: string;
   parameters: Record<string, any>; // JSON Schema
+  /** Trusted local custom tools only. Never inferred from call arguments or prose. */
+  readOnly?: boolean;
 }
 
 /**

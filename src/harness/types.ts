@@ -224,12 +224,14 @@ export interface HarnessConfig {
 
 /** 子 Agent 工具作用域：由 AgentSpawner 为每个子 Harness 构造。 */
 export interface AgentToolScope {
+  /** Restrict a report-only delegation, even when the ordinary permissions allow a write. */
+  observationOnly?(call: import('../llm/types.js').ToolCall): boolean;
   mailbox?: import('./agents/team-board.js').Mailbox;
   agentId: string;
   /** 返回非空时按 Harness 策略拦截该调用（不执行）。 */
   checkBeforeTool(
     toolCall: import('../llm/types.js').ToolCall,
-  ): { reason: string; message: string } | null;
+  ): { reason: string; message: string; accessDenied?: true } | null;
   /**
    * run_command 前后工作区清单差异（无法事先加租约，只能事后发现）。
    * 批量新建的文件不在 created 里，只给数量 bulkCreatedSkipped。
@@ -296,6 +298,8 @@ export interface HarnessStepEvent {
   toolError?: string;
   /** 工具结果语义：executed=真执行；policy_block=Harness 策略拦截；user_denied=用户拒绝；execution_fail=执行器失败 */
   toolOutcome?: ToolOutcome;
+  /** A definitive access decision, distinct from a conflict, failed preflight or missing approver. */
+  accessDenied?: true;
   totalToolCalls?: number;
   stopReason?: StopReason;
   completionStatus?: CompletionStatus;

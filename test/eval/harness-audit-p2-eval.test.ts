@@ -47,10 +47,10 @@ function toolCallResponse(calls: { id: string; name: string; args?: Record<strin
 
 function createToolExecutor(
   handlers: Record<string, ToolHandler>,
-  options?: { maxRetries?: number; retryBaseDelay?: number; toolTimeout?: number },
+  options?: { maxRetries?: number; retryBaseDelay?: number; toolTimeout?: number; readOnly?: boolean },
 ): { executor: ToolExecutor; tools: ToolDefinition[] } {
   const registry = new ToolRegistry();
-  const tools = Object.keys(handlers).map(makeTool);
+  const tools = Object.keys(handlers).map(name => ({...makeTool(name), readOnly: options?.readOnly}));
   for (const t of tools) registry.register({ definition: t, handler: handlers[t.name]! });
   return {
     tools,
@@ -285,7 +285,7 @@ describe('eval: harness audit P2', () => {
       }
       return { success: true, output: 'recovered' };
     });
-    const retry = createToolExecutor({ flaky_tool: flaky }, { maxRetries: 3, retryBaseDelay: 0 });
+    const retry = createToolExecutor({ flaky_tool: flaky }, { maxRetries: 3, retryBaseDelay: 0, readOnly: true });
     const call: ToolCall = { id: 'f1', name: 'flaky_tool', arguments: {} };
     const recovered = await retry.executor.executeTool(call);
     expect(attempts).toBe(3);
@@ -300,7 +300,7 @@ describe('eval: harness audit P2', () => {
     });
     const { executor } = createToolExecutor(
       { flaky_tool: flaky },
-      { maxRetries: 3, retryBaseDelay: 5_000 },
+      { maxRetries: 3, retryBaseDelay: 5_000, readOnly: true },
     );
     const started = Date.now();
     const result = await executor.executeTool(

@@ -9,6 +9,8 @@
  */
 
 import { AgentReports } from './agent-reports.js';
+import { operationSubject, type OperationSubject } from '../operation-outcome.js';
+import { isReadOnlyCall } from '../../tools/tool-metadata.js';
 import { AgentScheduler } from './agent-scheduler.js';
 import { AgentToolTracking, collectCommandRecords, isTerminalClassification, type TrackedAgent } from './agent-tool-tracking.js';
 import path from 'node:path';
@@ -38,7 +40,7 @@ import type {
 } from '../types.js';
 import type { ShellMandatoryConfirmRequest } from '../harness-permission-runtime.js';
 import { findBlockedSubAgentGitSubcommand, formatSubAgentGitBlockMessage } from './agent-git-policy.js';
-import type { AgentEvidenceRecord, AgentTaskOutcome } from './agent-merge.js';
+import { isObservationGoal, mentionsTarget, type AgentEvidenceRecord, type AgentTaskOutcome } from './agent-merge.js';
 import { buildSubAgentSystemPrompt } from './agent-prompts.js';
 import {
   AGENT_REPORT_PREVIEW_CHARS,
@@ -75,7 +77,7 @@ import {
   sessionAgentBackgroundHub,
   type DrainedBackgroundResult,
 } from './agent-background-hub.js';
-import { parseCheckAgentInput, parseTaskToolInput } from './task-tool.js';
+import { parseCheckAgentInput, parseTaskToolInput, type TaskToolInput } from './task-tool.js';
 import {
   WriteLeaseRegistry,
   formatLeaseRejectMessage,
@@ -141,6 +143,7 @@ export interface AgentSpawnerOptions {
 
 export interface AgentParentContext {
   config: HarnessConfig;
+  userRequest?: string;
   sharedBudget?: HarnessConfig['loop']['sharedBudget'];
   /** 主会话的原始 ToolExecutor（子 Agent 共用同一套工具实现） */
   toolExecutor: ToolExecutor;
@@ -170,6 +173,9 @@ const FORWARDED_EVENT_TYPES = new Set<HarnessStepEvent['type']>([
 
 interface AgentRun extends TrackedAgent {
   board: TeamBoard;
+  resultKind?: TaskToolInput['resultKind'];
+  /** undefined until a decision, null after competing effects or failures. */
+  deniedCall?: (OperationSubject & { id: string; tool: string }) | null;
   exploration?: { key: string; executor: ToolExecutor; config: HarnessConfig; signal?: AbortSignal; result?: Promise<ToolResult> };
   resumedFrom?: string;
   handoff?: string;
@@ -194,6 +200,7 @@ interface AgentRun extends TrackedAgent {
 }
 
 interface PendingOutcome {
+  observation?: AgentTaskOutcome['observation'];
   requiresInspection?: boolean;
   agentId: string;
   filesChanged: AgentFileChange[];
@@ -516,6 +523,7 @@ export class AgentSpawner {
     return {
       agentId: pending.agentId,
       filesChanged: pending.filesChanged,
+      ...(pending.observation && {observation: pending.observation}),
       ...(pending.requiresInspection && {requiresInspection:true}),
       freshEvidence: pending.evidence
         .filter(e => e.writeSeq === this.tracking.revision)
@@ -558,7 +566,7 @@ export class AgentSpawner {
     // Reviews may intentionally seek independent opinions. Never cache a completed report.
     const exploration: AgentRun['exploration'] = type.name === 'explore' && !resumedFrom ? {
       key: JSON.stringify([this.parentTurn, this.tracking.revision, parent.workspaceRoot, parent.lockedWorkspaceRoot,
-        parent.referenceReads, parent.deadline, parsed.input.runInBackground, parsed.input.prompt]),
+        parent.referenceReads, parent.deadline, parsed.input.runInBackground, parsed.input.prompt, parsed.input.resultKind]),
       executor: parent.toolExecutor, config:parent.config, signal: parent.signal,
     } : undefined;
     if (exploration) {
@@ -592,6 +600,7 @@ export class AgentSpawner {
       agentId,
       type,
       prompt: parsed.input.prompt,
+      resultKind: parsed.input.resultKind,
       parentToolCallId: toolCall.id,
       view: {
         agentId,
@@ -878,7 +887,7 @@ export class AgentSpawner {
         sessionDir: pc.checkpointOwner?.sessionDir ?? pc.sessionDir ?? this.options.sessionsDir,
         sessionId: pc.checkpointOwner?.sessionId ?? pc.sessionId ?? this.options.parentSessionId,
       },
-      agentScope: this.createScope(run),
+      agentScope: this.createScope(run, parent.userRequest),
       workspaceLock: {
         ...(parent.lockedWorkspaceRoot ? { lockedRoot: parent.lockedWorkspaceRoot } : {}),
         referenceReads: [...(parent.referenceReads ?? [])],
@@ -888,22 +897,28 @@ export class AgentSpawner {
 
   // ─── 写租约 / 只读 / git 限制 ───
 
-  private createScope(run: AgentRun): AgentToolScope {
+  private createScope(run: AgentRun, userRequest?: string): AgentToolScope {
     return {
       agentId: run.agentId,
+      observationOnly(call) {
+        if (run.resultKind === 'observation') return true;
+        const subject = operationSubject(call.arguments, true);
+        return !!userRequest && !!subject && isObservationGoal(userRequest, subject);
+      },
       mailbox: run.board.mailbox(run.agentId,()=>{ void this.persistMeta(run); }),
       checkBeforeTool: (toolCall) => {
         const gitSub = findBlockedSubAgentGitSubcommand(toolCall);
         if (gitSub) {
-          return { reason: 'sub_agent_git_blocked', message: formatSubAgentGitBlockMessage(gitSub) };
+          return { accessDenied: true, reason: 'sub_agent_git_blocked', message: formatSubAgentGitBlockMessage(gitSub) };
         }
         if (run.type.readOnly && !isToolAllowedForAgentType(run.type, toolCall.name)) {
-          return { reason: 'sub_agent_read_only', message: '[Harness / Sub-Agent] Read-only agent cannot use ' + toolCall.name };
+          return { accessDenied: true, reason: 'sub_agent_read_only', message: '[Harness / Sub-Agent] Read-only agent cannot use ' + toolCall.name };
         }
         if (run.type.readOnly && toolCall.name === 'fs_operation') {
           const op = String(toolCall.arguments?.operation ?? '').toLowerCase();
           if (op !== 'list') {
             return {
+              accessDenied: true,
               reason: 'sub_agent_read_only',
               message: `[Harness / Sub-Agent] This is a read-only ${run.type.name} agent; fs_operation "${op}" is not allowed.`,
             };
@@ -966,6 +981,20 @@ export class AgentSpawner {
         break;
       case 'tool_result':
         run.view.toolCalls++;
+        // Reads may accompany an observation. Any other effect or unresolved
+        // result makes a single verdict insufficient to account for this run.
+        if (event.toolSuccess && event.toolName && isReadOnlyCall({
+          name: event.toolName, arguments: event.toolArgs ?? {},
+        })) break;
+        if (run.deniedCall === undefined && event.accessDenied && event.toolOutcome === 'policy_block'
+          && event.toolCallId && event.toolName) {
+          const subject = operationSubject(event.toolArgs ?? {}, true);
+          if (subject && mentionsTarget(run.prompt, subject.target)) {
+            run.deniedCall = {id: event.toolCallId, tool: event.toolName, ...subject};
+            break;
+          }
+        }
+        run.deniedCall = null;
         break;
       case 'stream_delta':
         if (event.delta) {
@@ -1123,8 +1152,25 @@ export class AgentSpawner {
     // command against its own plan. A failed verification cannot grant this.
     const requiresInspection = data.status !== 'completed' || commands.some(c=>c.pending)
       || (!!run.view.unverified && data.completionReason !== 'verification_plan_unavailable');
+    // A policy verdict is evidence of what was observed, never of a successful action.
+    // For older delegates without a result contract, only a direct relay of the
+    // exact tool message can supply an observation. Prose alone is not evidence.
+    let observation: AgentTaskOutcome['observation'];
+    const denied = run.deniedCall;
+    if (denied && run.resultKind !== 'execution' && data.completionStatus === 'paused'
+      && data.completionReason === 'operation_policy_blocked'
+      && !run.abortReason && !run.worktree && !run.resumedFrom && !run.background
+      && !run.undelivered.length && !filesChanged.length && !commands.length) {
+      const messages = data.messages.filter(m => m.role === 'tool' && m.toolCallId === denied.id);
+      const raw = messages.length === 1 && messages[0].content;
+      if (typeof raw === 'string' && raw.trim()
+        && (run.resultKind === 'observation' || report === raw.trim())) {
+        observation = {tool: denied.tool, target: denied.target, wholeOperation: denied.wholeOperation, decision: 'denied'};
+      }
+    }
     this.outcomes.set(run.background ? 'bg:' + run.agentId : run.parentToolCallId, {
       agentId: run.agentId,
+      observation,
       filesChanged,
       requiresInspection,
       // Preserve the actual file changes on interruption, never let a
@@ -1180,7 +1226,8 @@ export class AgentSpawner {
     if (run.worktreePaths && run.view.worktreeState !== 'merged') {
       return { success:false, status:'failed', receipt, output, error:data.error || 'Worktree did not merge' };
     }
-    return { success:true, status:requiresInspection ? 'failed' : 'completed', receipt, output };
+    return { success:true, status:requiresInspection ? 'failed' : 'completed', receipt, output,
+      ...(data.completionReason === 'operation_pending' && {uncertain: true}) };
   }
 
   private async persistMeta(run: AgentRun, extra: Partial<AgentMetaRecord> = {}): Promise<void> {

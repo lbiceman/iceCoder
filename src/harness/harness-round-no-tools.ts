@@ -1,4 +1,5 @@
 import type { LLMResponse } from '../llm/types.js';
+import { observedWorkerReport } from './agents/agent-merge.js';
 import { isIntentCheckpointWriteTool } from './intent-checkpoint-turn-snapshot.js';
 import { pendingObservedEdit } from './document-deliverable.js';
 import { changedAfterInspection, needsManualReceipt, pendingPathSummary, pendingEffectSummary } from './interrupted-writes.js';
@@ -303,10 +304,10 @@ export async function handleNoToolCalls(
   }
   const unread = state.interruptedTargets ?? [];
   const canInspect = currentTools.some(tool => tool.name === 'read_file');
-  // Uncertain external writes and worker receipts survive even in unattended runs.
+  // A lost reply must survive unattended runs too. Otherwise completing the
+  // run clears the durable marker and a restart can replay the same write.
   const manual = state.interruptedEffects?.filter(needsManualReceipt) ?? [];
-  const needsInspection = manual.length > 0 || state.interruptedEffects?.some(key => key.startsWith('mcp:')) ||
-    (!deps.skipCompletionGate && (unread.length > 0 || state.interruptedEffects?.length));
+  const needsInspection = !!state.interruptedEffects?.length || (!deps.skipCompletionGate && unread.length > 0);
   if (jobs.length || needsInspection) {
     const openItems = [
       ...(unread.length ? [(canInspect ? 'Check pending outputs with read_file without offset or limit. If missing, verify the original request before repairing: ' :
@@ -334,7 +335,7 @@ export async function handleNoToolCalls(
       if (approved === true && !deps.abortSignal?.aborted) {
         state.interruptedEffects = state.interruptedEffects?.filter(item => !operations.includes(item));
         for (const outcome of state.operationOutcomes?.list() ?? []) {
-          if (outcome.toolName !== 'browser' || outcome.status !== 'pending' ||
+          if (outcome.status !== 'pending' || outcome.disposition !== 'execution_fail' ||
               !outcome.receipt?.operationId || !operations.includes(outcome.receipt.operationId)) continue;
           state.operationOutcomes?.record({...outcome, status:'completed', disposition:'executed',
             error:undefined, receipt:{...outcome.receipt, summary:'User verified the interrupted operation.'}});
@@ -431,7 +432,8 @@ export async function handleNoToolCalls(
     }
   }
 
-  if (hardState) {
+  const observation = hardState && !pendingWork && observedWorkerReport(state, hardState, userMessage);
+  if (hardState && !observation) {
     if (hardState.reason === 'agent_failed') {
       const id = hardState.outcome?.receipt?.operationId;
       const content = /\p{Script=Han}/u.test(userMessage)
@@ -505,7 +507,7 @@ export async function handleNoToolCalls(
       status: 'completed',
       reason: 'verification_not_required',
       stopReason: 'model_done',
-      content: sanitizeAssistantContentForUser(response.content),
+      content: sanitizeAssistantContentForUser(observation || response.content),
     });
   }
 

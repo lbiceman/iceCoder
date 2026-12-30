@@ -13,6 +13,11 @@
  * - 破坏性工具需要额外确认
  */
 
+import type { ToolCall, ToolDefinition } from '../llm/types.js';
+import { catalogFields } from '../mcp/tool-catalog.js';
+import { isBrowserObservation } from './browser-actions.js';
+import { normalizeToolArguments } from './tool-arguments-normalizer.js';
+
 /**
  * 工具元数据。
  */
@@ -435,6 +440,29 @@ export function isConcurrencySafe(toolName: string): boolean {
  */
 export function isReadOnly(toolName: string): boolean {
   return getToolMetadata(toolName).isReadOnly;
+}
+
+/** Mixed tools need the actual action. A tool's name or description alone cannot authorize a replay. */
+export function isReadOnlyCall(call: Pick<ToolCall, 'name' | 'arguments'>, definition?: ToolDefinition): boolean {
+  const { name, arguments: args } = call;
+  if (name === 'fetch_url') {
+    // Resolve argument wrappers before assuming an omitted method means GET.
+    const method = normalizeToolArguments(args ?? {}).method ?? 'GET';
+    return typeof method === 'string' && ['GET', 'HEAD'].includes(method.toUpperCase());
+  }
+  if (name === 'fs_operation') return args?.operation === 'list';
+  if (name === 'run_command') return args?.action === 'check' || args?.action === 'list';
+  if (name === 'browser') return isBrowserObservation(args?.action);
+  if (name.startsWith('mcp_')) {
+    if (definition?.name !== name) return false;
+    const fields = catalogFields(definition);
+    return fields.readOnly === true && !fields.destructive && !fields.mayWrite;
+  }
+  if (!Object.hasOwn(DEFAULT_TOOL_METADATA, name)) {
+    return definition?.name === name && definition.readOnly === true;
+  }
+  const meta = getToolMetadata(name);
+  return meta.isReadOnly === true && !meta.isDestructive;
 }
 
 /**
